@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -103,16 +103,14 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("ClampDvrDurationSec returned unexpected values")
 	}
 
-	ws := t.TempDir()
-	pkg := "./cmd/hero"
 	muted := true
 	dvrSec := 60
 	theme := "light"
-	st, err := svc.UpdatePreferences(&ws, &pkg, &muted, &dvrSec, &theme)
+	st, err := svc.UpdatePreferences(&muted, &dvrSec, &theme)
 	if err != nil {
 		t.Fatalf("UpdatePreferences failed: %v", err)
 	}
-	if st.LastWorkspace != ws || st.LastPkg != pkg || !st.Muted || st.DvrDurationSec != 60 || st.Theme != "light" {
+	if !st.Muted || st.DvrDurationSec != 60 || st.Theme != "light" {
 		t.Fatalf("unexpected persisted state: %+v", st)
 	}
 
@@ -128,15 +126,15 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 	// Verify clamping in UpdatePreferences (<5 -> 5, >120 -> 120, 0 -> 30, invalid theme -> host)
 	tooLow := 2
 	badTheme := "neon"
-	if stLow, err := svc.UpdatePreferences(nil, nil, nil, &tooLow, &badTheme); err != nil || stLow.DvrDurationSec != MinDvrDurationSec || stLow.Theme != DefaultTheme {
+	if stLow, err := svc.UpdatePreferences(nil, &tooLow, &badTheme); err != nil || stLow.DvrDurationSec != MinDvrDurationSec || stLow.Theme != DefaultTheme {
 		t.Fatalf("expected clamped low DvrDurationSec=%d and Theme=%q, got %+v (err=%v)", MinDvrDurationSec, DefaultTheme, stLow, err)
 	}
 	tooHigh := 240
-	if stHigh, err := svc.UpdatePreferences(nil, nil, nil, &tooHigh, nil); err != nil || stHigh.DvrDurationSec != MaxDvrDurationSec {
+	if stHigh, err := svc.UpdatePreferences(nil, &tooHigh, nil); err != nil || stHigh.DvrDurationSec != MaxDvrDurationSec {
 		t.Fatalf("expected clamped high DvrDurationSec=%d, got %+v (err=%v)", MaxDvrDurationSec, stHigh, err)
 	}
 	zeroSec := 0
-	if stZero, err := svc.UpdatePreferences(nil, nil, nil, &zeroSec, nil); err != nil || stZero.DvrDurationSec != DefaultDvrDurationSec {
+	if stZero, err := svc.UpdatePreferences(nil, &zeroSec, nil); err != nil || stZero.DvrDurationSec != DefaultDvrDurationSec {
 		t.Fatalf("expected zero DvrDurationSec to normalize to %d, got %+v (err=%v)", DefaultDvrDurationSec, stZero, err)
 	}
 
@@ -170,14 +168,23 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 
 	// HTTP security & CSP headers on runner endpoint
 	handler := svc.httpHandler()
-	reqBad := httptest.NewRequest(http.MethodGet, "/playtest/runner?demo=1&token=wrong", nil)
+	newLoopbackReq := func(method, target string, body *strings.Reader) *http.Request {
+		var r *http.Request
+		if body == nil {
+			r = httptest.NewRequest(method, svc.Origin()+target, nil)
+		} else {
+			r = httptest.NewRequest(method, svc.Origin()+target, body)
+		}
+		return r
+	}
+	reqBad := newLoopbackReq(http.MethodGet, "/playtest/runner?demo=1&token=wrong", nil)
 	recBad := httptest.NewRecorder()
 	handler.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on bad token, got %d", recBad.Code)
 	}
 
-	reqOK := httptest.NewRequest(http.MethodGet, "/playtest/runner?demo=1&dvrDurationSec=60&token="+svc.Token(), nil)
+	reqOK := newLoopbackReq(http.MethodGet, "/playtest/runner?demo=1&dvrDurationSec=60&token="+svc.Token(), nil)
 	recOK := httptest.NewRecorder()
 	handler.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
@@ -192,7 +199,7 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("expected typed runner bootstrap config and cross-origin ImageBitmap DVR_SYNC bridge in runner HTML")
 	}
 	if !strings.Contains(body, "VideoEncoder") || !strings.Contains(body, "X-Playtest-Token") || !strings.Contains(body, `"dvrDurationSec":60`) {
-		t.Fatalf("expected live 60 FPS hardware VideoEncoder DVR, X-Playtest-Token auth, and dvrDurationSec=60 in runner HTML")
+		t.Fatalf("expected live hardware VideoEncoder DVR, X-Playtest-Token auth, and dvrDurationSec=60 in runner HTML")
 	}
 	if strings.Contains(body, "const maxW = 640") || strings.Contains(body, "convertToBlob") {
 		t.Fatalf("runner HTML must not contain legacy 640px downscale or CPU WebP convertToBlob DVR loop")
@@ -219,7 +226,7 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 
 	// End-to-end non-demo WASM runner check: verify /playtest/runner injects wasmToken + wasmBinaryUrl
 	// and that those exact values authorize GET /playtest/wasm with X-Playtest-Token.
-	reqRealRunner := httptest.NewRequest(http.MethodGet, "/playtest/runner?buildId="+buildRes.BuildID+"&token="+svc.Token(), nil)
+	reqRealRunner := newLoopbackReq(http.MethodGet, "/playtest/runner?buildId="+buildRes.BuildID+"&token="+svc.Token(), nil)
 	recRealRunner := httptest.NewRecorder()
 	handler.ServeHTTP(recRealRunner, reqRealRunner)
 	if recRealRunner.Code != http.StatusOK {
@@ -251,14 +258,14 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("expected inlined wasm_exec.js runtime in non-demo runner HTML")
 	}
 
-	reqWasmNoTok := httptest.NewRequest(http.MethodGet, parsedCfg.WasmBinaryURL, nil)
+	reqWasmNoTok := newLoopbackReq(http.MethodGet, parsedCfg.WasmBinaryURL, nil)
 	recWasmNoTok := httptest.NewRecorder()
 	handler.ServeHTTP(recWasmNoTok, reqWasmNoTok)
 	if recWasmNoTok.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on /playtest/wasm without X-Playtest-Token header, got %d", recWasmNoTok.Code)
 	}
 
-	reqWasm := httptest.NewRequest(http.MethodGet, parsedCfg.WasmBinaryURL, nil)
+	reqWasm := newLoopbackReq(http.MethodGet, parsedCfg.WasmBinaryURL, nil)
 	reqWasm.Header.Set("X-Playtest-Token", parsedCfg.WasmToken)
 	recWasm := httptest.NewRecorder()
 	handler.ServeHTTP(recWasm, reqWasm)
@@ -270,7 +277,7 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 	}
 
 	// Verify removed /playtest/wasm_exec.js endpoint returns 404
-	reqLegacyExec := httptest.NewRequest(http.MethodGet, "/playtest/wasm_exec.js?token="+svc.Token(), nil)
+	reqLegacyExec := newLoopbackReq(http.MethodGet, "/playtest/wasm_exec.js?token="+svc.Token(), nil)
 	recLegacyExec := httptest.NewRecorder()
 	handler.ServeHTTP(recLegacyExec, reqLegacyExec)
 	if recLegacyExec.Code != http.StatusNotFound {
@@ -278,7 +285,7 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 	}
 
 	// Verify HTTP binary capture upload endpoint supports CORS preflight, X-Playtest-Token header auth, and raw MP4 POST
-	reqPreflight := httptest.NewRequest(http.MethodOptions, "/playtest/captures", nil)
+	reqPreflight := newLoopbackReq(http.MethodOptions, "/playtest/captures", nil)
 	recPreflight := httptest.NewRecorder()
 	handler.ServeHTTP(recPreflight, reqPreflight)
 	if recPreflight.Code != http.StatusNoContent ||
@@ -288,14 +295,14 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 	}
 
 	// Query-string-only token must be rejected on /playtest/captures (header auth required)
-	reqUploadQueryOnly := httptest.NewRequest(http.MethodPost, "/playtest/captures?filename=clip.mp4&token="+svc.Token(), strings.NewReader("bad"))
+	reqUploadQueryOnly := newLoopbackReq(http.MethodPost, "/playtest/captures?filename=clip.mp4&token="+svc.Token(), strings.NewReader("bad"))
 	recUploadQueryOnly := httptest.NewRecorder()
 	handler.ServeHTTP(recUploadQueryOnly, reqUploadQueryOnly)
 	if recUploadQueryOnly.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on query-only capture upload token, got %d", recUploadQueryOnly.Code)
 	}
 
-	reqUploadBadTok := httptest.NewRequest(http.MethodPost, "/playtest/captures?filename=clip.mp4", strings.NewReader("bad"))
+	reqUploadBadTok := newLoopbackReq(http.MethodPost, "/playtest/captures?filename=clip.mp4", strings.NewReader("bad"))
 	reqUploadBadTok.Header.Set("X-Playtest-Token", "wrong")
 	recUploadBadTok := httptest.NewRecorder()
 	handler.ServeHTTP(recUploadBadTok, reqUploadBadTok)
@@ -304,7 +311,7 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 	}
 
 	mp4HttpStub := []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomavc1")
-	reqUpload := httptest.NewRequest(
+	reqUpload := newLoopbackReq(
 		http.MethodPost,
 		"/playtest/captures?filename=http-clip.mp4",
 		strings.NewReader(string(mp4HttpStub)),
@@ -390,26 +397,27 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 		t.Fatalf("expected nil ParentDir for %q so user cannot traverse into bare $HOME, got %q", safeProjectsDir, *projectsListed.ParentDir)
 	}
 
-	// Persist a real project directory
-	pkg := "."
-	if _, err := svc.UpdatePreferences(&projectDir, &pkg, nil, nil, nil); err != nil {
-		t.Fatalf("UpdatePreferences failed: %v", err)
-	}
-
-	// Default directory starts at active/last project workspace
-	fsInfo := svc.GetFsInfo("")
+	// Explicit workspace starts at that project directory
+	fsInfo := svc.GetFsInfo(projectDir)
 	if fsInfo.DefaultDir != projectDir || fsInfo.WorkspaceDir != projectDir {
 		t.Fatalf("expected DefaultDir=%q WorkspaceDir=%q, got DefaultDir=%q WorkspaceDir=%q", projectDir, projectDir, fsInfo.DefaultDir, fsInfo.WorkspaceDir)
 	}
 
-	// If LastWorkspace points to a missing directory, fall back to safeProjectsDir (never bare $HOME)
+	// If an explicit workspace points to a missing directory, fall back to safeProjectsDir (never bare $HOME)
 	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
-	if _, err := svc.UpdatePreferences(&missingDir, &pkg, nil, nil, nil); err != nil {
-		t.Fatalf("UpdatePreferences(missingDir) failed: %v", err)
-	}
-	fsMissing := svc.GetFsInfo("")
+	fsMissing := svc.GetFsInfo(missingDir)
 	if fsMissing.DefaultDir != safeProjectsDir || fsMissing.WorkspaceDir != "" {
 		t.Fatalf("expected missing workspace to fall back to %q, got DefaultDir=%q WorkspaceDir=%q", safeProjectsDir, fsMissing.DefaultDir, fsMissing.WorkspaceDir)
+	}
+
+	// Verify loopback Host header validation rejects non-loopback Host headers (DNS rebinding guard)
+	badHostReq := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/ref-template", nil)
+	badHostReq.Host = "evil.example.com"
+	badHostReq.Header.Set("X-Playtest-Token", svc.Token())
+	badHostRec := httptest.NewRecorder()
+	svc.httpHandler().ServeHTTP(badHostRec, badHostReq)
+	if badHostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for invalid Host header, got %d", badHostRec.Code)
 	}
 
 	// ListDir returns subdirectories and package defaults without legacy filter/files fields
@@ -467,71 +475,87 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 	}
 }
 
-func TestMCPConfigPersistenceReloadAndPermissions(t *testing.T) {
-	dataDir := filepath.Join(t.TempDir(), "mcp-cfg-data")
+func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "prefs-data")
+	probeDone := make(chan struct{}, 1)
 	svc, err := NewService(Config{
 		DataDir:      dataDir,
 		BuildTimeout: 30 * time.Second,
+		EnvInspector: func(_ context.Context, envPath string) EnvStatus {
+			select {
+			case probeDone <- struct{}{}:
+			default:
+			}
+			return EnvStatus{
+				GenAIMode:       "Gemini API key",
+				GenAIBackend:    "Gemini Developer API",
+				GenAISource:     envPath,
+				GenAIEnvPath:    envPath,
+				GenAIConfigured: true,
+				GoToolchain:     "go1.26",
+				WasmReady:       true,
+			}
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewService failed: %v", err)
 	}
 	defer func() { _ = svc.Close() }()
 
-	mode := "vertex"
-	proj := "my-studio-proj"
-	loc := "us-central1"
-	key := "secret-token-xyz"
-	st, err := svc.UpdateMCPConfig(MCPConfigUpdate{
-		AuthMode:            &mode,
-		GoogleCloudProject:  &proj,
-		GoogleCloudLocation: &loc,
-		GeminiAPIKey:        &key,
-	})
-	if err != nil {
-		t.Fatalf("UpdateMCPConfig failed: %v", err)
+	// Verify background startup probe warms EnvStatus asynchronously.
+	select {
+	case <-probeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected background EnvInspector probe to run at service startup")
 	}
-	if st.MCPConfig.AuthMode != "vertex" || st.MCPConfig.GoogleCloudProject != proj || st.MCPConfig.GoogleCloudLocation != loc || st.MCPConfig.GeminiAPIKey != key {
-		t.Fatalf("unexpected saved MCPConfig: %+v", st.MCPConfig)
+	envSt := svc.GetEnvStatus(context.Background(), false)
+	if !envSt.GenAIConfigured || envSt.GenAIEnvPath != svc.EnvFilePath() {
+		t.Fatalf("unexpected warmed EnvStatus: %+v", envSt)
 	}
 
+	muted := true
+	dvr := 60
+	theme := "dark"
+	st, err := svc.UpdatePreferences(&muted, &dvr, &theme)
+	if err != nil {
+		t.Fatalf("UpdatePreferences failed: %v", err)
+	}
 	view := st.Sanitized()
-	if !view.MCPConfig.HasGeminiAPIKey || view.MCPConfig.GoogleCloudProject != proj || view.MCPConfig.GoogleCloudLocation != loc {
-		t.Fatalf("unexpected Sanitized view: %+v", view)
-	}
-	rawView, _ := json.Marshal(view)
-	if strings.Contains(string(rawView), key) {
-		t.Fatalf("Sanitized view must never contain raw API key: %s", string(rawView))
+	if !view.Muted || view.DvrDurationSec != 60 || view.Theme != "dark" {
+		t.Fatalf("unexpected Sanitized preferences view: %+v", view)
 	}
 
-	// Verify 0600 permissions on playtest-state.json
-	statePath := filepath.Join(dataDir, "playtest-state.json")
-	info, err := os.Stat(statePath)
+	// Verify 0600 permissions on ${PLUGIN_DATA}/preferences.json
+	prefsPath := filepath.Join(dataDir, "preferences.json")
+	if svc.PreferencesFilePath() != prefsPath {
+		t.Fatalf("unexpected PreferencesFilePath %q", svc.PreferencesFilePath())
+	}
+	info, err := os.Stat(prefsPath)
 	if err != nil {
-		t.Fatalf("stat playtest-state.json: %v", err)
+		t.Fatalf("stat preferences.json: %v", err)
 	}
 	if perms := info.Mode().Perm(); perms != 0o600 {
-		t.Fatalf("expected playtest-state.json mode 0600, got %04o", perms)
+		t.Fatalf("expected preferences.json mode 0600, got %04o", perms)
 	}
 
 	// Verify ReloadState picks up on-disk edits
-	rawFile, err := os.ReadFile(statePath)
+	rawFile, err := os.ReadFile(prefsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(statePath, []byte(strings.Replace(string(rawFile), "us-central1", "asia-northeast1", 1)), 0o600); err != nil {
+	if err := os.WriteFile(prefsPath, []byte(strings.Replace(string(rawFile), `"dark"`, `"light"`, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reloaded, err := svc.ReloadState()
 	if err != nil {
 		t.Fatalf("ReloadState failed: %v", err)
 	}
-	if reloaded.MCPConfig.GoogleCloudLocation != "asia-northeast1" {
-		t.Fatalf("expected ReloadState location asia-northeast1, got %q", reloaded.MCPConfig.GoogleCloudLocation)
+	if reloaded.Theme != "light" {
+		t.Fatalf("expected ReloadState theme light, got %q", reloaded.Theme)
 	}
 
 	// Verify ReloadState fails fast on corrupt JSON
-	if err := os.WriteFile(statePath, []byte("{corrupt"), 0o600); err != nil {
+	if err := os.WriteFile(prefsPath, []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.ReloadState(); err == nil {

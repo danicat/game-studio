@@ -112,7 +112,7 @@ func (tm *Tilemap) SetTile(layer LayerType, x, y, tileID int) error {
 
 ## 2. Camera Frustum Tile Culling & Zero-Allocation Rendering
 
-To maintain 60 FPS on large maps (e.g., 1000×1000 tiles), only iterate over the visible tile window intersecting the camera viewport and reuse `tm.drawOp` and pre-sliced `tm.TileImages`:
+To keep frame times steady on large maps (e.g., 1000×1000 tiles), only iterate over the visible tile window intersecting the camera viewport and reuse `tm.drawOp` and pre-sliced `tm.TileImages`:
 
 ```go
 func (tm *Tilemap) DrawLayer(screen *ebiten.Image, layer LayerType, camX, camY, screenW, screenH float64) error {

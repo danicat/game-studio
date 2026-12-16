@@ -1,5 +1,5 @@
 /**
- * Copyright 2026 Google LLC
+ * Copyright 2026 Daniela Petruzalek
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 import {
   getWorkspacePath,
   setWorkspacePath,
+  setWorkspaceGitMeta,
   onWorkspaceChange,
   setCaptureUploadConfig,
   clearCaptureUploadConfig,
@@ -29,14 +30,20 @@ import {
   sendBuildErrorToChat,
   attachBuildErrorToChat,
   sendStudioErrorToChat,
+  formatSpriteContextMessage,
+  sendSpriteContextToChat,
+  requestBindWorkspaceFromAgent,
   savePreferences,
   reloadMcpServer,
+  openPluginEnvFile,
+  resolveWorkspace,
   type BuildWasmFailure,
   type EnvStatus,
-  type MCPConfigUpdate,
-  type MCPConfigView,
+  type GitWorkspaceMeta,
   type OpenPlaytestPayload,
   type PlaytestStatePayload,
+  type SpriteProjectListItem,
+  type WorkspaceInfo,
 } from '../utils/api.ts';
 import {
   getHostCapabilities,
@@ -61,8 +68,9 @@ import {
   H264FrameScrubber,
   type Mp4FrameInput,
 } from '../engine/Mp4Encoder.ts';
-import { openStudioProjectModal, openStudioSettingsDialog } from './StudioModals.ts';
+import { openStudioSettingsDialog } from './StudioModals.ts';
 import { ICONS, renderBrandLogoSvg } from './icons.ts';
+import { SpriteEditorView } from './SpriteEditorView.ts';
 
 function escapeHtmlStatic(str: string): string {
   return String(str)
@@ -465,6 +473,11 @@ export class PlaytestStudioUI {
 
   private activePkg = '.';
   private discoveredPackages: string[] = ['.'];
+  private activeGitMeta: GitWorkspaceMeta | null = null;
+  private workspaceSpriteProjects: SpriteProjectListItem[] = [];
+  private checkoutDrawerOpen = false;
+  private isConnectingWorkspace = false;
+  private lastResolvedWorkspace = '';
   private activeDvrIndex = 0;
   private dvrDurationSec = 30;
   private pauseSyncPromise: Promise<void> | null = null;
@@ -475,11 +488,15 @@ export class PlaytestStudioUI {
   private lastBuildFailure: BuildWasmFailure | null = null;
   private hostCaps: PlaytestHostCapabilities = getHostCapabilities();
   private envStatus: EnvStatus | undefined;
-  private mcpConfig: MCPConfigView | undefined;
+  private preferencesPath: string | undefined;
+  private studioMode: 'playtest' | 'sprites' = 'playtest';
+  private lastPlaytestPanel: 'ready' | 'game' | 'error' = 'ready';
+  private spriteEditor!: SpriteEditorView;
 
   // Zone 4 Agent Dock state
   private captureMode: 'frame' | 'clip' = 'frame';
   private includeLogs = true;
+  private includeSpriteContext = true;
   private attachedSummary: string | null = null;
 
   private runnerMountEl!: HTMLElement;
@@ -487,6 +504,7 @@ export class PlaytestStudioUI {
   private readyStateEl!: HTMLElement;
   private errorStateEl!: HTMLElement;
   private gameStageEl!: HTMLElement;
+  private spriteEditorStageEl!: HTMLElement;
   private focusPillEl!: HTMLElement;
   private keypadOverlayEl!: HTMLElement;
   private logsDrawerEl!: HTMLElement;
@@ -507,6 +525,10 @@ export class PlaytestStudioUI {
     this.renderAnnotationBar();
     this.renderViewport();
     this.renderAgentDock();
+
+    this.spriteEditor = new SpriteEditorView(this.spriteEditorStageEl, {
+      onStateChange: () => this.syncDockUI(),
+    });
 
     const baseCanvas = this.viewportEl.querySelector(
       '#annotation-base-canvas'
@@ -553,6 +575,7 @@ export class PlaytestStudioUI {
 
     this.bindEvents();
     this.setHostCapabilities(this.hostCaps);
+    this.syncContextualStripUI();
     this.syncDockUI();
   }
 
@@ -561,18 +584,27 @@ export class PlaytestStudioUI {
     this.updateChatCapabilitiesUI();
   }
 
+  private hasSpriteContext(): boolean {
+    const ctx = this.spriteEditor?.getContextSummary();
+    return Boolean(ctx && (ctx.atlasPngPath || ctx.activePngPath || ctx.refPath));
+  }
+
   private hasActionableContext(): boolean {
+    if (this.studioMode === 'sprites') {
+      const note = this.getComposerElement()?.value.trim() || '';
+      return (this.includeSpriteContext && this.hasSpriteContext()) || note.length > 0;
+    }
     return this.runner.isRunning() || this.lastBuildFailure !== null;
   }
 
   private isBuildErrorMode(): boolean {
-    return this.lastBuildFailure !== null && !this.runner.isRunning();
+    return this.studioMode === 'playtest' && this.lastBuildFailure !== null && !this.runner.isRunning();
   }
 
   private updateChatCapabilitiesUI(): void {
     const { canFullscreen, displayMode } = this.hostCaps;
 
-    const fullscreenBtn = this.headerEl.querySelector(
+    const fullscreenBtn = this.annotationBarEl.querySelector(
       '#btn-fullscreen-toggle'
     ) as HTMLButtonElement | null;
     if (fullscreenBtn) {
@@ -602,9 +634,10 @@ export class PlaytestStudioUI {
     const hasAnyDockCap = canMessage || canUpdateModelContext || canDownloadFile;
     this.bugBarEl.classList.toggle('hidden', !hasAnyDockCap);
 
+    const isSprites = this.studioMode === 'sprites';
     const actionable = this.hasActionableContext();
     const buildErrMode = this.isBuildErrorMode();
-    const canCaptureGame = this.runner.isRunning();
+    const canCaptureGame = !isSprites && this.runner.isRunning();
 
     // (a) Conditional 24px Attached-State Banner
     const attachedBanner = this.bugBarEl.querySelector('#dock-attached-banner') as HTMLElement | null;
@@ -618,6 +651,8 @@ export class PlaytestStudioUI {
     }
 
     // (b) M3 Input Chip Context Tray
+    const spriteChip = this.bugBarEl.querySelector('#chip-sprite-context') as HTMLButtonElement | null;
+    const spriteLabel = this.bugBarEl.querySelector('#chip-sprite-label') as HTMLElement | null;
     const buildErrChip = this.bugBarEl.querySelector('#chip-build-error') as HTMLButtonElement | null;
     const frameChip = this.bugBarEl.querySelector('#chip-frame') as HTMLButtonElement | null;
     const clipGroup = this.bugBarEl.querySelector('#chip-clip-group') as HTMLElement | null;
@@ -626,19 +661,40 @@ export class PlaytestStudioUI {
     const logsChip = this.bugBarEl.querySelector('#chip-logs') as HTMLButtonElement | null;
     const downloadBtn = this.bugBarEl.querySelector('#btn-dock-download') as HTMLButtonElement | null;
 
+    if (spriteChip) {
+      const hasSprite = this.hasSpriteContext();
+      spriteChip.classList.toggle('hidden', !isSprites);
+      spriteChip.setAttribute('aria-pressed', String(hasSprite && this.includeSpriteContext));
+      spriteChip.disabled = !hasSprite || this.isDockBusy;
+      if (spriteLabel) {
+        const ctx = this.spriteEditor?.getContextSummary();
+        if (ctx?.atlasPngPath) {
+          spriteLabel.textContent = `${ctx.characterName} · atlas`;
+        } else if (ctx?.activePngPath) {
+          spriteLabel.textContent = `${ctx.characterName} · ${ctx.activeAction || 'strip'}`;
+        } else if (ctx?.refPath) {
+          spriteLabel.textContent = `${ctx.characterName} · ref`;
+        } else {
+          spriteLabel.textContent = 'Sprite Studio';
+        }
+      }
+    }
+
     if (buildErrChip) {
-      buildErrChip.classList.toggle('hidden', !buildErrMode);
+      buildErrChip.classList.toggle('hidden', isSprites || !buildErrMode);
       buildErrChip.setAttribute('aria-pressed', String(buildErrMode));
       buildErrChip.disabled = this.isDockBusy;
     }
 
     if (frameChip) {
+      frameChip.classList.toggle('hidden', isSprites);
       const frameActive = canCaptureGame && this.captureMode === 'frame';
       frameChip.setAttribute('aria-pressed', String(frameActive));
       frameChip.disabled = !canCaptureGame || this.isDockBusy;
     }
 
     if (clipChip && clipGroup) {
+      clipGroup.classList.toggle('hidden', isSprites);
       const clipActive = canCaptureGame && this.captureMode === 'clip';
       clipChip.setAttribute('aria-pressed', String(clipActive));
       clipChip.disabled = !canCaptureGame || this.isDockBusy;
@@ -661,13 +717,14 @@ export class PlaytestStudioUI {
     }
 
     if (logsChip) {
+      logsChip.classList.toggle('hidden', isSprites);
       logsChip.setAttribute('aria-pressed', String(canCaptureGame && this.includeLogs));
       logsChip.disabled = !canCaptureGame || this.isDockBusy;
     }
 
     if (downloadBtn) {
-      downloadBtn.classList.toggle('hidden', !canDownloadFile);
-      downloadBtn.disabled = !canDownloadFile || !canCaptureGame || this.isDockBusy;
+      downloadBtn.classList.toggle('hidden', isSprites || !canDownloadFile);
+      downloadBtn.disabled = isSprites || !canDownloadFile || !canCaptureGame || this.isDockBusy;
       const dlTip =
         this.captureMode === 'clip'
           ? `Save ${this.dvrDurationSec}s DVR Clip (.mp4)`
@@ -682,21 +739,25 @@ export class PlaytestStudioUI {
     const sendBtn = this.bugBarEl.querySelector('#btn-dock-send') as HTMLButtonElement | null;
 
     if (composer) {
-      composer.placeholder = buildErrMode
-        ? 'Add context about this build error...'
-        : canCaptureGame
-          ? 'Describe bug or note...'
-          : 'Run a game to capture frames, clips, or logs...';
+      composer.placeholder = isSprites
+        ? 'Ask agent to wire this sprite sheet into Go, or tweak animations...'
+        : buildErrMode
+          ? 'Add context about this build error...'
+          : canCaptureGame
+            ? 'Describe bug or note...'
+            : 'Run a game to capture frames, clips, or logs...';
     }
 
     if (attachBtn) {
       attachBtn.classList.toggle('hidden', !canUpdateModelContext);
       attachBtn.disabled = !canUpdateModelContext || !actionable || this.isDockBusy;
-      const attachTip = buildErrMode
-        ? 'Attach Build Error to next chat message'
-        : this.captureMode === 'clip'
-          ? `Attach ${this.dvrDurationSec}s DVR Clip to next chat message`
-          : 'Attach Annotated Frame to next chat message';
+      const attachTip = isSprites
+        ? 'Attach Sprite Studio context to next chat message'
+        : buildErrMode
+          ? 'Attach Build Error to next chat message'
+          : this.captureMode === 'clip'
+            ? `Attach ${this.dvrDurationSec}s DVR Clip to next chat message`
+            : 'Attach Annotated Frame to next chat message';
       attachBtn.setAttribute('data-tip', attachTip);
       attachBtn.setAttribute('aria-label', `${attachTip} (Shift+Cmd+Enter)`);
     }
@@ -704,30 +765,88 @@ export class PlaytestStudioUI {
     if (sendBtn) {
       sendBtn.classList.toggle('hidden', !canMessage);
       sendBtn.disabled = !canMessage || !actionable || this.isDockBusy;
-      const sendTip = buildErrMode
-        ? 'Send Build Error to chat now'
-        : this.captureMode === 'clip'
-          ? `Send ${this.dvrDurationSec}s DVR Clip to chat`
-          : 'Send Annotated Frame to chat';
+      const sendTip = isSprites
+        ? 'Send Sprite Studio context to chat'
+        : buildErrMode
+          ? 'Send Build Error to chat now'
+          : this.captureMode === 'clip'
+            ? `Send ${this.dvrDurationSec}s DVR Clip to chat`
+            : 'Send Annotated Frame to chat';
       sendBtn.setAttribute('data-tip', sendTip);
       sendBtn.setAttribute('aria-label', `${sendTip} (Cmd+Enter)`);
     }
   }
 
+  private applyWorkspaceBinding(
+    info: WorkspaceInfo | null,
+    spriteProjects: SpriteProjectListItem[] | undefined,
+    forceReset = false
+  ): void {
+    const prevWS = getWorkspacePath().trim();
+    const nextWS = (info?.workspace || '').trim();
+    const workspaceChanged = nextWS !== prevWS;
+
+    if (workspaceChanged || forceReset) {
+      // Switching checkouts always resets both Playtest and Sprite Studio cleanly
+      // so stale state, running WASM, build errors, or sprite sheets never leak across checkouts.
+      this.runner.destroy();
+      this.runner.clearConsoleLogs();
+      this.updateLogsUI([]);
+      this.lastBuildFailure = null;
+      this.attachedSummary = null;
+      this.activeDvrIndex = 0;
+      this.h264Scrubber.cancel();
+      this.annotator.resetHistory();
+      this.checkoutDrawerOpen = false;
+      this.lastPlaytestPanel = 'ready';
+      const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
+      if (pauseBtn) {
+        pauseBtn.disabled = true;
+        pauseBtn.innerHTML = ICONS.pause;
+        pauseBtn.setAttribute('aria-pressed', 'false');
+      }
+      if (this.studioMode === 'playtest') {
+        this.annotationStageEl.classList.add('hidden');
+        this.gameStageEl.classList.add('hidden');
+        this.errorStateEl.classList.add('hidden');
+        this.readyStateEl.classList.remove('hidden');
+      }
+    }
+
+    this.activeGitMeta = info?.git ?? null;
+    setWorkspaceGitMeta(this.activeGitMeta);
+    this.lastResolvedWorkspace = nextWS;
+    this.workspaceSpriteProjects = Array.isArray(spriteProjects) ? [...spriteProjects] : [];
+
+    if (info && nextWS) {
+      this.discoveredPackages =
+        Array.isArray(info.packages) && info.packages.length > 0
+          ? [...info.packages]
+          : [info.pkg || '.'];
+      this.activePkg = (info.pkg || '.').trim() || '.';
+    } else {
+      this.discoveredPackages = ['.'];
+      this.activePkg = '.';
+    }
+
+    if (nextWS !== prevWS) {
+      setWorkspacePath(nextWS);
+    }
+
+    if (workspaceChanged || forceReset) {
+      this.spriteEditor.resetForWorkspace(nextWS, this.workspaceSpriteProjects);
+    } else if (Array.isArray(spriteProjects)) {
+      this.spriteEditor.setWorkspaceSpriteProjects(this.workspaceSpriteProjects);
+    }
+
+    this.updateHeaderInputsUI();
+    this.renderCheckoutDrawer();
+    this.syncDockUI();
+  }
+
   public applyOpenPlaytestPayload(payload: OpenPlaytestPayload): void {
     if (typeof payload.runnerOrigin === 'string' && payload.runnerOrigin.trim()) {
       this.runner.setTrustedRunnerOrigin(payload.runnerOrigin);
-    }
-    if (typeof payload.workspace === 'string') {
-      setWorkspacePath(payload.workspace);
-    }
-    if (Array.isArray(payload.packages) && payload.packages.length > 0) {
-      this.discoveredPackages = [...payload.packages];
-    }
-    if (typeof payload.pkg === 'string' && payload.pkg.trim()) {
-      this.activePkg = payload.pkg.trim();
-    } else if (!this.activePkg) {
-      this.activePkg = '.';
     }
     if (typeof payload.muted === 'boolean') {
       this.applyMutedState(payload.muted);
@@ -738,7 +857,22 @@ export class PlaytestStudioUI {
     if (payload.theme) {
       setThemePreference(normalizeThemePreference(payload.theme));
     }
-    this.updateHeaderInputsUI();
+
+    const ws = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
+    const info: WorkspaceInfo | null = ws
+      ? {
+          workspace: ws,
+          pkg: (payload.pkg || '.').trim() || '.',
+          packages:
+            Array.isArray(payload.packages) && payload.packages.length > 0
+              ? payload.packages
+              : [(payload.pkg || '.').trim() || '.'],
+          hasGoMod: Boolean(payload.hasGoMod),
+          git: payload.git,
+        }
+      : null;
+
+    this.applyWorkspaceBinding(info, payload.workspaceSpriteProjects, false);
 
     if (payload.autoBuild && getWorkspacePath().trim() && !this.isBuilding) {
       void this.handleBuildAndRun();
@@ -754,18 +888,13 @@ export class PlaytestStudioUI {
     }
     if (state.envStatus) {
       this.envStatus = state.envStatus;
+      this.spriteEditor.setAiAuthStatus(
+        Boolean(state.envStatus.genAiConfigured),
+        state.envStatus.genAiDetail
+      );
     }
-    if (state.mcpConfig) {
-      this.mcpConfig = state.mcpConfig;
-    }
-    if (Array.isArray(state.packages) && state.packages.length > 0) {
-      this.discoveredPackages = [...state.packages];
-    }
-    if (!getWorkspacePath().trim() && typeof state.workspace === 'string' && state.workspace.trim()) {
-      setWorkspacePath(state.workspace);
-      if (typeof state.pkg === 'string' && state.pkg.trim()) {
-        this.activePkg = state.pkg.trim();
-      }
+    if (typeof state.preferencesPath === 'string' && state.preferencesPath.trim()) {
+      this.preferencesPath = state.preferencesPath.trim();
     }
     if (typeof state.muted === 'boolean') {
       this.applyMutedState(state.muted);
@@ -776,12 +905,46 @@ export class PlaytestStudioUI {
     if (state.theme) {
       setThemePreference(normalizeThemePreference(state.theme));
     }
+
+    const incomingWS = typeof state.workspace === 'string' ? state.workspace.trim() : '';
+    if (!getWorkspacePath().trim() && incomingWS) {
+      this.applyWorkspaceBinding(
+        {
+          workspace: incomingWS,
+          pkg: (state.pkg || '.').trim() || '.',
+          packages:
+            Array.isArray(state.packages) && state.packages.length > 0
+              ? state.packages
+              : [(state.pkg || '.').trim() || '.'],
+          hasGoMod: Boolean(state.hasGoMod),
+          git: state.git,
+        },
+        state.workspaceSpriteProjects,
+        false
+      );
+      return;
+    }
+    if (incomingWS && incomingWS === getWorkspacePath().trim()) {
+      if (state.git !== undefined) {
+        this.activeGitMeta = state.git ?? null;
+        setWorkspaceGitMeta(this.activeGitMeta);
+      }
+      if (Array.isArray(state.packages) && state.packages.length > 0) {
+        this.discoveredPackages = [...state.packages];
+      }
+      if (Array.isArray(state.workspaceSpriteProjects)) {
+        this.workspaceSpriteProjects = [...state.workspaceSpriteProjects];
+        this.spriteEditor.setWorkspaceSpriteProjects(this.workspaceSpriteProjects);
+      }
+    }
     this.updateHeaderInputsUI();
+    this.syncContextualStripUI();
+    this.renderCheckoutDrawer();
   }
 
   private applyMutedState(muted: boolean): void {
     this.runner.setMuted(muted);
-    const muteBtn = this.headerEl.querySelector('#btn-mute-toggle') as HTMLButtonElement | null;
+    const muteBtn = this.annotationBarEl.querySelector('#btn-mute-toggle') as HTMLButtonElement | null;
     if (muteBtn) {
       muteBtn.innerHTML = muted ? ICONS.volumeOff : ICONS.volume;
       muteBtn.setAttribute('aria-pressed', String(muted));
@@ -811,48 +974,141 @@ export class PlaytestStudioUI {
     this.isDockBusy = false;
     this.pauseSyncPromise = null;
     this.h264Scrubber.cancel();
+    this.spriteEditor.destroy();
     this.runner.destroy();
     clearCaptureUploadConfig();
   }
 
   /**
-   * Compact project pill text: shows only <dir> when pkg is `.`, or `<dir> (<pkg>)` when distinct.
+   * Compact Zone 1 target label: bare project directory name (or relative package when distinct).
    */
   private formatProjectBadgeLabel(workspacePath: string, pkg: string): string {
     const trimmed = (workspacePath || '').trim().replace(/\/+$/, '');
     if (!trimmed) {
-      return 'Open Project';
+      return 'Connect Workspace';
     }
     const parts = trimmed.split('/').filter(Boolean);
     const baseName = parts[parts.length - 1] || trimmed;
     const cleanPkg = (pkg || '.').trim() || '.';
-    return cleanPkg === '.' ? baseName : `${baseName} (${cleanPkg})`;
+    return cleanPkg === '.' ? baseName : cleanPkg.replace(/^\.\//, '');
   }
 
-  private openProjectPicker(): void {
+  private toggleCheckoutDrawer(): void {
     this.tooltipCtrl.hide();
-    openStudioProjectModal({
-      currentWorkspace: getWorkspacePath(),
-      currentPkg: this.activePkg,
-      onSelectProject: (workspacePath: string, pkg: string) => {
-        setWorkspacePath(workspacePath);
-        this.activePkg = (pkg || '.').trim() || '.';
-        if (!this.discoveredPackages.includes(this.activePkg)) {
-          this.discoveredPackages = [this.activePkg];
-        }
+    const ws = getWorkspacePath().trim();
+    if (!ws) {
+      void this.handleConnectWorkspace();
+      return;
+    }
+    this.checkoutDrawerOpen = !this.checkoutDrawerOpen;
+    this.renderCheckoutDrawer();
+  }
+
+  private renderCheckoutDrawer(): void {
+    const drawerEl = this.viewportEl.querySelector('#workspace-checkout-drawer') as HTMLElement | null;
+    if (!drawerEl) return;
+    const ws = getWorkspacePath().trim();
+    if (!ws || !this.checkoutDrawerOpen) {
+      drawerEl.classList.add('hidden');
+      drawerEl.innerHTML = '';
+      return;
+    }
+
+    const repoLabel = this.activeGitMeta?.repoName || ws.split('/').filter(Boolean).pop() || ws;
+    const branchLabel = this.activeGitMeta?.branch || '';
+    const gitMetaLine = this.activeGitMeta?.isWorktree
+      ? `${repoLabel} · ${branchLabel || 'detached'} (linked worktree)`
+      : branchLabel
+        ? `${repoLabel} · ${branchLabel}`
+        : repoLabel;
+
+    const pkgItems = (this.discoveredPackages.length > 0 ? this.discoveredPackages : [this.activePkg || '.'])
+      .map((pkg) => {
+        const active = pkg === this.activePkg;
+        return `<button type="button" class="checkout-drawer-item${active ? ' is-active' : ''}" data-checkout-pkg="${this.escapeAttr(pkg)}"><span class="mono">${this.escapeHtml(pkg)}</span>${active ? ICONS.check : ''}</button>`;
+      })
+      .join('');
+
+    const spriteItems =
+      this.workspaceSpriteProjects.length > 0
+        ? this.workspaceSpriteProjects
+            .map(
+              (sp) =>
+                `<button type="button" class="checkout-drawer-item" data-checkout-sprite="${this.escapeAttr(sp.path)}"><span>${this.escapeHtml(sp.characterName || sp.filename)}</span><span class="checkout-drawer-sub mono">${this.escapeHtml(sp.relPath)}</span></button>`
+            )
+            .join('')
+        : '<div class="checkout-drawer-empty">No saved .spriteproj.json files in this checkout yet.</div>';
+
+    drawerEl.classList.remove('hidden');
+    drawerEl.innerHTML = `
+      <div class="checkout-drawer-head">
+        <div class="checkout-drawer-title">
+          ${this.activeGitMeta?.isWorktree ? `<span class="project-wt-icon">${ICONS.gitBranch}</span>` : ICONS.folder}
+          <span>${this.escapeHtml(gitMetaLine)}</span>
+        </div>
+        <button type="button" id="btn-close-checkout-drawer" class="icon-btn" aria-label="Close checkout drawer">${ICONS.close}</button>
+      </div>
+      <div class="checkout-drawer-body">
+        <div class="checkout-drawer-group">
+          <div class="checkout-drawer-label">Runnable Go Packages</div>
+          <div class="checkout-drawer-list">${pkgItems}</div>
+        </div>
+        <div class="checkout-drawer-group">
+          <div class="checkout-drawer-label">Sprite Projects in This Checkout</div>
+          <div class="checkout-drawer-list">${spriteItems}</div>
+        </div>
+      </div>
+    `;
+
+    drawerEl.querySelector('#btn-close-checkout-drawer')?.addEventListener('click', () => {
+      this.checkoutDrawerOpen = false;
+      this.renderCheckoutDrawer();
+    });
+    drawerEl.querySelectorAll<HTMLButtonElement>('[data-checkout-pkg]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextPkg = (btn.dataset.checkoutPkg || '.').trim() || '.';
+        this.activePkg = nextPkg;
+        this.checkoutDrawerOpen = false;
         this.updateHeaderInputsUI();
-        void savePreferences({ workspace: workspacePath, pkg: this.activePkg }).catch((err) => {
-          console.warn('[PlaytestStudioUI] Failed to persist project selection:', err);
-        });
-        StudioNotifier.info(
-          `Selected project: ${this.formatProjectBadgeLabel(workspacePath, this.activePkg)}`,
-          2400
-        );
-      },
+        this.renderCheckoutDrawer();
+        StudioNotifier.info(`Selected package ${nextPkg}`, 1800);
+      });
+    });
+    drawerEl.querySelectorAll<HTMLButtonElement>('[data-checkout-sprite]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const projPath = (btn.dataset.checkoutSprite || '').trim();
+        if (!projPath) return;
+        this.checkoutDrawerOpen = false;
+        this.renderCheckoutDrawer();
+        this.setStudioMode('sprites');
+        void this.spriteEditor.openProjectAtPath(projPath);
+      });
     });
   }
 
-  private openSettings(): void {
+  private async handleConnectWorkspace(): Promise<void> {
+    if (this.isConnectingWorkspace) return;
+    if (!this.hostCaps.canMessage) {
+      StudioNotifier.info(
+        'Ask the agent in chat to open your project in Game Studio.',
+        2800
+      );
+      return;
+    }
+    this.isConnectingWorkspace = true;
+    this.updateHeaderInputsUI();
+    try {
+      await requestBindWorkspaceFromAgent();
+      StudioNotifier.info('Requested active workspace from chat agent...', 2400);
+    } catch (err: any) {
+      StudioNotifier.error('Failed to connect workspace', err?.message || String(err));
+    } finally {
+      this.isConnectingWorkspace = false;
+      this.updateHeaderInputsUI();
+    }
+  }
+
+  private openSettings(initialTab: 'general' | 'ai' = 'general'): void {
     this.tooltipCtrl.hide();
     openStudioSettingsDialog({
       workspace: getWorkspacePath(),
@@ -861,23 +1117,23 @@ export class PlaytestStudioUI {
       dvrDurationSec: this.dvrDurationSec,
       muted: this.runner.isMuted(),
       theme: getThemePreference(),
+      preferencesPath: this.preferencesPath,
       envStatus: this.envStatus,
-      mcpConfig: this.mcpConfig,
+      initialTab,
       refreshState: async () => {
         if (!this.hostCaps.canCallServerTools) {
           return {
             envStatus: this.envStatus,
-            mcpConfig: this.mcpConfig,
           };
         }
-        const fresh = await fetchPlaytestSessionState();
+        const fresh = await fetchPlaytestSessionState(getWorkspacePath(), this.activePkg);
         this.applyPlaytestState(fresh);
         return fresh;
       },
       onPkgChange: async (nextPkg: string) => {
         this.activePkg = (nextPkg || '.').trim() || '.';
         this.updateHeaderInputsUI();
-        await savePreferences({ pkg: this.activePkg });
+        this.renderCheckoutDrawer();
       },
       onDvrDurationChange: async (sec: number) => {
         this.setDvrDurationSec(sec, false);
@@ -891,11 +1147,17 @@ export class PlaytestStudioUI {
         setThemePreference(theme);
         await savePreferences({ theme });
       },
-      onReloadMcpServer: async (update?: MCPConfigUpdate) => {
+      onOpenEnvFile: async () => {
         if (!this.hostCaps.canCallServerTools) {
           throw new Error('Not connected to the Game Studio MCP server.');
         }
-        const fresh = await reloadMcpServer(update);
+        return openPluginEnvFile();
+      },
+      onReloadMcpServer: async () => {
+        if (!this.hostCaps.canCallServerTools) {
+          throw new Error('Not connected to the Game Studio MCP server.');
+        }
+        const fresh = await reloadMcpServer();
         this.applyPlaytestState(fresh);
         return fresh;
       },
@@ -907,7 +1169,7 @@ export class PlaytestStudioUI {
     const badgeLabel = this.formatProjectBadgeLabel(ws, this.activePkg);
     const badgeTip = ws
       ? `${ws} (${this.activePkg || '.'})`
-      : 'Open a Go Ebitengine project';
+      : 'Connect this conversation workspace';
 
     this.headerEl.innerHTML = `
       <div class="zone-top-left">
@@ -929,14 +1191,69 @@ export class PlaytestStudioUI {
           class="project-pill"
           data-tip="${this.escapeAttr(badgeTip)}"
           data-axis="bottom"
-          aria-label="Open Go project and package"
+          aria-label="Inspect bound checkout packages and sprite projects"
         >
           <span id="playtest-project-text" class="project-pill-text">${this.escapeHtml(badgeLabel)}</span>
+          <span id="playtest-worktree-badge" class="project-wt-badge hidden"></span>
         </button>
       </div>
 
-      <div class="zone-top-right" role="toolbar" focusgroup="toolbar wrap" aria-label="Playtest controls">
-        <div class="palette-group" role="group" aria-label="Playback and overlays">
+      <div class="zone-top-right" role="toolbar" focusgroup="toolbar wrap" aria-label="Studio workspace and settings">
+        <div class="seg-control studio-mode-switch" role="tablist" aria-label="Studio workspace">
+          <button
+            type="button"
+            role="tab"
+            id="btn-mode-playtest"
+            class="seg-btn"
+            data-studio-mode="playtest"
+            aria-selected="true"
+            aria-pressed="true"
+          >Playtest</button>
+          <button
+            type="button"
+            role="tab"
+            id="btn-mode-sprites"
+            class="seg-btn"
+            data-studio-mode="sprites"
+            aria-selected="false"
+            aria-pressed="false"
+          >Sprites</button>
+        </div>
+
+        <button
+          type="button"
+          id="btn-open-settings"
+          class="icon-btn"
+          data-tip="Settings"
+          data-kbd="⌘,"
+          data-axis="bottom"
+          aria-label="Settings (Cmd+,)"
+        >
+          ${ICONS.settings}
+        </button>
+      </div>
+    `;
+  }
+
+  private renderAnnotationBar(): void {
+    const swatchesHtml = QA_COLOR_SWATCHES.map(
+      (s, idx) => `
+        <button
+          type="button"
+          class="qa-color-swatch"
+          data-color="${s.hex}"
+          style="background-color: ${s.hex};"
+          aria-pressed="${String(idx === 0)}"
+          data-tip="${this.escapeAttr(s.name)}"
+          data-axis="bottom"
+          aria-label="Annotation color ${this.escapeAttr(s.name)}"
+        ></button>
+      `
+    ).join('');
+
+    this.annotationBarEl.innerHTML = `
+      <div id="zone2-playtest-controls" class="zone2-playtest-controls">
+        <div id="playtest-playback-group" class="palette-group" role="toolbar" focusgroup="toolbar wrap" aria-label="Playtest controls">
           <button
             type="button"
             id="btn-build-run"
@@ -1012,166 +1329,167 @@ export class PlaytestStudioUI {
           </button>
         </div>
 
-        <button
-          type="button"
-          id="btn-open-settings"
-          class="icon-btn"
-          data-tip="Settings"
-          data-kbd="⌘,"
-          data-axis="bottom"
-          aria-label="Settings (Cmd+,)"
-        >
-          ${ICONS.settings}
-        </button>
+        <div id="playtest-dvr-cluster" class="zone2-dvr-cluster hidden">
+          <div class="strip-divider"></div>
+          <div class="strip-cluster" role="toolbar" focusgroup="toolbar wrap" aria-label="DVR annotation tools">
+            <div class="palette-group" role="group" aria-label="Annotation tools">
+              <button
+                type="button"
+                class="icon-btn ann-tool-btn"
+                data-tool="box"
+                aria-pressed="true"
+                data-tip="Bounding Box"
+                data-kbd="B"
+                data-axis="bottom"
+                aria-label="Bounding Box Tool (B)"
+              >${ICONS.box}</button>
+              <button
+                type="button"
+                class="icon-btn ann-tool-btn"
+                data-tool="arrow"
+                aria-pressed="false"
+                data-tip="Pointer Arrow"
+                data-kbd="A"
+                data-axis="bottom"
+                aria-label="Pointer Arrow Tool (A)"
+              >${ICONS.arrow}</button>
+              <button
+                type="button"
+                class="icon-btn ann-tool-btn"
+                data-tool="pen"
+                aria-pressed="false"
+                data-tip="Freehand Pen"
+                data-kbd="P"
+                data-axis="bottom"
+                aria-label="Freehand Pen Tool (P)"
+              >${ICONS.pen}</button>
+              <button
+                type="button"
+                class="icon-btn ann-tool-btn"
+                data-tool="text"
+                aria-pressed="false"
+                data-tip="Callout Note"
+                data-kbd="T"
+                data-axis="bottom"
+                aria-label="Callout Note Tool (T)"
+              >${ICONS.text}</button>
+            </div>
+
+            <div class="qa-swatch-group" role="group" aria-label="Annotation colors">
+              ${swatchesHtml}
+            </div>
+
+            <div class="strip-divider"></div>
+
+            <div class="palette-group" role="group" aria-label="Annotation history">
+              <button
+                type="button"
+                id="btn-ann-undo"
+                class="icon-btn"
+                disabled
+                data-tip="Undo"
+                data-kbd="⌘Z"
+                data-axis="bottom"
+                aria-label="Undo Annotation (Cmd+Z)"
+              >${ICONS.undo}</button>
+              <button
+                type="button"
+                id="btn-ann-redo"
+                class="icon-btn"
+                disabled
+                data-tip="Redo"
+                data-kbd="⇧⌘Z"
+                data-axis="bottom"
+                aria-label="Redo Annotation (Shift+Cmd+Z)"
+              >${ICONS.redo}</button>
+              <button
+                type="button"
+                id="btn-ann-clear"
+                class="icon-btn"
+                disabled
+                data-tip="Clear Annotations"
+                data-axis="bottom"
+                aria-label="Clear All Annotations"
+              >${ICONS.clear}</button>
+            </div>
+          </div>
+
+          <div class="strip-cluster" role="region" aria-label="2-Minute DVR Frame Scrubber">
+            <button
+              type="button"
+              id="btn-dvr-prev"
+              class="icon-btn"
+              disabled
+              data-tip="Previous Frame"
+              data-kbd="←"
+              data-axis="bottom"
+              aria-label="Step Back 1 Frame (Left Arrow)"
+            >${ICONS.stepBack}</button>
+            <input
+              type="range"
+              id="dvr-scrubber-slider"
+              class="dvr-slider"
+              min="0"
+              max="0"
+              step="1"
+              value="0"
+              disabled
+              aria-label="Scrub recorded gameplay frames"
+            />
+            <button
+              type="button"
+              id="btn-dvr-next"
+              class="icon-btn"
+              disabled
+              data-tip="Next Frame"
+              data-kbd="→"
+              data-axis="bottom"
+              aria-label="Step Forward 1 Frame (Right Arrow)"
+            >${ICONS.stepFwd}</button>
+            <span
+              id="dvr-frame-badge"
+              class="dvr-frame-badge"
+              data-tip="Live (0.0s)"
+              data-axis="bottom"
+            >0.0s</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="zone2-sprites-bar" class="zone2-sprites-bar hidden" role="status" aria-live="polite">
+        <span class="zone2-sprites-hint">${ICONS.alert}<span>AI tools disabled (.env not configured). Local import, extraction, pixel processing, and export work offline.</span></span>
+        <button type="button" id="btn-zone2-configure-ai" class="btn btn-xs btn-outline">Configure .env</button>
       </div>
     `;
   }
 
-  private renderAnnotationBar(): void {
-    const swatchesHtml = QA_COLOR_SWATCHES.map(
-      (s, idx) => `
-        <button
-          type="button"
-          class="qa-color-swatch"
-          data-color="${s.hex}"
-          style="background-color: ${s.hex};"
-          aria-pressed="${String(idx === 0)}"
-          data-tip="${this.escapeAttr(s.name)}"
-          data-axis="bottom"
-          aria-label="Annotation color ${this.escapeAttr(s.name)}"
-        ></button>
-      `
-    ).join('');
+  private syncContextualStripUI(): void {
+    const playtestWrap = this.annotationBarEl.querySelector('#zone2-playtest-controls') as HTMLElement | null;
+    const dvrCluster = this.annotationBarEl.querySelector('#playtest-dvr-cluster') as HTMLElement | null;
+    const spritesBar = this.annotationBarEl.querySelector('#zone2-sprites-bar') as HTMLElement | null;
 
-    this.annotationBarEl.innerHTML = `
-      <div class="strip-cluster" role="toolbar" focusgroup="toolbar wrap" aria-label="DVR annotation tools">
-        <div class="palette-group" role="group" aria-label="Annotation tools">
-          <button
-            type="button"
-            class="icon-btn ann-tool-btn"
-            data-tool="box"
-            aria-pressed="true"
-            data-tip="Bounding Box"
-            data-kbd="B"
-            data-axis="bottom"
-            aria-label="Bounding Box Tool (B)"
-          >${ICONS.box}</button>
-          <button
-            type="button"
-            class="icon-btn ann-tool-btn"
-            data-tool="arrow"
-            aria-pressed="false"
-            data-tip="Pointer Arrow"
-            data-kbd="A"
-            data-axis="bottom"
-            aria-label="Pointer Arrow Tool (A)"
-          >${ICONS.arrow}</button>
-          <button
-            type="button"
-            class="icon-btn ann-tool-btn"
-            data-tool="pen"
-            aria-pressed="false"
-            data-tip="Freehand Pen"
-            data-kbd="P"
-            data-axis="bottom"
-            aria-label="Freehand Pen Tool (P)"
-          >${ICONS.pen}</button>
-          <button
-            type="button"
-            class="icon-btn ann-tool-btn"
-            data-tool="text"
-            aria-pressed="false"
-            data-tip="Callout Note"
-            data-kbd="T"
-            data-axis="bottom"
-            aria-label="Callout Note Tool (T)"
-          >${ICONS.text}</button>
-        </div>
+    if (this.studioMode === 'sprites') {
+      playtestWrap?.classList.add('hidden');
+      const aiMissing = Boolean(this.envStatus && !this.envStatus.genAiConfigured);
+      spritesBar?.classList.toggle('hidden', !aiMissing);
+      this.annotationBarEl.classList.toggle('hidden', !aiMissing);
+      return;
+    }
 
-        <div class="qa-swatch-group" role="group" aria-label="Annotation colors">
-          ${swatchesHtml}
-        </div>
-
-        <div class="strip-divider"></div>
-
-        <div class="palette-group" role="group" aria-label="Annotation history">
-          <button
-            type="button"
-            id="btn-ann-undo"
-            class="icon-btn"
-            disabled
-            data-tip="Undo"
-            data-kbd="⌘Z"
-            data-axis="bottom"
-            aria-label="Undo Annotation (Cmd+Z)"
-          >${ICONS.undo}</button>
-          <button
-            type="button"
-            id="btn-ann-redo"
-            class="icon-btn"
-            disabled
-            data-tip="Redo"
-            data-kbd="⇧⌘Z"
-            data-axis="bottom"
-            aria-label="Redo Annotation (Shift+Cmd+Z)"
-          >${ICONS.redo}</button>
-          <button
-            type="button"
-            id="btn-ann-clear"
-            class="icon-btn"
-            disabled
-            data-tip="Clear Annotations"
-            data-axis="bottom"
-            aria-label="Clear All Annotations"
-          >${ICONS.clear}</button>
-        </div>
-      </div>
-
-      <div class="strip-cluster" role="region" aria-label="2-Minute DVR Frame Scrubber">
-        <button
-          type="button"
-          id="btn-dvr-prev"
-          class="icon-btn"
-          disabled
-          data-tip="Previous Frame"
-          data-kbd="←"
-          data-axis="bottom"
-          aria-label="Step Back 1 Frame (Left Arrow)"
-        >${ICONS.stepBack}</button>
-        <input
-          type="range"
-          id="dvr-scrubber-slider"
-          class="dvr-slider"
-          min="0"
-          max="0"
-          step="1"
-          value="0"
-          disabled
-          aria-label="Scrub recorded gameplay frames"
-        />
-        <button
-          type="button"
-          id="btn-dvr-next"
-          class="icon-btn"
-          disabled
-          data-tip="Next Frame"
-          data-kbd="→"
-          data-axis="bottom"
-          aria-label="Step Forward 1 Frame (Right Arrow)"
-        >${ICONS.stepFwd}</button>
-        <span
-          id="dvr-frame-badge"
-          class="dvr-frame-badge"
-          data-tip="Live (0.0s)"
-          data-axis="bottom"
-        >0.0s</span>
-      </div>
-    `;
+    spritesBar?.classList.add('hidden');
+    const hasWorkspace = Boolean(getWorkspacePath().trim());
+    playtestWrap?.classList.toggle('hidden', !hasWorkspace);
+    const showDvr = hasWorkspace && this.runner.isRunning() && this.runner.isPaused();
+    dvrCluster?.classList.toggle('hidden', !showDvr);
+    this.annotationBarEl.classList.toggle('hidden', !hasWorkspace);
   }
 
   private renderViewport(): void {
     const ws = getWorkspacePath();
     this.viewportEl.innerHTML = `
+      <!-- 0. Inline Single-Checkout Drawer (Zone 3 — strictly scoped to bound checkout) -->
+      <div id="workspace-checkout-drawer" class="checkout-drawer hidden" role="region" aria-label="Checkout packages and sprite projects"></div>
+
       <!-- 1. Ready State (before first WASM build) -->
       <div id="viewport-ready-state" class="viewport-state-panel">
         <div class="ready-card">
@@ -1180,35 +1498,30 @@ export class PlaytestStudioUI {
             <h2 class="ready-title">Ebitengine Live Playtest</h2>
           </div>
           <p class="ready-subtitle">
-            Compile and run your Go Ebitengine game at 60 FPS. Press <kbd>F8</kbd> or <kbd>\`</kbd> to pause, scrub DVR, and annotate frames.
+            Compile and run your Go Ebitengine game in WebAssembly. Press <kbd>F8</kbd> or <kbd>\`</kbd> to pause, scrub DVR, and annotate frames.
           </p>
 
-          <div class="ready-field">
-            <label for="ready-workspace-input" class="ready-field-label">Go Project Directory</label>
-            <div class="ready-input-row">
-              <input
-                type="text"
-                id="ready-workspace-input"
-                class="input-text"
-                placeholder="/path/to/ebitengine-game"
-                value="${this.escapeAttr(ws)}"
-                spellcheck="false"
-              />
-              <button
-                type="button"
-                id="btn-ready-open-project"
-                class="btn btn-sm btn-outline"
-                aria-label="Browse Go project and package"
-              >
-                ${ICONS.folder}<span>Browse</span>
+          <div id="ready-unbound-panel" class="ready-unbound-panel${ws ? ' hidden' : ''}">
+            <p id="ready-unbound-hint" class="ready-unbound-hint">
+              Pin Game Studio to this conversation's active Go project or linked worktree.
+            </p>
+            <div class="ready-actions">
+              <button type="button" id="btn-ready-connect-workspace" class="btn btn-primary btn-lg">
+                ${ICONS.sendUp}<span>Connect Workspace</span>
               </button>
             </div>
           </div>
 
-          <div class="ready-actions">
-            <button type="button" id="btn-ready-build" class="btn btn-primary btn-lg">
-              ${ICONS.play}<span>Run Game</span>
-            </button>
+          <div id="ready-bound-panel" class="ready-bound-panel${ws ? '' : ' hidden'}">
+            <div class="ready-bound-target">
+              <span id="ready-bound-icon">${ICONS.folder}</span>
+              <span id="ready-bound-name" class="mono"></span>
+            </div>
+            <div class="ready-actions">
+              <button type="button" id="btn-ready-build" class="btn btn-primary btn-lg">
+                ${ICONS.play}<span>Run Game</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1282,11 +1595,15 @@ export class PlaytestStudioUI {
           <pre id="logs-drawer-content" class="logs-drawer-pre">No WASM console output recorded yet.</pre>
         </div>
       </div>
+
+      <!-- 4. Interactive Sprite & Animation Editor Stage -->
+      <div id="viewport-sprite-editor" class="sprite-editor-stage hidden"></div>
     `;
 
     this.readyStateEl = this.viewportEl.querySelector('#viewport-ready-state') as HTMLElement;
     this.errorStateEl = this.viewportEl.querySelector('#viewport-error-state') as HTMLElement;
     this.gameStageEl = this.viewportEl.querySelector('#viewport-game-stage') as HTMLElement;
+    this.spriteEditorStageEl = this.viewportEl.querySelector('#viewport-sprite-editor') as HTMLElement;
     this.runnerMountEl = this.viewportEl.querySelector('#wasm-runner-mount') as HTMLElement;
     this.annotationStageEl = this.viewportEl.querySelector('#annotation-stage') as HTMLElement;
     this.focusPillEl = this.viewportEl.querySelector('#focus-status-pill') as HTMLElement;
@@ -1308,6 +1625,17 @@ export class PlaytestStudioUI {
       <!-- (b) M3 Input Chip Context Tray + Save Local Copy -->
       <div class="dock-tray">
         <div class="dock-chips" role="group" aria-label="Context attachments">
+          <button
+            type="button"
+            id="chip-sprite-context"
+            class="m3-chip hidden"
+            aria-pressed="true"
+            data-tip="Include active Sprite Studio character and files"
+            data-axis="top"
+          >
+            ${ICONS.sprites}<span id="chip-sprite-label">Sprite Studio</span>
+          </button>
+
           <button
             type="button"
             id="chip-build-error"
@@ -1334,7 +1662,7 @@ export class PlaytestStudioUI {
               id="chip-clip"
               class="m3-chip"
               aria-pressed="false"
-              data-tip="Include 60 FPS H.264 DVR clip"
+              data-tip="Include H.264 DVR clip"
               data-axis="top"
             >
               ${ICONS.dvrClip}<span>Clip</span>
@@ -1420,43 +1748,34 @@ export class PlaytestStudioUI {
   }
 
   private bindEvents(): void {
-    const readyWsInput = this.viewportEl.querySelector('#ready-workspace-input') as HTMLInputElement;
-
-    const syncWs = (val: string) => {
-      setWorkspacePath(val);
-      if (readyWsInput && readyWsInput.value !== val) readyWsInput.value = val;
-      this.updateHeaderInputsUI();
-    };
-
-    readyWsInput?.addEventListener('input', () => {
-      syncWs(readyWsInput.value);
-    });
-    readyWsInput?.addEventListener('keydown', (e: KeyboardEvent) => {
-      if (e.key === 'Enter' && !e.isComposing) {
-        e.preventDefault();
-        syncWs(readyWsInput.value);
-        void this.handleBuildAndRun();
-      }
-    });
-
     this.headerEl.querySelector('#playtest-project-label')?.addEventListener('click', () => {
-      this.openProjectPicker();
+      this.toggleCheckoutDrawer();
     });
-    this.viewportEl.querySelector('#btn-ready-open-project')?.addEventListener('click', () => {
-      this.openProjectPicker();
+    this.viewportEl.querySelector('#btn-ready-connect-workspace')?.addEventListener('click', () => {
+      void this.handleConnectWorkspace();
     });
     this.headerEl.querySelector('#btn-open-settings')?.addEventListener('click', () => {
       this.openSettings();
     });
 
-    onWorkspaceChange(() => this.updateHeaderInputsUI());
+    this.headerEl.querySelectorAll<HTMLButtonElement>('[data-studio-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.studioMode === 'sprites' ? 'sprites' : 'playtest';
+        this.setStudioMode(mode);
+      });
+    });
 
-    // Build & Run buttons
-    this.headerEl.querySelector('#btn-build-run')?.addEventListener('click', () => {
+    onWorkspaceChange(() => {
+      this.updateHeaderInputsUI();
+      this.syncContextualStripUI();
+      void this.spriteEditor.onWorkspaceChanged();
+    });
+
+    // Build & Run buttons (Zone 2 + Ready Card)
+    this.annotationBarEl.querySelector('#btn-build-run')?.addEventListener('click', () => {
       void this.handleBuildAndRun();
     });
     this.viewportEl.querySelector('#btn-ready-build')?.addEventListener('click', () => {
-      if (readyWsInput) syncWs(readyWsInput.value);
       void this.handleBuildAndRun();
     });
     this.viewportEl.querySelector('#btn-retry-build')?.addEventListener('click', () => {
@@ -1468,8 +1787,8 @@ export class PlaytestStudioUI {
       void this.handleSendBuildErrorToChat();
     });
 
-    // Pause & Annotate toggle button
-    this.headerEl.querySelector('#btn-pause-toggle')?.addEventListener('click', () => {
+    // Pause & Annotate toggle button (Zone 2)
+    this.annotationBarEl.querySelector('#btn-pause-toggle')?.addEventListener('click', () => {
       this.runner.togglePause();
     });
 
@@ -1478,17 +1797,17 @@ export class PlaytestStudioUI {
       this.showReadyStateView();
     });
 
-    // Keypad toggle
-    this.headerEl.querySelector('#btn-keypad-toggle')?.addEventListener('click', () => {
+    // Keypad toggle (Zone 2)
+    this.annotationBarEl.querySelector('#btn-keypad-toggle')?.addEventListener('click', () => {
       this.keypadVisible = !this.keypadVisible;
       this.keypadOverlayEl.classList.toggle('hidden', !this.keypadVisible);
-      this.headerEl
+      this.annotationBarEl
         .querySelector('#btn-keypad-toggle')
         ?.setAttribute('aria-pressed', String(this.keypadVisible));
     });
 
-    // Mute toggle
-    this.headerEl.querySelector('#btn-mute-toggle')?.addEventListener('click', () => {
+    // Mute toggle (Zone 2)
+    this.annotationBarEl.querySelector('#btn-mute-toggle')?.addEventListener('click', () => {
       const muted = this.runner.toggleMuted();
       this.applyMutedState(muted);
       void savePreferences({ muted }).catch((err) => {
@@ -1496,21 +1815,24 @@ export class PlaytestStudioUI {
       });
     });
 
-    // Logs drawer toggle
-    this.headerEl.querySelector('#btn-logs-toggle')?.addEventListener('click', () => {
+    // Logs drawer toggle (Zone 2)
+    this.annotationBarEl.querySelector('#btn-logs-toggle')?.addEventListener('click', () => {
       this.logsDrawerVisible = !this.logsDrawerVisible;
       this.logsDrawerEl.classList.toggle('hidden', !this.logsDrawerVisible);
-      this.headerEl
+      this.annotationBarEl
         .querySelector('#btn-logs-toggle')
         ?.setAttribute('aria-pressed', String(this.logsDrawerVisible));
     });
-    this.headerEl.querySelector('#btn-fullscreen-toggle')?.addEventListener('click', () => {
+    this.annotationBarEl.querySelector('#btn-fullscreen-toggle')?.addEventListener('click', () => {
       void this.handleToggleDisplayMode();
+    });
+    this.annotationBarEl.querySelector('#btn-zone2-configure-ai')?.addEventListener('click', () => {
+      this.openSettings('ai');
     });
     this.viewportEl.querySelector('#btn-close-logs')?.addEventListener('click', () => {
       this.logsDrawerVisible = false;
       this.logsDrawerEl.classList.add('hidden');
-      this.headerEl.querySelector('#btn-logs-toggle')?.setAttribute('aria-pressed', 'false');
+      this.annotationBarEl.querySelector('#btn-logs-toggle')?.setAttribute('aria-pressed', 'false');
     });
     this.viewportEl.querySelector('#btn-clear-logs')?.addEventListener('click', () => {
       this.runner.clearConsoleLogs();
@@ -1614,6 +1936,10 @@ export class PlaytestStudioUI {
     });
 
     // Zone 4: Context chips
+    this.bugBarEl.querySelector('#chip-sprite-context')?.addEventListener('click', () => {
+      this.includeSpriteContext = !this.includeSpriteContext;
+      this.syncDockUI();
+    });
     this.bugBarEl.querySelector('#chip-frame')?.addEventListener('click', () => {
       this.captureMode = 'frame';
       this.syncDockUI();
@@ -1649,7 +1975,12 @@ export class PlaytestStudioUI {
 
     // Zone 4: Auto-growing IME-safe composer + Attach / Send buttons
     const composer = this.bugBarEl.querySelector('#bug-note-input') as HTMLTextAreaElement;
-    composer.addEventListener('input', () => this.autoResizeComposer(composer));
+    composer.addEventListener('input', () => {
+      this.autoResizeComposer(composer);
+      if (this.studioMode === 'sprites') {
+        this.syncDockUI();
+      }
+    });
     composer.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== 'Enter') return;
@@ -1760,6 +2091,10 @@ export class PlaytestStudioUI {
 
   private async handleDockSend(): Promise<void> {
     if (!this.hasActionableContext() || this.isDockBusy) return;
+    if (this.studioMode === 'sprites') {
+      await this.handleSendOrAttachSpriteContext('send');
+      return;
+    }
     if (this.isBuildErrorMode()) {
       await this.handleSendBuildErrorToChat();
       return;
@@ -1773,6 +2108,10 @@ export class PlaytestStudioUI {
 
   private async handleDockAttach(): Promise<void> {
     if (!this.hasActionableContext() || this.isDockBusy) return;
+    if (this.studioMode === 'sprites') {
+      await this.handleSendOrAttachSpriteContext('attach');
+      return;
+    }
     if (this.isBuildErrorMode()) {
       await this.handleAttachBuildErrorToChat();
       return;
@@ -1781,6 +2120,42 @@ export class PlaytestStudioUI {
       await this.handleAttachVideoToChat();
     } else {
       await this.handleAttachBugToChat();
+    }
+  }
+
+  private async handleSendOrAttachSpriteContext(mode: 'send' | 'attach'): Promise<void> {
+    const note = this.getComposerElement()?.value.trim() || '';
+    const ctx = this.spriteEditor.getContextSummary();
+    const includeFiles = this.includeSpriteContext && this.hasSpriteContext();
+    const message = formatSpriteContextMessage({
+      characterName: ctx.characterName,
+      style: ctx.style,
+      refPath: includeFiles ? ctx.refPath : undefined,
+      atlasPngPath: includeFiles ? ctx.atlasPngPath : undefined,
+      atlasJsonPath: includeFiles ? ctx.atlasJsonPath : undefined,
+      activeAction: includeFiles ? ctx.activeAction : undefined,
+      activePngPath: includeFiles ? ctx.activePngPath : undefined,
+      tags: includeFiles ? ctx.tags : undefined,
+      note,
+    });
+
+    this.setDockBusy(true, mode);
+    try {
+      await sendSpriteContextToChat(message, mode);
+      if (mode === 'attach') {
+        this.attachedSummary = `Sprite (${ctx.characterName})`;
+        StudioNotifier.success(`Attached Sprite Studio context for ${ctx.characterName}.`);
+      } else {
+        StudioNotifier.success(`Sent Sprite Studio context for ${ctx.characterName} to chat.`);
+      }
+      this.clearComposer();
+    } catch (err: any) {
+      StudioNotifier.error(
+        mode === 'attach' ? 'Failed to attach Sprite Studio context' : 'Failed to send Sprite Studio context',
+        err?.message || String(err)
+      );
+    } finally {
+      this.setDockBusy(false);
     }
   }
 
@@ -1805,11 +2180,11 @@ export class PlaytestStudioUI {
 
     const workspace = getWorkspacePath().trim();
     if (!workspace) {
-      StudioNotifier.error(
-        'Missing Go Workspace Path',
-        'Click the project selector in the header bar to choose your Ebitengine Go project.'
+      StudioNotifier.info(
+        'Connect this conversation\'s workspace first to compile and run Go WASM.',
+        2800
       );
-      this.openProjectPicker();
+      void this.handleConnectWorkspace();
       return;
     }
 
@@ -1819,8 +2194,24 @@ export class PlaytestStudioUI {
     this.syncDockUI();
 
     try {
+      if (workspace !== this.lastResolvedWorkspace) {
+        const resolved = await resolveWorkspace({
+          workspace,
+          pkg: this.activePkg !== '.' ? this.activePkg : undefined,
+        });
+        this.activeGitMeta = resolved.info.git ?? null;
+        setWorkspaceGitMeta(this.activeGitMeta);
+        this.lastResolvedWorkspace = resolved.info.workspace;
+        this.discoveredPackages = resolved.info.packages;
+        this.activePkg = resolved.info.pkg;
+        this.workspaceSpriteProjects = resolved.spriteProjects || [];
+        this.spriteEditor.resetForWorkspace(resolved.info.workspace, this.workspaceSpriteProjects);
+        this.updateHeaderInputsUI();
+        this.renderCheckoutDrawer();
+      }
+
       StudioNotifier.info(`Compiling Go WASM (${this.activePkg || '.'})...`, 2500);
-      const headerBtn = this.headerEl.querySelector('#btn-build-run') as HTMLButtonElement | null;
+      const headerBtn = this.annotationBarEl.querySelector('#btn-build-run') as HTMLButtonElement | null;
       const result = await buildWasm({
         workspace,
         pkg: this.activePkg,
@@ -1852,7 +2243,7 @@ export class PlaytestStudioUI {
       this.annotator.resetHistory();
       await this.runner.launchBuild(result.buildId, result.runnerUrl);
 
-      const pauseBtn = this.headerEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
+      const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
       if (pauseBtn) {
         pauseBtn.disabled = false;
       }
@@ -1872,7 +2263,7 @@ export class PlaytestStudioUI {
   }
 
   private handlePauseStateChanged(paused: boolean): void {
-    const pauseBtn = this.headerEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
+    const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
 
     if (paused) {
       if (pauseBtn) {
@@ -1882,7 +2273,7 @@ export class PlaytestStudioUI {
         pauseBtn.setAttribute('aria-label', 'Resume Gameplay (F8)');
       }
 
-      this.annotationBarEl.classList.remove('hidden');
+      this.syncContextualStripUI();
       this.annotationStageEl.classList.remove('hidden');
 
       void this.ensurePausedFrameLoaded(true);
@@ -1900,7 +2291,7 @@ export class PlaytestStudioUI {
 
       this.h264Scrubber.cancel();
       this.annotator.resetHistory();
-      this.annotationBarEl.classList.add('hidden');
+      this.syncContextualStripUI();
       this.annotationStageEl.classList.add('hidden');
       this.runner.focus();
     }
@@ -2055,7 +2446,7 @@ export class PlaytestStudioUI {
   }
 
   private updateLogsUI(logs: string[]): void {
-    const badge = this.headerEl.querySelector('#logs-count-badge');
+    const badge = this.annotationBarEl.querySelector('#logs-count-badge');
     if (badge) {
       badge.textContent = String(logs.length);
     }
@@ -2071,16 +2462,58 @@ export class PlaytestStudioUI {
     }
   }
 
+  public setStudioMode(mode: 'playtest' | 'sprites'): void {
+    this.studioMode = mode;
+    this.tooltipCtrl.hide();
+
+    this.headerEl.querySelectorAll<HTMLButtonElement>('[data-studio-mode]').forEach((btn) => {
+      const selected = btn.dataset.studioMode === mode;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('aria-pressed', String(selected));
+    });
+
+    if (mode === 'sprites') {
+      if (this.runner.isRunning() && !this.runner.isPaused()) {
+        this.runner.togglePause();
+      }
+      this.readyStateEl.classList.add('hidden');
+      this.errorStateEl.classList.add('hidden');
+      this.gameStageEl.classList.add('hidden');
+      this.spriteEditorStageEl.classList.remove('hidden');
+      this.syncContextualStripUI();
+      this.syncDockUI();
+      void this.spriteEditor.activate();
+      return;
+    }
+
+    this.spriteEditor.deactivate();
+    this.spriteEditorStageEl.classList.add('hidden');
+
+    if (this.lastPlaytestPanel === 'game') {
+      this.gameStageEl.classList.remove('hidden');
+    } else if (this.lastPlaytestPanel === 'error') {
+      this.errorStateEl.classList.remove('hidden');
+    } else {
+      this.readyStateEl.classList.remove('hidden');
+    }
+    this.syncContextualStripUI();
+    this.syncDockUI();
+  }
+
   public showReadyStateView(): void {
+    this.lastPlaytestPanel = 'ready';
+    if (this.studioMode !== 'playtest') {
+      this.setStudioMode('playtest');
+    }
     this.runner.destroy();
     this.lastBuildFailure = null;
-    this.annotationBarEl.classList.add('hidden');
     this.annotationStageEl.classList.add('hidden');
     this.gameStageEl.classList.add('hidden');
     this.errorStateEl.classList.add('hidden');
+    this.spriteEditorStageEl.classList.add('hidden');
     this.readyStateEl.classList.remove('hidden');
 
-    const pauseBtn = this.headerEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
+    const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
     if (pauseBtn) {
       pauseBtn.disabled = true;
       pauseBtn.innerHTML = ICONS.pause;
@@ -2091,28 +2524,40 @@ export class PlaytestStudioUI {
 
     this.setBuildButtonsLoading(false);
     this.updateHeaderInputsUI();
+    this.syncContextualStripUI();
     this.syncDockUI();
   }
 
   private showActiveGameStage(): void {
+    this.lastPlaytestPanel = 'game';
+    if (this.studioMode !== 'playtest') {
+      this.setStudioMode('playtest');
+    }
     this.readyStateEl.classList.add('hidden');
     this.errorStateEl.classList.add('hidden');
+    this.spriteEditorStageEl.classList.add('hidden');
     this.gameStageEl.classList.remove('hidden');
+    this.syncContextualStripUI();
     this.syncDockUI();
   }
 
   private showBuildErrorView(failure: BuildWasmFailure): void {
+    this.lastPlaytestPanel = 'error';
+    if (this.studioMode !== 'playtest') {
+      this.setStudioMode('playtest');
+    }
     this.runner.destroy();
-    this.annotationBarEl.classList.add('hidden');
     this.readyStateEl.classList.add('hidden');
     this.gameStageEl.classList.add('hidden');
+    this.spriteEditorStageEl.classList.add('hidden');
     this.errorStateEl.classList.remove('hidden');
 
-    const pauseBtn = this.headerEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
+    const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
     if (pauseBtn) {
       pauseBtn.disabled = true;
       pauseBtn.setAttribute('aria-pressed', 'false');
     }
+    this.syncContextualStripUI();
 
     const titleEl = this.viewportEl.querySelector('#error-state-title');
     const metaEl = this.viewportEl.querySelector('#error-state-meta');
@@ -2130,7 +2575,7 @@ export class PlaytestStudioUI {
   }
 
   private showRuntimePanicView(panicMessage: string): void {
-    const ws = getWorkspacePath() || '.';
+    const ws = getWorkspacePath().trim();
     this.lastBuildFailure = {
       ok: false,
       status: 422,
@@ -2342,7 +2787,7 @@ export class PlaytestStudioUI {
 
     const liveCanvas = this.runner.getFrozenCanvas();
     if (!liveCanvas || liveCanvas.width <= 0 || liveCanvas.height <= 0) {
-      throw new Error('No live game canvas or 60 FPS DVR frames captured yet to encode MP4.');
+      throw new Error('No live game canvas or DVR frames captured yet to encode MP4.');
     }
     const liveW = liveCanvas.width;
     const liveH = liveCanvas.height;
@@ -2448,7 +2893,7 @@ export class PlaytestStudioUI {
     this.setDockBusy(true, 'send');
 
     try {
-      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s 60 FPS DVR clip (.mp4)...`, 2200);
+      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s DVR clip (.mp4)...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('send');
       const res = await sendBugToChat(payload);
       StudioNotifier.success(
@@ -2469,7 +2914,7 @@ export class PlaytestStudioUI {
     this.setDockBusy(true, 'attach');
 
     try {
-      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s 60 FPS DVR clip (.mp4) to attach...`, 2200);
+      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s DVR clip (.mp4) to attach...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('attach');
       const res = await attachBugToChat(payload);
       const logsSuffix = this.includeLogs ? ' + Logs' : '';
@@ -2495,7 +2940,7 @@ export class PlaytestStudioUI {
     this.setDockBusy(true, 'download');
 
     try {
-      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s 60 FPS DVR clip (.mp4) to save...`, 2200);
+      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s DVR clip (.mp4) to save...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('download');
       const res = await downloadCaptureFile(payload);
       if (res.cancelled) {
@@ -2603,7 +3048,7 @@ export class PlaytestStudioUI {
   }
 
   private setBuildButtonsLoading(loading: boolean): void {
-    const headerBtn = this.headerEl.querySelector('#btn-build-run') as HTMLButtonElement | null;
+    const headerBtn = this.annotationBarEl.querySelector('#btn-build-run') as HTMLButtonElement | null;
     const readyBtn = this.viewportEl.querySelector('#btn-ready-build') as HTMLButtonElement | null;
 
     if (headerBtn) {
@@ -2632,28 +3077,81 @@ export class PlaytestStudioUI {
   }
 
   private updateHeaderInputsUI(): void {
-    const ws = getWorkspacePath();
-    const readyWsInput = this.viewportEl.querySelector(
-      '#ready-workspace-input'
-    ) as HTMLInputElement | null;
-    if (readyWsInput && readyWsInput.value !== ws) {
-      readyWsInput.value = ws;
-    }
+    const ws = getWorkspacePath().trim();
     const projectPillEl = this.headerEl.querySelector(
       '#playtest-project-label'
     ) as HTMLElement | null;
     const projectTextEl = this.headerEl.querySelector(
       '#playtest-project-text'
     ) as HTMLElement | null;
+    const wtBadgeEl = this.headerEl.querySelector(
+      '#playtest-worktree-badge'
+    ) as HTMLElement | null;
+
     if (projectTextEl) {
       projectTextEl.textContent = this.formatProjectBadgeLabel(ws, this.activePkg);
     }
+    if (wtBadgeEl) {
+      if (ws && this.activeGitMeta?.isWorktree) {
+        wtBadgeEl.innerHTML = ICONS.gitBranch;
+        wtBadgeEl.classList.remove('hidden');
+      } else {
+        wtBadgeEl.innerHTML = '';
+        wtBadgeEl.classList.add('hidden');
+      }
+    }
     if (projectPillEl) {
-      const tip = ws
-        ? `${ws} (${this.activePkg || '.'})`
-        : 'Open a Go Ebitengine project';
+      const isLinkedWT = Boolean(ws && this.activeGitMeta?.isWorktree);
+      projectPillEl.classList.toggle('is-worktree', isLinkedWT);
+      let tip = 'Connect this conversation\'s active workspace';
+      if (ws) {
+        if (isLinkedWT) {
+          const repo = this.activeGitMeta?.repoName || ws.split('/').filter(Boolean).pop() || ws;
+          const branch = this.activeGitMeta?.branch || 'detached';
+          tip = `${repo} · ${branch}`;
+        } else {
+          tip = `${ws} (${this.activePkg || '.'})`;
+        }
+      }
       projectPillEl.setAttribute('data-tip', tip);
-      projectPillEl.setAttribute('aria-label', `Project: ${tip}`);
+      projectPillEl.setAttribute('aria-label', ws ? `Target: ${tip}` : tip);
+    }
+
+    const unboundPanel = this.viewportEl.querySelector('#ready-unbound-panel') as HTMLElement | null;
+    const boundPanel = this.viewportEl.querySelector('#ready-bound-panel') as HTMLElement | null;
+    if (unboundPanel) unboundPanel.classList.toggle('hidden', Boolean(ws));
+    if (boundPanel) boundPanel.classList.toggle('hidden', !ws);
+
+    const connectBtn = this.viewportEl.querySelector(
+      '#btn-ready-connect-workspace'
+    ) as HTMLButtonElement | null;
+    const unboundHint = this.viewportEl.querySelector('#ready-unbound-hint') as HTMLElement | null;
+    if (connectBtn) {
+      connectBtn.hidden = !this.hostCaps.canMessage;
+      connectBtn.disabled = this.isConnectingWorkspace;
+      connectBtn.innerHTML = this.isConnectingWorkspace
+        ? `${ICONS.spinner}<span>Connecting...</span>`
+        : `${ICONS.sendUp}<span>Connect Workspace</span>`;
+    }
+    if (unboundHint && !this.hostCaps.canMessage) {
+      unboundHint.textContent =
+        'Ask the agent in chat to open your project in Game Studio with open_playtest.';
+    }
+
+    const boundIcon = this.viewportEl.querySelector('#ready-bound-icon') as HTMLElement | null;
+    const boundName = this.viewportEl.querySelector('#ready-bound-name') as HTMLElement | null;
+    if (boundIcon) {
+      boundIcon.innerHTML =
+        ws && this.activeGitMeta?.isWorktree ? ICONS.gitBranch : ICONS.folder;
+    }
+    if (boundName && ws) {
+      const repo = this.activeGitMeta?.repoName || ws.split('/').filter(Boolean).pop() || ws;
+      const pkgSuffix = this.activePkg && this.activePkg !== '.' ? ` (${this.activePkg})` : '';
+      const branchSuffix =
+        this.activeGitMeta?.isWorktree && this.activeGitMeta?.branch
+          ? ` · ${this.activeGitMeta.branch}`
+          : '';
+      boundName.textContent = `${repo}${pkgSuffix}${branchSuffix}`;
     }
   }
 

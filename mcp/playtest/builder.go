@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -212,11 +212,6 @@ func (s *Service) CompileGoWasm(ctx context.Context, workspace, pkg string) (Bui
 		}
 	}
 	s.buildsMu.Unlock()
-
-	_, _ = s.state.Update(func(st *PersistedState) {
-		st.LastWorkspace = resolvedWorkspace
-		st.LastPkg = resolvedPkg
-	})
 
 	tok := url.QueryEscape(s.token)
 	bid := url.QueryEscape(buildID)

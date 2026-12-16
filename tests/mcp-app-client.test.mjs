@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -219,6 +219,10 @@ test('Runner bootstrap config requires wasmToken for non-demo launch and attache
     JSON.stringify({ runnerId: 1, demoMode: true, wasmBinaryUrl: '' })
   );
   assert.equal(demo.demoMode, true);
+
+  const runnerHtml = fs.readFileSync(path.join(repoRoot, 'mcp', 'playtest', 'assets', 'runner.html'), 'utf8');
+  assert.match(runnerHtml, /__playtestMasterGain/, 'runner.html must route WebAudio output through a master GainNode for reliable muting');
+  assert.match(runnerHtml, /prototype\.resume\s*=/, 'runner.html must guard AudioContext.prototype.resume against Ebitengine/oto unmuting on input');
 });
 
 test('computeBlitDestRect preserves aspect ratio when fitting resized viewports into locked DVR encoder dimensions', async () => {
@@ -469,6 +473,7 @@ test('UI chrome, modals, and index.html contain zero OS emojis', () => {
     path.join(repoRoot, 'src', 'ui', 'icons.ts'),
     path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'),
     path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'),
+    path.join(repoRoot, 'src', 'ui', 'SpriteEditorView.ts'),
     path.join(repoRoot, 'src', 'utils', 'api.ts'),
   ];
   // Match pictographic/presentation emojis and symbol variation selectors banned from studio chrome
@@ -484,18 +489,190 @@ test('UI chrome, modals, and index.html contain zero OS emojis', () => {
   }
 });
 
-test('Settings dialog bundle includes MCP Server configuration panel and reload tool wiring', () => {
+test('Settings dialog bundle uses read-only Layer 1 .env card, four-zone separation, and setup-ai artifacts', () => {
   const appHtmlPath = path.join(repoRoot, 'mcp', 'playtest', 'assets', 'app.html');
   const html = fs.readFileSync(appHtmlPath, 'utf-8');
   for (const token of [
-    'MCP Server',
-    'Google Cloud project',
-    'Region',
-    'Gemini API key',
-    'Reload MCP Server',
+    'AI Authentication (Read-Only)',
+    'Active backend',
+    'Resolved source',
+    'Open .env',
+    'Refresh Status',
+    'playtest_open_env',
     'playtest_reload_mcp',
+    'com.google.antigravity/toggle-aux-pane',
+    'preferences.json',
+    'zone2-playtest-controls',
+    'zone2-sprites-bar',
+    'btn-zone2-configure-ai',
   ]) {
     assert.ok(html.includes(token), `Expected bundled app.html to include ${JSON.stringify(token)}`);
   }
   assert.ok(!html.includes('btn-open-mcp-tab'), 'General tab must not duplicate an MCP navigation button');
+  assert.ok(!html.includes('settings-mcp-apikey'), 'Settings iframe must never accept or store API keys');
+  assert.ok(!html.includes('settings-mcp-project'), 'Settings iframe must never override Layer 1 Google Cloud project');
+  assert.ok(!html.includes('settings-mcp-location'), 'Settings iframe must never override Layer 1 Google Cloud region');
+  assert.ok(!html.includes('data-mcp-auth'), 'Settings iframe must never override Layer 1 auth mode');
+
+  // Verify single <dialog closedby="any"> rule (strictly Settings, zero popup dialogs in SpriteEditorView/index.html)
+  const spriteViewSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'SpriteEditorView.ts'), 'utf-8');
+  const indexHtmlSrc = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf-8');
+  const modalsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'), 'utf-8');
+  assert.ok(!spriteViewSrc.includes('<dialog'), 'SpriteEditorView must use inline drawers instead of <dialog>');
+  assert.ok(!indexHtmlSrc.includes('<dialog'), 'index.html must not contain extra <dialog> elements');
+  assert.equal((modalsSrc.match(/createElement\(['"]dialog['"]\)/g) || []).length, 1, 'Exactly one <dialog> (Settings) allowed');
+
+  // Verify setup-ai skill, executable setup-env.sh (0755), rules/AGENTS.md, and plugin.json setup prompt
+  assert.ok(fs.existsSync(path.join(repoRoot, 'skills', 'setup-ai', 'SKILL.md')), 'skills/setup-ai/SKILL.md must exist');
+  assert.ok(fs.existsSync(path.join(repoRoot, 'rules', 'AGENTS.md')), 'rules/AGENTS.md must exist');
+  const setupEnvStat = fs.statSync(path.join(repoRoot, 'scripts', 'setup-env.sh'));
+  assert.equal(setupEnvStat.mode & 0o111, 0o111, 'scripts/setup-env.sh must be executable (0755)');
+  const pluginManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin.json'), 'utf-8'));
+  assert.ok(
+    Array.isArray(pluginManifest.suggestedPrompts) &&
+      pluginManifest.suggestedPrompts.some((p) => /AI credentials/i.test(p)),
+    'plugin.json must include one suggestedPrompts setup chip for AI credentials'
+  );
+});
+
+test('Sprite Studio playback sequence, context envelope, and bundle wiring', async () => {
+  const { buildPlaybackSequence, formatGaitQCPill } = await import('../src/ui/SpriteEditorView.ts');
+  const { formatSpriteContextMessage, formatConnectWorkspaceMessage } = await import('../src/utils/api.ts');
+
+  assert.equal(formatGaitQCPill(null), null);
+  const passPill = formatGaitQCPill({
+    passed: true,
+    frameCount: 4,
+    headPixelBoilPct: 3.2,
+    hatTipWobblePx: 0.5,
+    headWidthJitterPx: 0,
+    torsoCxWobblePx: 0.8,
+    neckShearSpanPx: 0.6,
+    floatingFootAlert: false,
+    minFootSpanPx: 8,
+    bobSpanPx: 1,
+    clipFrames: 0,
+    emptyFrames: 0,
+    issues: [],
+  });
+  assert.equal(passPill?.label, 'QC PASS');
+  assert.equal(passPill?.passed, true);
+
+  const failPill = formatGaitQCPill({
+    passed: false,
+    frameCount: 4,
+    headPixelBoilPct: 24.5,
+    hatTipWobblePx: 1.0,
+    headWidthJitterPx: 0,
+    torsoCxWobblePx: 3.4,
+    neckShearSpanPx: 1.0,
+    floatingFootAlert: true,
+    minFootSpanPx: 4,
+    bobSpanPx: 2,
+    clipFrames: 0,
+    emptyFrames: 0,
+    issues: ['floating foot alert', 'excessive torso wobble'],
+  });
+  assert.equal(failPill?.passed, false);
+  assert.match(failPill?.label || '', /^QC: /);
+
+  assert.deepEqual(buildPlaybackSequence(4, null), [0, 1, 2, 3]);
+  assert.deepEqual(buildPlaybackSequence(5, null, new Set([1, 3])), [0, 2, 4]);
+  assert.deepEqual(
+    buildPlaybackSequence(6, { name: 'run', from: 1, to: 4, direction: 'forward' }),
+    [1, 2, 3, 4]
+  );
+  assert.deepEqual(
+    buildPlaybackSequence(6, { name: 'rewind', from: 1, to: 4, direction: 'reverse' }),
+    [4, 3, 2, 1]
+  );
+  assert.deepEqual(
+    buildPlaybackSequence(6, { name: 'idle', from: 0, to: 3, direction: 'pingpong' }),
+    [0, 1, 2, 3, 2, 1]
+  );
+  assert.deepEqual(
+    buildPlaybackSequence(2, { name: 'clamped', from: 0, to: 99, direction: 'pingpong' }),
+    [0, 1]
+  );
+
+  const spriteMsg = formatSpriteContextMessage({
+    characterName: 'knight',
+    style: 'pixel-art',
+    refPath: '/tmp/game/assets/raw/knight/knight_reference.png',
+    atlasPngPath: '/tmp/game/internal/assets/knight.png',
+    atlasJsonPath: '/tmp/game/internal/assets/knight.json',
+    tags: ['idle', 'run', 'attack'],
+    note: 'Wire this atlas into internal/game/player.go',
+    workspace: '/tmp/game',
+  });
+  assert.ok(spriteMsg.startsWith('[Game Studio · Sprite Studio]\nWire this atlas into internal/game/player.go\n\n'));
+  assert.ok(spriteMsg.includes('File: /tmp/game/internal/assets/knight.png'));
+  assert.ok(spriteMsg.includes('Manifest: /tmp/game/internal/assets/knight.json'));
+  assert.ok(spriteMsg.includes('Target: knight (pixel-art) · animations: idle, run, attack'));
+  assert.ok(spriteMsg.includes('Workspace: /tmp/game'));
+  assert.doesNotMatch(spriteMsg, /^###|\*\*|```|`/m, 'Sprite context message must not contain raw Markdown syntax');
+
+  const wtSpriteMsg = formatSpriteContextMessage({
+    characterName: 'knight',
+    style: 'pixel-art',
+    atlasPngPath: '/tmp/wt/internal/assets/knight.png',
+    workspace: '/tmp/wt',
+    worktreeBranch: 'feat-pixel-art',
+  });
+  assert.ok(wtSpriteMsg.includes('Worktree: feat-pixel-art (linked)'));
+  assert.ok(!spriteMsg.includes('Worktree:'), 'Primary checkout envelope must omit Worktree line');
+
+  const connectMsg = formatConnectWorkspaceMessage();
+  assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
+  assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m);
+
+  const appHtmlPath = path.join(repoRoot, 'mcp', 'playtest', 'assets', 'app.html');
+  const html = fs.readFileSync(appHtmlPath, 'utf-8');
+  for (const token of [
+    'btn-mode-sprites',
+    '1. Character Reference',
+    'Import...',
+    'btn-view-ref',
+    'drawer-ref-preview',
+    'drawer-ref-template',
+    'Template',
+    '2. Actions',
+    'a. Video Reference',
+    'Generate with Omni',
+    'Open Video...',
+    'b. Extract Action',
+    'Extract Frames',
+    '3. Generate Master Sheet',
+    '4. Export Sprite',
+    'Export .aseprite',
+    'Compare Ref',
+    'Fix Frame',
+    'Editing Chroma Layer',
+    'chip-sprite-context',
+    'playtest_sprite_generate_ref',
+    'playtest_sprite_generate_video',
+    'playtest_sprite_extract_action',
+    'playtest_sprite_mask_edit',
+    'playtest_sprite_pack_atlas',
+    'playtest_sprite_export',
+    'playtest_sprite_project_save',
+    'playtest_sprite_project_load',
+    'playtest_pixel_process',
+    'Pixel Process',
+    'RGB333',
+    'sprite-gait-qc-pill',
+    'playtest_fs_pick_file',
+    'playtest_fs_save_file',
+    'playtest_resolve_workspace',
+    'Connect Workspace',
+    'workspace-checkout-drawer',
+    'btn-project-open',
+    'btn-project-save',
+    'btn-project-save-as',
+    '/playtest/ref-template',
+  ]) {
+    assert.ok(html.includes(token), `Expected bundled app.html to include ${JSON.stringify(token)}`);
+  }
+  assert.ok(!html.includes('playtest_fs_pick_directory'), 'Side panel must not expose cross-repo folder picker tool');
+  assert.ok(!html.includes('wt · '), 'Zone 1 linked worktree must use a monochrome icon, never raw wt text');
 });

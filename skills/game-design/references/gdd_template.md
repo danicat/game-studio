@@ -38,15 +38,15 @@
 | `ActionInspect / Special` | `E` / `C` / `Tab` / Middle Click | Button West/North (`X` / `Y`) | Long Press |
 | `ActionPause` | `Escape` / `P` | Start / Options | Pause Icon Button |
 
-## Visual art direction and sprite pipeline (`sprite-design` + `nano-banana`)
+## Visual art direction and sprite pipeline (`game-art` + Nano Banana 3)
 
-- **Aesthetic Direction & Color Palette**: [e.g., Hand-drawn 2D HD cel-shaded arcade art, or 16-bit pixel art using a 4-step material ramp (`Shadow -> Base -> Light -> Specular`)]
+- **Aesthetic Direction & Color Palette**: [e.g., Hand-drawn 2D HD cel-shaded arcade art, or 16-bit pixel art using a 4-step HEX material ramp (`Shadow -> Base -> Light -> Specular`)]
 - **Sprite Resolution Tier**:
   - `[ ]` **Native 2D HD (`256x256` or `512x512` per frame)**: Smooth outlines and full-resolution detail.
   - `[ ]` **Retro Pixel Art (`32x32` or `64x64` per frame)**: Crisp pixel grid with binary alpha edges.
-- **Selected Visual Pipeline Mode**: `[Path A: Two-Step AI + normalize | Path B: Pure-Code .sprite DSL | Path C: Hybrid Pipeline]`
-  - **Two-Step AI Assets (`nano-banana` + `sprite-design` `normalize`)**: [e.g., Hero turnaround sheet -> `4x4` chroma grid normalized to `.sprite`, `.aseprite`, and `.png`+`.json`, boss sprites, title art, parallax backgrounds, portraits]
-  - **Pure-Code `.sprite` DSL Assets (`sprite-design`)**: [e.g., Seamless level tilesets, geometric enemies, projectiles, pickups, and props authored in `.sprite` SDF/pixel DSL]
+- **Selected Visual Pipeline Mode**: `[Path A: Nano Banana 3 RGBA + sprite_normalize | Path B: Pure-Code .sprite DSL | Path C: Hybrid Pipeline]`
+  - **AI Assets (`image_generate` with `nano-banana-3` + `sprite_normalize`)**: [e.g., Hero Character Sheet -> custom `WxH` native-RGBA per-action strips (`1024x256`, `background: "transparent"`), one-shot parallax layer decomposition, binary-masked prop edits, layered SVG title screen]
+  - **Pure-Code `.sprite` DSL Assets (`sprite_compile`)**: [e.g., Seamless level tilesets, geometric enemies, projectiles, pickups, and props authored in `.sprite` SDF/pixel DSL]
 - **Entity Animation Motion Tags (`AnimationController`)**:
   - **Player / Primary Unit**: [e.g., `idle`, `walk`, `run`, `jump`, `fall`, `attack`, `hit`, `death`]
   - **Enemies / Interactive Pieces**: [e.g., `idle`, `move`, `attack`, `hit`, `death` or `idle`, `hover`, `match`, `clear`]
@@ -79,4 +79,4 @@
   - **Coordinate & Collision System**: [e.g., AABB tilemap sweep (platformer/top-down), Uniform Spatial Hash (bullet-heaven/shmup), Axial/Diamond Grid Coordinates (tactics/isometric/puzzle), or UI Hit-Testing Rects (deckbuilder/VN)]
   - **Zero-Allocation Hot Loop**: Pre-allocated entity/particle slices and reused `ebiten.DrawImageOptions` / 4-byte aligned audio buffers (`len(pcm) &^ 3`) inside `Update()` and `Draw()`
   - **Save Persistence & Backend**: [None | Build-tagged atomic JSON in `os.UserConfigDir()` (desktop) + `window.localStorage` (WASM) | Cloud Run REST leaderboard]
-  - **Verification**: `go test -race ./...`, `GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/game`, and interactive 60 FPS playtest in the Game Studio Side Pane (`open_playtest`)
+  - **Verification**: `go test -race ./...`, `GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/game`, and interactive playtest in the Game Studio Side Pane (`open_playtest`)

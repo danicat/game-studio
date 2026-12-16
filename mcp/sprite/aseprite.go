@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1038,6 +1038,8 @@ type NormalizeOptions struct {
 	GridRows        int           // Optional explicit grid rows per source image (0 = h / FrameHeight)
 	ColorTolerance  uint8         // RGB Manhattan tolerance for background key removal (default 18)
 	ChromaKey       string        // Optional explicit chroma-key hex color (e.g. "#00FF00", "#FF00FF")
+	AlphaThreshold  uint8         // Optional alpha cutoff (0..254) for cleaning faint fringe pixels on pre-transparent RGBA sheets (default 8)
+	HasAlphaThresh  bool          // True when AlphaThreshold was explicitly provided
 	PixelArt        bool          // Use contrast-preserving (eye-preserving) pixel-art downsampling
 	AutoCenterX     bool          // Horizontally anchor each frame to core torso mass
 	GroundBottom    bool          // Align bottom of each frame's opaque bounding box to (FrameHeight - BottomPadding)
@@ -1239,6 +1241,7 @@ func NormalizeMultiSpriteSheets(srcs []image.Image, opts NormalizeOptions) (*Com
 
 		rgba := toPremultipliedRGBA(src)
 		stripHighResChromaKey(rgba, cols, rows, tol, opts.ChromaKey)
+		cleanLowAlphaFringe(rgba, effectiveAlphaThreshold(opts))
 
 		rowBounds := findOptimalGridSplits(rgba, rows, true)
 		colBoundsByRow := make([][]int, rows)
@@ -1393,6 +1396,7 @@ func NormalizeStripSheets(strips []NormalizeStripSource, opts NormalizeOptions) 
 
 		rgba := toPremultipliedRGBA(strip.Image)
 		stripHighResChromaKey(rgba, cols, rows, tol, opts.ChromaKey)
+		cleanLowAlphaFringe(rgba, effectiveAlphaThreshold(opts))
 
 		stripDur := strip.DurationMs
 		if stripDur <= 0 {
@@ -1597,6 +1601,86 @@ func parseHexColorRGBA(hexStr string) (color.RGBA, bool) {
 	}, true
 }
 
+func effectiveAlphaThreshold(opts NormalizeOptions) uint8 {
+	if opts.HasAlphaThresh {
+		return opts.AlphaThreshold
+	}
+	return 8
+}
+
+// cleanLowAlphaFringe zeros faint semi-transparent fringe pixels (A <= threshold), clears
+// stray RGB values on fully transparent pixels to prevent white GPU-filtering halos, and
+// removes isolated 1-2px floating dust speckles on high-res cutouts (>= 128px) using a
+// summed-area 5x5 neighborhood count so stray artifacts never inflate sprite bounding boxes.
+func cleanLowAlphaFringe(img *image.RGBA, threshold uint8) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return
+	}
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			off := img.PixOffset(x, y)
+			if img.Pix[off+3] <= threshold {
+				img.Pix[off] = 0
+				img.Pix[off+1] = 0
+				img.Pix[off+2] = 0
+				img.Pix[off+3] = 0
+			}
+		}
+	}
+
+	// Only despeckle high-res AI cutouts (>= 128px on both axes); keep tiny pixel-art sprites untouched.
+	if threshold == 0 || w < 128 || h < 128 {
+		return
+	}
+	const radius = 2
+	const minNeighbors = 4
+	pw := w + 1
+	csum := make([]int32, (h+1)*pw)
+	for y := 0; y < h; y++ {
+		var rowSum int32
+		dst := (y + 1) * pw
+		prev := y * pw
+		for x := 0; x < w; x++ {
+			off := img.PixOffset(b.Min.X+x, b.Min.Y+y)
+			if img.Pix[off+3] > threshold {
+				rowSum++
+			}
+			csum[dst+x+1] = csum[prev+x+1] + rowSum
+		}
+	}
+	for y := 0; y < h; y++ {
+		y0 := max(0, y-radius)
+		y1 := min(h-1, y+radius) + 1
+		for x := 0; x < w; x++ {
+			off := img.PixOffset(b.Min.X+x, b.Min.Y+y)
+			if img.Pix[off+3] == 0 {
+				continue
+			}
+			x0 := max(0, x-radius)
+			x1 := min(w-1, x+radius) + 1
+			count := csum[y1*pw+x1] - csum[y0*pw+x1] - csum[y1*pw+x0] + csum[y0*pw+x0]
+			if count < minNeighbors {
+				img.Pix[off] = 0
+				img.Pix[off+1] = 0
+				img.Pix[off+2] = 0
+				img.Pix[off+3] = 0
+			}
+		}
+	}
+}
+
+// StripChromaKey removes an explicit solid chroma-key backdrop (e.g. "#FF00FF" or "#00FF00")
+// from img in-place using border-seeded BFS flood-fill with boundary edge unmixing and low-alpha cleanup.
+func StripChromaKey(img *image.RGBA, explicitKey string) {
+	if img == nil {
+		return
+	}
+	stripHighResChromaKey(img, 1, 1, 40, explicitKey)
+	cleanLowAlphaFringe(img, 8)
+}
+
 // stripHighResChromaKey removes chroma-key backgrounds strictly via border-seeded BFS flood-fill,
 // keeping interior character details (such as green eyes or magenta gems) completely intact, and
 // applies smooth premultiplied-alpha edge unmixing strictly along the 1-2px exterior flood-fill boundary.
@@ -1731,7 +1815,52 @@ func stripHighResChromaKey(img *image.RGBA, cols, rows, tol int, explicitKey str
 		}
 	}
 
-	// Apply smooth premultiplied-alpha edge unmixing strictly along the 1-2px exterior flood-fill boundary.
+	// Enclosed pure-key hole punch for explicit chroma keys (#00FF00 / #FF00FF / #0000FF):
+	// clears interior background pockets trapped inside loops (e.g. halos, bent arms, crossing legs)
+	// by seeding strictly from pixels very close to the exact key color (Manhattan dist <= 48)
+	// so genuine interior character details (such as green eyes or magenta gems) remain untouched,
+	// then letting the 2px rim unmixing loop below automatically despill every punched hole edge.
+	if strings.TrimSpace(explicitKey) != "" && (isGreenKey || isMagentaKey || isBlueKey) {
+		holeQueue := make([]int, 0, 256)
+		for y := range h {
+			for x := range w {
+				idx := y*w + x
+				if bgMask[idx] {
+					continue
+				}
+				c := img.RGBAAt(x, y)
+				if c.A <= 16 {
+					continue
+				}
+				if colorDistManhattan(c, primaryKey) <= 48 {
+					bgMask[idx] = true
+					img.SetRGBA(x, y, color.RGBA{0, 0, 0, 0})
+					holeQueue = append(holeQueue, idx)
+				}
+			}
+		}
+		for head := 0; head < len(holeQueue); head++ {
+			idx := holeQueue[head]
+			x, y := idx%w, idx/w
+			for _, nb := range [4][2]int{{x - 1, y}, {x + 1, y}, {x, y - 1}, {x, y + 1}} {
+				nx, ny := nb[0], nb[1]
+				if nx < 0 || nx >= w || ny < 0 || ny >= h {
+					continue
+				}
+				nIdx := ny*w + nx
+				if bgMask[nIdx] {
+					continue
+				}
+				if isKeyPixel(img.RGBAAt(nx, ny)) {
+					bgMask[nIdx] = true
+					img.SetRGBA(nx, ny, color.RGBA{0, 0, 0, 0})
+					holeQueue = append(holeQueue, nIdx)
+				}
+			}
+		}
+	}
+
+	// Apply smooth premultiplied-alpha edge unmixing strictly along the 1-2px flood-fill and hole boundary.
 	for y := range h {
 		for x := range w {
 			if bgMask[y*w+x] {

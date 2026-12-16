@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
 package playtest
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -23,8 +24,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/danicat/agy-game-studio/mcp/pathjail"
 )
 
 const runnerCSPHeader = "default-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self';"
@@ -39,7 +44,128 @@ func (s *Service) httpHandler() http.Handler {
 	mux.HandleFunc("/playtest/runner", s.handleRunnerHTML)
 	mux.HandleFunc("/playtest/wasm", s.handleWasmBinary)
 	mux.HandleFunc("/playtest/captures", s.handleCaptureUpload)
-	return mux
+	mux.HandleFunc("/playtest/sprite-image", s.handleSpriteImage)
+	mux.HandleFunc("/playtest/ref-template", s.handleRefTemplate)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAllowedLoopbackHost(r.Host) {
+			writeJSONError(w, http.StatusForbidden, "Forbidden: invalid Host header")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Service) isAllowedLoopbackHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" || s.listenHost == "" {
+		return true
+	}
+	return strings.EqualFold(trimmed, s.listenHost)
+}
+
+func (s *Service) handleRefTemplate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Playtest-Token")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
+	if !s.hasValidToken(provided) {
+		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid template token")
+		return
+	}
+	raw := CharacterReferenceTemplatePNG()
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Content-Disposition", `inline; filename="character_reference_template.png"`)
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(raw)
+	}
+}
+
+func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Playtest-Token")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
+	if !s.hasValidToken(provided) {
+		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid sprite token")
+		return
+	}
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" {
+		writeJSONError(w, http.StatusBadRequest, "Missing path query parameter")
+		return
+	}
+	safePath, err := pathjail.ValidatePath(rawPath, "")
+	if err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(safePath))
+	var ct string
+	var maxBytes int64 = 32 * 1024 * 1024
+	switch ext {
+	case ".png":
+		ct = "image/png"
+	case ".jpg", ".jpeg":
+		ct = "image/jpeg"
+	case ".webp":
+		ct = "image/webp"
+	case ".gif":
+		ct = "image/gif"
+	case ".svg":
+		ct = "image/svg+xml"
+	case ".mp4", ".m4v":
+		ct = "video/mp4"
+		maxBytes = 128 * 1024 * 1024
+	case ".mov":
+		ct = "video/quicktime"
+		maxBytes = 128 * 1024 * 1024
+	case ".webm":
+		ct = "video/webm"
+		maxBytes = 128 * 1024 * 1024
+	case ".aseprite":
+		ct = "application/octet-stream"
+		maxBytes = 64 * 1024 * 1024
+	case ".json":
+		ct = "application/json; charset=utf-8"
+	default:
+		writeJSONError(w, http.StatusBadRequest, "Unsupported media file extension")
+		return
+	}
+	info, err := os.Stat(safePath)
+	if err != nil || info.IsDir() {
+		writeJSONError(w, http.StatusNotFound, "Sprite asset not found")
+		return
+	}
+	if info.Size() > maxBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Sprite asset exceeds %d MiB limit", maxBytes/(1024*1024)))
+		return
+	}
+	raw, err := os.ReadFile(safePath)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("read sprite asset: %v", err))
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	http.ServeContent(w, r, filepath.Base(safePath), time.Time{}, bytes.NewReader(raw))
 }
 
 func setCaptureCORSHeaders(w http.ResponseWriter) {

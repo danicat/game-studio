@@ -1,5 +1,5 @@
 /**
- * Copyright 2026 Google LLC
+ * Copyright 2026 Daniela Petruzalek
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -511,7 +511,8 @@ export async function sendPlaytestMessage(
 
 export async function attachPlaytestContext(
   text: string,
-  resourceLink?: ResourceLink
+  resourceLink?: ResourceLink,
+  label?: string
 ): Promise<void> {
   if (!activeApp) {
     throw new Error('Cannot attach context: Playtest MCP App is not connected.');
@@ -523,7 +524,14 @@ export async function attachPlaytestContext(
   if (resourceLink && currentCapabilities.canUpdateModelContextResourceLink) {
     content.push(resourceLink);
   }
-  await activeApp.updateModelContext({ content });
+  const trimmedLabel = (label || '').trim();
+  const params: Record<string, unknown> = { content };
+  if (trimmedLabel) {
+    params._meta = {
+      'com.google.antigravity/ui': { label: trimmedLabel },
+    };
+  }
+  await activeApp.updateModelContext(params as Parameters<App['updateModelContext']>[0]);
 }
 
 export async function clearPlaytestContext(): Promise<void> {
@@ -569,4 +577,41 @@ export async function requestPlaytestDisplayMode(
     { ...activeApp.getHostContext(), displayMode: actualMode }
   );
   return actualMode;
+}
+
+const toggleAuxPaneResultSchema = {
+  '~standard': {
+    version: 1 as const,
+    vendor: 'agy-game-studio',
+    validate(value: unknown) {
+      if (value && typeof value === 'object') {
+        return { value: value as { isError?: boolean } };
+      }
+      return { value: {} as { isError?: boolean } };
+    },
+  },
+};
+
+/**
+ * Opens a local file:// URI in an Antigravity side-pane tab using the shipped
+ * com.google.antigravity/toggle-aux-pane extension, gracefully returning false on
+ * other hosts (-32601 Method not found) or when the host cannot open the tab.
+ */
+export async function openHostAuxFile(fileUri: string): Promise<boolean> {
+  if (!activeApp || !fileUri.trim().startsWith('file://')) {
+    return false;
+  }
+  try {
+    const res = await activeApp.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri: fileUri.trim() },
+      },
+      toggleAuxPaneResultSchema as unknown as Parameters<App['request']>[1]
+    );
+    return !Boolean((res as { isError?: boolean } | undefined)?.isError);
+  } catch {
+    // Hosts without com.google.antigravity/toggle-aux-pane answer -32601 (Method not found).
+    return false;
+  }
 }

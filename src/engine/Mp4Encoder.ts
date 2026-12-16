@@ -1,5 +1,5 @@
 /**
- * Copyright 2026 Google LLC
+ * Copyright 2026 Daniela Petruzalek
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -553,9 +553,9 @@ export function sliceDvrVideoTrackForWindow(
 }
 
 /**
- * Exports a live-recorded 60 FPS H.264 DVR track to a fast-start MP4 with synchronized AAC audio.
+ * Exports a live-recorded H.264 DVR track to a fast-start MP4 with synchronized AAC audio.
  * - Unannotated clips remux the hardware-encoded H.264 chunks directly (zero re-encoding, instant).
- * - Inline-annotated clips stream through hardware VideoDecoder -> inline annotation overlay -> VideoEncoder at 60 FPS.
+ * - Inline-annotated clips stream through hardware VideoDecoder -> inline annotation overlay -> VideoEncoder.
  */
 export async function exportDvrVideoTrackToMp4(
   options: ExportDvrTrackOptions
@@ -573,7 +573,7 @@ export async function exportDvrVideoTrackToMp4(
     sliced.durationSec
   );
 
-  // Fast path: unannotated 60 FPS gameplay clip -> direct zero-reencode MP4 remux!
+  // Fast path: unannotated gameplay clip -> direct zero-reencode MP4 remux!
   if (!options.onDrawFinalFrame) {
     const encodedAudio = await encodeAudioTrackToAac(slicedAudio, audioBitrate);
     const bytes = muxEncodedSamplesToMp4({
@@ -596,7 +596,7 @@ export async function exportDvrVideoTrackToMp4(
     };
   }
 
-  // Inline-annotated path: streaming hardware VideoDecoder -> VideoEncoder at locked 60 FPS
+  // Inline-annotated path: streaming hardware VideoDecoder -> VideoEncoder
   if (
     typeof VideoDecoder === 'undefined' ||
     typeof VideoEncoder === 'undefined' ||
@@ -604,7 +604,7 @@ export async function exportDvrVideoTrackToMp4(
     typeof EncodedVideoChunk === 'undefined'
   ) {
     throw new Error(
-      '[Mp4Encoder] WebCodecs VideoDecoder/VideoEncoder unavailable; cannot render inline-annotated 60 FPS MP4.'
+      '[Mp4Encoder] WebCodecs VideoDecoder/VideoEncoder unavailable; cannot render inline-annotated MP4.'
     );
   }
 
@@ -754,7 +754,7 @@ export async function exportDvrVideoTrackToMp4(
     if (decErr) throw decErr;
     if (encErr) throw encErr;
 
-    // Render inline annotations directly onto the final decoded frame and hold smoothly at 60 FPS
+    // Render inline annotations directly onto the final decoded frame and hold smoothly
     ctx.save();
     options.onDrawFinalFrame(ctx);
     ctx.restore();
@@ -829,7 +829,7 @@ export async function exportDvrVideoTrackToMp4(
 }
 
 /**
- * Hardware-accelerated random-access frame scrubber for 60 FPS H.264 GOP buffers.
+ * Hardware-accelerated random-access frame scrubber for H.264 GOP buffers.
  * Decodes only from the nearest preceding keyframe (at most 0.5s / 30 frames) and coalesces rapid drags.
  */
 export class H264FrameScrubber {

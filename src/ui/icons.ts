@@ -1,5 +1,5 @@
 /**
- * Copyright 2026 Google LLC
+ * Copyright 2026 Daniela Petruzalek
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -102,5 +102,12 @@ export const ICONS = {
   chevronUp: svg('<path d="m18 15-6-6-6 6"/>'),
   chevronDown: svg('<path d="m6 9 6 6 6-6"/>'),
   chevronLeft: svg('<path d="m15 18-6-6 6-6"/>'),
+  sprites: svg('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="m15 15 5 3-5 3v-6Z"/>'),
+  grid: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/><path d="M15 3v18"/>'),
+  onion: svg('<circle cx="9.5" cy="12" r="5.5" stroke-dasharray="2.5 2"/><circle cx="14.5" cy="12" r="5.5"/>'),
+  flipX: svg('<path d="M12 4v16"/><path d="m8 8-4 4 4 4V8Z"/><path d="m16 8 4 4-4 4V8Z"/>'),
+  plus: svg('<path d="M12 5v14"/><path d="M5 12h14"/>'),
+  save: svg('<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/>'),
+  gitBranch: svg('<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>'),
   spinner: svg('<path d="M21 12a9 9 0 1 1-6.22-8.56"/>', 'ui-icon ui-icon-spin'),
 } as const;

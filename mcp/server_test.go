@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,11 +30,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/danicat/agy-game-studio/mcp/pixel"
 	"github.com/danicat/agy-game-studio/mcp/playtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func connectInMemoryMCP(t *testing.T) (*mcp.ClientSession, *playtest.Service) {
+func connectInMemoryMCPWithCaps(t *testing.T, advertiseUI bool) (*mcp.ClientSession, *playtest.Service) {
 	t.Helper()
 	ctx := context.Background()
 	svc, err := playtest.NewService(playtest.Config{
@@ -48,7 +49,13 @@ func connectInMemoryMCP(t *testing.T) (*mcp.ClientSession, *playtest.Service) {
 	})
 
 	server := NewServer(svc)
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+	var clientOpts *mcp.ClientOptions
+	if advertiseUI {
+		caps := &mcp.ClientCapabilities{}
+		caps.AddExtension("io.modelcontextprotocol/ui", map[string]any{})
+		clientOpts = &mcp.ClientOptions{Capabilities: caps}
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, clientOpts)
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
@@ -64,10 +71,14 @@ func connectInMemoryMCP(t *testing.T) (*mcp.ClientSession, *playtest.Service) {
 	return session, svc
 }
 
+func connectInMemoryMCP(t *testing.T) (*mcp.ClientSession, *playtest.Service) {
+	return connectInMemoryMCPWithCaps(t, true)
+}
+
 func decodeStructured[T any](t *testing.T, res *mcp.CallToolResult) T {
 	t.Helper()
 	if res.IsError {
-		t.Fatalf("tool returned IsError=true: %+v", res.Content)
+		t.Fatalf("tool returned IsError=true: %s", callToolErrorText(t, res))
 	}
 	raw, err := json.Marshal(res.StructuredContent)
 	if err != nil {
@@ -130,6 +141,8 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"sfx_synthesize",
 		"sprite_compile",
 		"sprite_normalize",
+		"pixel_process",
+		"sprite_animate",
 		"image_generate",
 		"music_generate",
 	}
@@ -138,8 +151,20 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"playtest_build",
 		"playtest_set_preferences",
 		"playtest_reload_mcp",
-		"playtest_fs_info",
-		"playtest_fs_list",
+		"playtest_open_env",
+		"playtest_fs_pick_file",
+		"playtest_fs_save_file",
+		"playtest_resolve_workspace",
+		"playtest_sprite_load",
+		"playtest_sprite_generate_ref",
+		"playtest_sprite_generate_video",
+		"playtest_sprite_extract_action",
+		"playtest_sprite_mask_edit",
+		"playtest_sprite_pack_atlas",
+		"playtest_sprite_export",
+		"playtest_sprite_project_save",
+		"playtest_sprite_project_load",
+		"playtest_pixel_process",
 	}
 	wantTools := append(append([]string{}, modelOnlyTools...), "open_playtest")
 	wantTools = append(wantTools, appOnlyTools...)
@@ -174,7 +199,11 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		}
 	}
 
-	for _, mediaTool := range []string{"image_generate", "music_generate"} {
+	if openMetaBytes, err := json.Marshal(byName["open_playtest"].Meta); err != nil || !strings.Contains(string(openMetaBytes), `"hideFloatingComposer":true`) {
+		t.Fatalf("open_playtest aux_pane entrypoint must set hideFloatingComposer=true, got %s (err=%v)", string(openMetaBytes), err)
+	}
+
+	for _, mediaTool := range []string{"image_generate", "music_generate", "sprite_animate"} {
 		tool := byName[mediaTool]
 		schemaMap, ok := tool.InputSchema.(map[string]any)
 		if !ok {
@@ -187,8 +216,10 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 				reqFields = append(reqFields, s)
 			}
 		}
-		if !slices.Contains(reqFields, "prompt") || !slices.Contains(reqFields, "outPath") || len(reqFields) != 2 {
-			t.Fatalf("%s unexpected required fields: %v", mediaTool, reqFields)
+		if mediaTool == "music_generate" {
+			if !slices.Contains(reqFields, "prompt") || !slices.Contains(reqFields, "outPath") || len(reqFields) != 2 {
+				t.Fatalf("%s unexpected required fields: %v", mediaTool, reqFields)
+			}
 		}
 		if props, ok := schemaMap["properties"].(map[string]any); ok {
 			if _, hasProj := props["project"]; hasProj {
@@ -196,6 +227,13 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 			}
 			if _, hasLoc := props["location"]; hasLoc {
 				t.Fatalf("%s must not expose LLM-writable 'location' property", mediaTool)
+			}
+			if mediaTool == "image_generate" {
+				for _, nb3Prop := range []string{"background", "task", "baseImage", "maskImage", "outDir", "previousInteractionId"} {
+					if _, exists := props[nb3Prop]; !exists {
+						t.Fatalf("image_generate missing Nano Banana 3 property %q", nb3Prop)
+					}
+				}
 			}
 		}
 		if tool.OutputSchema == nil {
@@ -367,15 +405,15 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 		Arguments: map[string]any{
 			"prompt":     "pixel knight",
 			"model":      "nano-banana-2.1",
-			"resolution": "512px",
+			"resolution": "1K",
 			"outPath":    filepath.Join(tmpDir, "knight.png"),
 		},
 	})
 	if err != nil {
 		t.Fatalf("image_generate CallTool failed: %v", err)
 	}
-	if errTxt := callToolErrorText(t, badImgRes2); !strings.Contains(errTxt, "nano-banana-2") {
-		t.Fatalf("expected 512px guard message, got %q", errTxt)
+	if errTxt := callToolErrorText(t, badImgRes2); !strings.Contains(errTxt, "nano-banana-3") {
+		t.Fatalf("expected retired nano-banana-2.1 error pointing to nano-banana-3, got %q", errTxt)
 	}
 
 	noAuthImgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -620,8 +658,8 @@ func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
 		t.Fatalf("open_playtest structuredContent must never leak loopback token or upload URL: %s", string(rawOpenJSON))
 	}
 	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
-	if openOut.RunnerOrigin != svc.Origin() || openOut.Pkg != "." {
-		t.Fatalf("unexpected open_playtest({}) output: %+v", openOut)
+	if openOut.RunnerOrigin != svc.Origin() || openOut.Workspace != "" || openOut.Pkg != "" {
+		t.Fatalf("expected unbound open_playtest({}) output, got: %+v", openOut)
 	}
 
 	// Verify app-only playtest_get_state delivers token-free upload URL, UploadToken, Theme, and read-only EnvStatus
@@ -631,6 +669,7 @@ func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
 	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
 	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
 	t.Setenv("GCP_PROJECT", "")
+	svc.RefreshEnvStatus(ctx)
 	stateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "playtest_get_state",
 		Arguments: map[string]any{},
@@ -663,32 +702,6 @@ func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
 	prefOut := decodeStructured[playtest.PersistedState](t, prefRes)
 	if prefOut.Theme != "dark" || prefOut.DvrDurationSec != 60 {
 		t.Fatalf("unexpected playtest_set_preferences output: %+v", prefOut)
-	}
-
-	// Verify playtest_fs_info and playtest_fs_list simplified contracts
-	fsInfoRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_fs_info",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("playtest_fs_info failed: %v", err)
-	}
-	fsInfo := decodeStructured[playtest.FsInfo](t, fsInfoRes)
-	if fsInfo.DefaultDir == "" || fsInfo.HomeDir != "" {
-		t.Fatalf("unexpected playtest_fs_info output (DefaultDir must be set and bare HomeDir omitted): %+v", fsInfo)
-	}
-
-	fsListDir := t.TempDir()
-	fsListRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_fs_list",
-		Arguments: map[string]any{"dir": fsListDir},
-	})
-	if err != nil {
-		t.Fatalf("playtest_fs_list failed: %v", err)
-	}
-	fsList := decodeStructured[playtest.FsList](t, fsListRes)
-	if fsList.DefaultPkg != "." || len(fsList.Packages) == 0 {
-		t.Fatalf("unexpected playtest_fs_list output: %+v", fsList)
 	}
 
 	// Verify loopback HTTP capture upload via X-Playtest-Token header & binary resource template readback
@@ -728,8 +741,8 @@ func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
 func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Persisted LastWorkspace restoration (including stale LastPkg fallback recovery)
-	session, svc := connectInMemoryMCP(t)
+	// 1. Explicit workspace resolution auto-discovers ./examples/demo (stateless per call)
+	session, _ := connectInMemoryMCP(t)
 	gameWS := filepath.Join(t.TempDir(), "my-game")
 	demoPkgDir := filepath.Join(gameWS, "examples", "demo")
 	if err := os.MkdirAll(demoPkgDir, 0o755); err != nil {
@@ -742,34 +755,59 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stalePkg := "./cmd/deleted"
-	if _, err := svc.UpdatePreferences(&gameWS, &stalePkg, nil, nil, nil); err != nil {
-		t.Fatalf("UpdatePreferences failed: %v", err)
+	openRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"workspace": gameWS,
+		},
+	})
+	if err != nil {
+		t.Fatalf("open_playtest(workspace) failed: %v", err)
+	}
+	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
+	if openOut.Workspace != gameWS || openOut.Pkg != "./examples/demo" || !openOut.HasGoMod {
+		t.Fatalf("expected open_playtest(workspace) to discover ./examples/demo, got %+v", openOut)
 	}
 
-	openRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+	// 1b. Explicit missing pkg must fail fast rather than silently falling back.
+	badPkgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"workspace": gameWS,
+			"pkg":       "./cmd/deleted",
+		},
+	})
+	if err == nil && (badPkgRes == nil || !badPkgRes.IsError) {
+		t.Fatalf("expected open_playtest with missing pkg ./cmd/deleted to fail fast, got %+v", badPkgRes)
+	}
+
+	// 2. Subsequent open_playtest({}) MUST remain strictly stateless/unbound (zero global sessionWorkspace leak).
+	emptyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "open_playtest",
 		Arguments: map[string]any{},
 	})
 	if err != nil {
 		t.Fatalf("open_playtest({}) failed: %v", err)
 	}
-	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
-	if openOut.Workspace != gameWS || openOut.Pkg != "./examples/demo" || !openOut.HasGoMod {
-		t.Fatalf("expected open_playtest({}) to restore LastWorkspace and recover stale pkg, got %+v", openOut)
+	emptyOut := decodeStructured[OpenPlaytestOutput](t, emptyRes)
+	if emptyOut.Workspace != "" {
+		t.Fatalf("expected open_playtest({}) to stay strictly unbound (no global workspace leak), got %q", emptyOut.Workspace)
 	}
 
-	// Confirm playtest_fs_info also reflects the restored workspace
-	fsInfoRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_fs_info",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("playtest_fs_info failed: %v", err)
-	}
-	fsInfo := decodeStructured[playtest.FsInfo](t, fsInfoRes)
-	if fsInfo.WorkspaceDir != gameWS || fsInfo.DefaultDir != gameWS {
-		t.Fatalf("expected playtest_fs_info to return %q, got %+v", gameWS, fsInfo)
+	// 3. CLI clients that do not advertise io.modelcontextprotocol/ui MUST be denied playtest_get_state, playtest_reload_mcp, and playtest_open_env.
+	cliSession, _ := connectInMemoryMCPWithCaps(t, false)
+	for _, toolName := range []string{"playtest_get_state", "playtest_reload_mcp", "playtest_open_env"} {
+		res, callErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      toolName,
+			Arguments: map[string]any{},
+		})
+		if callErr != nil {
+			t.Fatalf("%s transport error: %v", toolName, callErr)
+		}
+		errTxt := callToolErrorText(t, res)
+		if !strings.Contains(errTxt, "io.modelcontextprotocol/ui") {
+			t.Fatalf("expected %s to require io.modelcontextprotocol/ui, got %q", toolName, errTxt)
+		}
 	}
 }
 
@@ -858,39 +896,50 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 
 	session, svc := connectInMemoryMCP(t)
 
-	// 1. Save MCP config with API key via playtest_reload_mcp and ensure secret is never echoed back.
-	const secretKey = "super-secret-settings-key-12345"
+	// 1. playtest_open_env creates a mode 0600 commented .env template and returns a file:// URI.
+	openEnvRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_open_env",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("playtest_open_env failed: %v", err)
+	}
+	openEnvOut := decodeStructured[PlaytestOpenEnvOutput](t, openEnvRes)
+	if !openEnvOut.Created || openEnvOut.Path != svc.EnvFilePath() || !strings.HasPrefix(openEnvOut.FileURI, "file://") {
+		t.Fatalf("unexpected playtest_open_env output: %+v", openEnvOut)
+	}
+	if st, statErr := os.Stat(openEnvOut.Path); statErr != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected mode 0600 .env file, got err=%v mode=%v", statErr, st.Mode().Perm())
+	}
+
+	// 2. Writing GEMINI_API_KEY into ${PLUGIN_DATA}/.env hot-reloads via playtest_reload_mcp without leaking raw key.
+	const secretKey = "envfile-layer1-secret-key-12345"
+	if err := os.WriteFile(openEnvOut.Path, []byte("GEMINI_API_KEY=\""+secretKey+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
 	reloadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_reload_mcp",
-		Arguments: map[string]any{
-			"authMode":            "apikey",
-			"googleCloudProject":  "my-game-gcp-proj",
-			"googleCloudLocation": "us-central1",
-			"geminiApiKey":        secretKey,
-		},
+		Name:      "playtest_reload_mcp",
+		Arguments: map[string]any{},
 	})
 	if err != nil {
 		t.Fatalf("playtest_reload_mcp failed: %v", err)
 	}
 	rawReloadJSON, _ := json.Marshal(reloadRes)
 	if strings.Contains(string(rawReloadJSON), secretKey) {
-		t.Fatalf("playtest_reload_mcp leaked raw geminiApiKey in response: %s", string(rawReloadJSON))
+		t.Fatalf("playtest_reload_mcp leaked raw GEMINI_API_KEY in response: %s", string(rawReloadJSON))
 	}
 	reloaded := decodeStructured[PlaytestStateOutput](t, reloadRes)
 	if reloaded.ReloadedAt == "" {
 		t.Fatalf("expected non-empty reloadedAt timestamp")
 	}
-	if reloaded.MCPConfig.AuthMode != "apikey" ||
-		reloaded.MCPConfig.GoogleCloudProject != "my-game-gcp-proj" ||
-		reloaded.MCPConfig.GoogleCloudLocation != "us-central1" ||
-		!reloaded.MCPConfig.HasGeminiAPIKey {
-		t.Fatalf("unexpected MCPConfig after reload: %+v", reloaded.MCPConfig)
-	}
-	if !reloaded.EnvStatus.GenAIConfigured || reloaded.EnvStatus.GenAIMode != "Gemini API key" {
-		t.Fatalf("expected Gemini API key configured from Settings, got %+v", reloaded.EnvStatus)
+	if !reloaded.EnvStatus.GenAIConfigured ||
+		reloaded.EnvStatus.GenAIBackend != "Gemini Developer API" ||
+		reloaded.EnvStatus.GenAISource != openEnvOut.Path {
+		t.Fatalf("expected Gemini Developer API configured from .env, got %+v", reloaded.EnvStatus)
 	}
 
-	// 2. Verify playtest_get_state and playtest_set_preferences also never leak the secret key.
+	// 3. Verify playtest_get_state and playtest_set_preferences never leak Layer 1 secrets and persist Layer 3 preferences.
 	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "playtest_get_state",
 		Arguments: map[string]any{},
@@ -899,27 +948,27 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 		t.Fatalf("playtest_get_state failed: %v", err)
 	}
 	if raw, _ := json.Marshal(getRes); strings.Contains(string(raw), secretKey) {
-		t.Fatalf("playtest_get_state leaked raw geminiApiKey: %s", string(raw))
+		t.Fatalf("playtest_get_state leaked raw GEMINI_API_KEY: %s", string(raw))
 	}
 
 	prefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "playtest_set_preferences",
 		Arguments: map[string]any{
-			"googleCloudLocation": "europe-west4",
+			"theme": "dark",
 		},
 	})
 	if err != nil {
 		t.Fatalf("playtest_set_preferences failed: %v", err)
 	}
 	if raw, _ := json.Marshal(prefRes); strings.Contains(string(raw), secretKey) {
-		t.Fatalf("playtest_set_preferences leaked raw geminiApiKey: %s", string(raw))
+		t.Fatalf("playtest_set_preferences leaked raw GEMINI_API_KEY: %s", string(raw))
 	}
 	prefView := decodeStructured[playtest.PersistedStateView](t, prefRes)
-	if prefView.MCPConfig.GoogleCloudLocation != "europe-west4" || !prefView.MCPConfig.HasGeminiAPIKey {
+	if prefView.Theme != "dark" {
 		t.Fatalf("unexpected PersistedStateView: %+v", prefView)
 	}
 
-	// 3. Verify image_generate authenticates using the Settings-stored API key (with empty env vars).
+	// 4. Verify image_generate authenticates using Layer 1 ${PLUGIN_DATA}/.env GEMINI_API_KEY.
 	var sawAPIKeyHeader string
 	pngBytes := makeMinimalPNG(t, 4, 4)
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -974,24 +1023,27 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("image_generate with Settings API key failed: %v", err)
+		t.Fatalf("image_generate with Layer 1 API key failed: %v", err)
 	}
 	if imgRes.IsError {
 		t.Fatalf("expected image_generate success, got error: %s", callToolErrorText(t, imgRes))
 	}
 	if sawAPIKeyHeader != secretKey {
-		t.Fatalf("expected x-goog-api-key=%q from Settings, got %q", secretKey, sawAPIKeyHeader)
+		t.Fatalf("expected x-goog-api-key=%q from Layer 1 env, got %q", secretKey, sawAPIKeyHeader)
 	}
 
-	// 4. External edits to playtest-state.json are picked up by playtest_reload_mcp({}).
-	statePath := filepath.Join(svc.DataDir(), "playtest-state.json")
-	rawOnDisk, err := os.ReadFile(statePath)
+	// 5. External edits to preferences.json are picked up by playtest_reload_mcp({}).
+	prefsPath := filepath.Join(svc.DataDir(), "preferences.json")
+	rawOnDisk, err := os.ReadFile(prefsPath)
 	if err != nil {
-		t.Fatalf("read playtest-state.json: %v", err)
+		t.Fatalf("read preferences.json: %v", err)
 	}
-	updatedOnDisk := strings.Replace(string(rawOnDisk), "my-game-gcp-proj", "disk-edited-proj", 1)
-	if err := os.WriteFile(statePath, []byte(updatedOnDisk), 0o600); err != nil {
-		t.Fatalf("write playtest-state.json: %v", err)
+	if strings.Contains(string(rawOnDisk), secretKey) {
+		t.Fatalf("preferences.json must never persist API keys")
+	}
+	updatedOnDisk := strings.Replace(string(rawOnDisk), `"dark"`, `"light"`, 1)
+	if err := os.WriteFile(prefsPath, []byte(updatedOnDisk), 0o600); err != nil {
+		t.Fatalf("write preferences.json: %v", err)
 	}
 
 	diskReloadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -1002,25 +1054,1114 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 		t.Fatalf("playtest_reload_mcp({}) failed: %v", err)
 	}
 	diskReloaded := decodeStructured[PlaytestStateOutput](t, diskReloadRes)
-	if diskReloaded.MCPConfig.GoogleCloudProject != "disk-edited-proj" {
-		t.Fatalf("expected playtest_reload_mcp to reload disk edit, got %+v", diskReloaded.MCPConfig)
+	if diskReloaded.Theme != "light" {
+		t.Fatalf("expected playtest_reload_mcp to reload preferences.json theme light, got %+v", diskReloaded.Theme)
 	}
 
-	// 5. Clearing the API key updates HasGeminiAPIKey and EnvStatus immediately.
+	// 6. Clearing ${PLUGIN_DATA}/.env updates EnvStatus to Not configured immediately on reload.
+	if err := os.Remove(openEnvOut.Path); err != nil {
+		t.Fatalf("remove .env: %v", err)
+	}
 	clearRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_reload_mcp",
+		Name:      "playtest_reload_mcp",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("playtest_reload_mcp failed: %v", err)
+	}
+	cleared := decodeStructured[PlaytestStateOutput](t, clearRes)
+	if cleared.EnvStatus.GenAIConfigured || cleared.EnvStatus.GenAIBackend != "Not configured" {
+		t.Fatalf("expected Not configured status after removing .env, got %+v", cleared.EnvStatus)
+	}
+}
+
+func TestSpriteEditorMCPToolsAndHTTP(t *testing.T) {
+	ctx := context.Background()
+	session, svc := connectInMemoryMCP(t)
+
+	wsDir := t.TempDir()
+	assetsDir := filepath.Join(wsDir, "internal", "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a 128x32 (4x1 of 32x32) transparent RGBA sprite strip with non-empty colored blocks per cell.
+	strip := image.NewRGBA(image.Rect(0, 0, 128, 32))
+	for cell := 0; cell < 4; cell++ {
+		for y := 6; y < 28; y++ {
+			for x := cell*32 + 8; x < cell*32+24; x++ {
+				strip.Set(x, y, color.RGBA{R: uint8(60 + cell*40), G: 180, B: 220, A: 255})
+			}
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, strip); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := filepath.Join(assetsDir, "hero.png")
+	if err := os.WriteFile(pngPath, pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Load raw strip via playtest_sprite_load (auto-detects 4x1 of 32x32)
+	loadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_sprite_load",
+		Arguments: map[string]any{"path": pngPath},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_load failed: %v", err)
+	}
+	loaded := decodeStructured[playtest.SpriteSheetData](t, loadRes)
+	if loaded.Cols != 4 || loaded.Rows != 1 || loaded.FrameWidth != 32 || len(loaded.Frames) != 4 {
+		t.Fatalf("unexpected playtest_sprite_load geometry: %+v", loaded)
+	}
+
+	// 2. Verify loopback HTTP sprite image endpoint requires X-Playtest-Token
+	reqUnauth, _ := http.NewRequest(http.MethodGet, loaded.ImageURL, nil)
+	respUnauth, err := http.DefaultClient.Do(reqUnauth)
+	if err != nil {
+		t.Fatalf("GET unauth sprite-image failed: %v", err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without token, got %d", respUnauth.StatusCode)
+	}
+
+	reqAuth, _ := http.NewRequest(http.MethodGet, loaded.ImageURL, nil)
+	reqAuth.Header.Set("X-Playtest-Token", svc.Token())
+	respAuth, err := http.DefaultClient.Do(reqAuth)
+	if err != nil {
+		t.Fatalf("GET auth sprite-image failed: %v", err)
+	}
+	_ = respAuth.Body.Close()
+	if respAuth.StatusCode != http.StatusOK || respAuth.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("expected 200 image/png with token, got %d (%s)", respAuth.StatusCode, respAuth.Header.Get("Content-Type"))
+	}
+
+	// 3. End-to-end 3-layer cascading chroma pipeline:
+	//    Layer 1 (Reference) -> Layer 2 (Opaque Chroma Sheet) -> Layer 3 (Transparent Sprite)
+	//    plus full-sheet Layer 2 binary mask edit cascading to Layer 3 and Master Atlas packing!
+	t.Setenv("GEMINI_API_KEY", "test-sprite-studio-key")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("GCP_PROJECT", "")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "")
+	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
+	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
+
+	var mockCallIdx int
+	refPng := makeMinimalPNG(t, 64, 64)
+
+	// Layer 2: 2048x512 (4x1 of 512x512) 100% opaque magenta chroma sheet with 3-tone shaded sprites per cell
+	makeChromaSheet := func(cols, rows, cellSz int, highlightBoost uint8) []byte {
+		w, h := cols*cellSz, rows*cellSz
+		sheet := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				sheet.SetRGBA(x, y, color.RGBA{R: 255, G: 0, B: 255, A: 255})
+			}
+		}
+		for r := 0; r < rows; r++ {
+			for c := 0; c < cols; c++ {
+				x0 := c*cellSz + cellSz/4
+				x1 := c*cellSz + (cellSz*3)/4
+				y0 := r*cellSz + cellSz/6
+				y1 := r*cellSz + (cellSz*5)/6
+				for y := y0; y < y1; y++ {
+					for x := x0; x < x1; x++ {
+						col := color.RGBA{R: uint8(min(255, 90+c*20+int(highlightBoost))), G: 145, B: 215, A: 255}
+						if y < y0+(y1-y0)/3 {
+							col = color.RGBA{R: 240, G: 245, B: 255, A: 255}
+						} else if y > y0+((y1-y0)*2)/3 {
+							col = color.RGBA{R: 28, G: 36, B: 64, A: 255}
+						}
+						sheet.SetRGBA(x, y, col)
+					}
+				}
+			}
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, sheet); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	chromaSheet4x1 := makeChromaSheet(4, 1, 512, 0)
+	editedChromaSheet4x1 := makeChromaSheet(4, 1, 512, 35)
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mockCallIdx++
+		payload := refPng
+		if mockCallIdx == 2 {
+			payload = chromaSheet4x1
+		} else if mockCallIdx >= 3 {
+			payload = editedChromaSheet4x1
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "generateContent") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []any{
+					map[string]any{
+						"content": map[string]any{
+							"role": "model",
+							"parts": []any{
+								map[string]any{
+									"inlineData": map[string]any{
+										"mimeType": "image/png",
+										"data":     base64.StdEncoding.EncodeToString(payload),
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "inter-sprite-studio",
+			"status": "completed",
+			"steps": []any{
+				map[string]any{
+					"type": "model_output",
+					"content": []any{
+						map[string]any{
+							"type":      "image",
+							"data":      base64.StdEncoding.EncodeToString(payload),
+							"mime_type": "image/png",
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer apiSrv.Close()
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", apiSrv.URL)
+
+	genRefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_generate_ref",
 		Arguments: map[string]any{
-			"clearGeminiApiKey": true,
+			"workspace":     wsDir,
+			"characterName": "knight",
+			"prompt":        "armored cat knight with glowing blue sword",
+			"style":         "pixel-art",
 		},
 	})
 	if err != nil {
-		t.Fatalf("playtest_reload_mcp(clearGeminiApiKey) failed: %v", err)
+		t.Fatalf("playtest_sprite_generate_ref failed: %v", err)
 	}
-	cleared := decodeStructured[PlaytestStateOutput](t, clearRes)
-	if cleared.MCPConfig.HasGeminiAPIKey {
-		t.Fatalf("expected HasGeminiAPIKey=false after clearing")
+	genRef := decodeStructured[PlaytestSpriteGenerateRefOutput](t, genRefRes)
+	if genRef.CharacterName != "knight" || genRef.RefPath == "" {
+		t.Fatalf("unexpected playtest_sprite_generate_ref output: %+v", genRef)
 	}
-	if cleared.EnvStatus.GenAIConfigured || cleared.EnvStatus.GenAIMode != "Missing API key" {
-		t.Fatalf("expected Missing API key status in forced apikey mode, got %+v", cleared.EnvStatus)
+
+	// Prepare a Layer 2 opaque chroma sheet on disk and apply a binary-mask edit directly on Layer 2
+	idleChromaPath := filepath.Join(wsDir, "assets", "raw", "knight", "idle_chroma.png")
+	idleOutPngPath := filepath.Join(wsDir, "assets", "raw", "knight", "idle.png")
+	if err := os.WriteFile(idleChromaPath, makeChromaSheet(4, 1, 256, 0), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Paint a valid white-on-black binary mask for frame 1 and edit directly on Layer 2 Chroma Sheet
+	maskImg := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	for y := 0; y < 128; y++ {
+		for x := 0; x < 128; x++ {
+			if x >= 32 && x < 96 && y >= 32 && y < 96 {
+				maskImg.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+			} else {
+				maskImg.SetRGBA(x, y, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			}
+		}
+	}
+	var maskPngBuf bytes.Buffer
+	if err := png.Encode(&maskPngBuf, maskImg); err != nil {
+		t.Fatal(err)
+	}
+	maskEditRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_mask_edit",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "knight",
+			"action":        "idle",
+			"chromaPngPath": idleChromaPath,
+			"outPngPath":    idleOutPngPath,
+			"cols":          4,
+			"rows":          1,
+			"chromaKey":     "#FF00FF",
+			"style":         "pixel-art",
+			"frameIndex":    1,
+			"maskPngBase64": "data:image/png;base64," + base64.StdEncoding.EncodeToString(maskPngBuf.Bytes()),
+			"prompt":        "brighten helmet visor",
+			"refPath":       genRef.RefPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_mask_edit failed: %v", err)
+	}
+	maskEdited := decodeStructured[PlaytestSpriteGenerateActionOutput](t, maskEditRes)
+	if len(maskEdited.Sprite.Frames) != 4 || maskEdited.ChromaPngPath != idleChromaPath {
+		t.Fatalf("unexpected playtest_sprite_mask_edit result: %+v", maskEdited)
+	}
+
+	// Pack Master Atlas from Layer 2 chroma sheets (dropping frame 2 of idle -> 3 frames)
+	packRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_pack_atlas",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "knight",
+			"style":         "pixel-art",
+			"chromaKey":     maskEdited.ChromaKey,
+			"actions": []map[string]any{
+				{
+					"path":           maskEdited.ChromaPngPath,
+					"cols":           maskEdited.Cols,
+					"rows":           maskEdited.Rows,
+					"chromaKey":      maskEdited.ChromaKey,
+					"tag":            "idle",
+					"durationMs":     125,
+					"loop":           "forward",
+					"excludedFrames": []int{2},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_pack_atlas failed: %v", err)
+	}
+	packed := decodeStructured[PlaytestSpritePackAtlasOutput](t, packRes)
+	if !packed.Report.Passed || packed.Report.TotalFrames != 3 || len(packed.Sprite.Tags) != 1 || packed.Sprite.Tags[0].Name != "idle" {
+		t.Fatalf("unexpected playtest_sprite_pack_atlas output (expected 3 kept frames after dropping frame 2): %+v", packed)
+	}
+	if !strings.HasSuffix(packed.AtlasPngPath, filepath.Join("internal", "assets", "knight.png")) {
+		t.Fatalf("expected atlas at internal/assets/knight.png, got %q", packed.AtlasPngPath)
+	}
+
+	// Step 4: Export Sprite to binary .aseprite, animated .gif, and png-json
+	aseRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_export",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "knight",
+			"spritePngPath": packed.AtlasPngPath,
+			"format":        "aseprite",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_export aseprite failed: %v", err)
+	}
+	aseOut := decodeStructured[PlaytestSpriteExportOutput](t, aseRes)
+	if aseOut.Format != "aseprite" || !strings.HasSuffix(aseOut.FilePath, ".aseprite") || aseOut.BytesWritten < 128 {
+		t.Fatalf("unexpected aseprite export output: %+v", aseOut)
+	}
+	aseBytes, err := os.ReadFile(aseOut.FilePath)
+	if err != nil {
+		t.Fatalf("read exported .aseprite: %v", err)
+	}
+	// Verify standard Aseprite header magic 0xA5E0 (little-endian bytes 4..5)
+	if len(aseBytes) < 128 || aseBytes[4] != 0xE0 || aseBytes[5] != 0xA5 {
+		t.Fatalf("exported .aseprite missing valid 0xA5E0 header magic: got %x", aseBytes[:8])
+	}
+
+	gifRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_export",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "knight",
+			"spritePngPath": packed.AtlasPngPath,
+			"format":        "gif",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_export gif failed: %v", err)
+	}
+	gifOut := decodeStructured[PlaytestSpriteExportOutput](t, gifRes)
+	if gifOut.Format != "gif" || !strings.HasSuffix(gifOut.FilePath, ".gif") || gifOut.BytesWritten < 32 {
+		t.Fatalf("unexpected gif export output: %+v", gifOut)
+	}
+
+	// Verify built-in 1920x1080 Character Reference Template PNG + authenticated loopback upload route
+	tplReq, _ := http.NewRequest(http.MethodGet, svc.RefTemplateURL(), nil)
+	tplReq.Header.Set("X-Playtest-Token", svc.Token())
+	tplResp, err := http.DefaultClient.Do(tplReq)
+	if err != nil {
+		t.Fatalf("GET /playtest/ref-template failed: %v", err)
+	}
+	defer func() { _ = tplResp.Body.Close() }()
+	if tplResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /playtest/ref-template status = %d, want 200", tplResp.StatusCode)
+	}
+	tplCfg, _, err := image.DecodeConfig(tplResp.Body)
+	if err != nil || tplCfg.Width != 1920 || tplCfg.Height != 1080 {
+		t.Fatalf("expected 1920x1080 reference template PNG, got %dx%d (err=%v)", tplCfg.Width, tplCfg.Height, err)
+	}
+
+	// Step 5: Save & reopen .spriteproj.json (both via disk path and raw imported JSON)
+	saveProjRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_save",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "knight",
+			"style":         "pixel-art",
+			"refPrompt":     "armored cat knight",
+			"refPath":       genRef.RefPath,
+			"atlasPngPath":  packed.AtlasPngPath,
+			"atlasJsonPath": packed.AtlasJsonPath,
+			"activeAction":  "idle",
+			"actions": []map[string]any{
+				{
+					"name":           "idle",
+					"prompt":         "Idle breathing animation facing right",
+					"framesCount":    4,
+					"fps":            8,
+					"chromaPngPath":  maskEdited.ChromaPngPath,
+					"chromaKey":      maskEdited.ChromaKey,
+					"chromaCols":     maskEdited.Cols,
+					"chromaRows":     maskEdited.Rows,
+					"spritePngPath":  maskEdited.Sprite.PngPath,
+					"excludedFrames": []int{2},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_project_save failed: %v", err)
+	}
+	savedProj := decodeStructured[PlaytestSpriteProjectSaveOutput](t, saveProjRes)
+	if !strings.HasSuffix(savedProj.ProjectPath, "knight.spriteproj.json") || savedProj.DownloadURL == "" {
+		t.Fatalf("unexpected saved project output: %+v", savedProj)
+	}
+	if svc.GetWorkspaceSpriteProject(wsDir) != savedProj.ProjectPath {
+		t.Fatalf("expected workspace-scoped sprite project %q, got %q", savedProj.ProjectPath, svc.GetWorkspaceSpriteProject(wsDir))
+	}
+	if other := svc.GetWorkspaceSpriteProject(t.TempDir()); other != "" {
+		t.Fatalf("expected unrelated workspace to have no leaked sprite project, got %q", other)
+	}
+
+	// Reopen via persisted disk path
+	loadProjRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_load",
+		Arguments: map[string]any{
+			"workspace":   wsDir,
+			"projectPath": savedProj.ProjectPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_project_load failed: %v", err)
+	}
+	loadedProj := decodeStructured[PlaytestSpriteProjectLoadOutput](t, loadProjRes)
+	if loadedProj.CharacterName != "knight" || loadedProj.Style != "pixel-art" || loadedProj.RefPath != genRef.RefPath ||
+		loadedProj.AtlasSprite == nil || len(loadedProj.Actions) != 1 || loadedProj.Actions[0].Sprite == nil ||
+		len(loadedProj.Actions[0].ExcludedFrames) != 1 || loadedProj.Actions[0].ExcludedFrames[0] != 2 {
+		t.Fatalf("unexpected hydrated sprite project: %+v", loadedProj)
+	}
+
+	// Reopen via raw JSON string (simulating native OS Open File Dialog)
+	projBytes, err := os.ReadFile(savedProj.ProjectPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadRawRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_load",
+		Arguments: map[string]any{
+			"workspace":   wsDir,
+			"projectJson": string(projBytes),
+			"filename":    "knight.spriteproj.json",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_project_load from raw JSON failed: %v", err)
+	}
+	loadedRaw := decodeStructured[PlaytestSpriteProjectLoadOutput](t, loadRawRes)
+	if loadedRaw.CharacterName != "knight" || loadedRaw.RefImageURL == "" || loadedRaw.Actions[0].Sprite == nil {
+		t.Fatalf("unexpected raw-JSON hydrated sprite project: %+v", loadedRaw)
+	}
+
+	// Step 6: Verify image-guided reference normalization preserves source_reference.png & outputs reference.png
+	srcConceptPath := filepath.Join(wsDir, "assets", "raw", "knight", "source_reference.png")
+	if err := os.WriteFile(srcConceptPath, makeMinimalPNG(t, 128, 128), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	normRefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_generate_ref",
+		Arguments: map[string]any{
+			"workspace":       wsDir,
+			"characterName":   "knight",
+			"prompt":          "generate reference sheet for paprika in chibi form",
+			"sourceImagePath": srcConceptPath,
+			"style":           "2d-hd",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_generate_ref (image-guided normalize) failed: %v", err)
+	}
+	normRef := decodeStructured[PlaytestSpriteGenerateRefOutput](t, normRefRes)
+	if !strings.HasSuffix(normRef.RefPath, "reference.png") || normRef.RefPath == srcConceptPath {
+		t.Fatalf("expected normalized reference.png distinct from source_reference.png, got %+v", normRef)
+	}
+}
+
+func TestSpriteAnimateGridSpecsAndValidation(t *testing.T) {
+	// Verify every supported frame count (3..12) packs cleanly into NB3 binary-mask bounds.
+	for _, f := range []int{3, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
+		norm := normalizeSpriteFrameCount(f, "run")
+		cols, rows, cellSize, res := chromaGridSpecForFrames(norm)
+		if cols*rows != norm {
+			t.Fatalf("frames=%d (norm=%d): cols*rows=%d != %d", f, norm, cols*rows, norm)
+		}
+		w, h := cols*cellSize, rows*cellSize
+		area := w * h
+		if w > 2048 || h > 2048 || area < 250000 || area > 4200000 {
+			t.Fatalf("frames=%d -> %s (%dx%d, area=%d) outside NB3 binary mask bounds", norm, res, w, h, area)
+		}
+	}
+
+	if def := defaultFramesForAction("run"); def != 10 {
+		t.Fatalf("expected 10 default frames for run, got %d", def)
+	}
+	if !isLoopingSpriteAction("run") || !isLoopingSpriteAction("idle") || isLoopingSpriteAction("death") {
+		t.Fatal("unexpected isLoopingSpriteAction classification")
+	}
+
+	ctx := context.Background()
+	session, _ := connectInMemoryMCP(t)
+	wsDir := t.TempDir()
+
+	// Verify hashedAnchorPosePath invalidates cleanly when ref bytes, style, or chroma key change.
+	refA := filepath.Join(wsDir, "ref_a.png")
+	if err := os.WriteFile(refA, makeMinimalPNG(t, 32, 32), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p1 := hashedAnchorPosePath(wsDir, refA, "2d-hd", "#FF00FF")
+	p2 := hashedAnchorPosePath(wsDir, refA, "pixel-art", "#FF00FF")
+	p3 := hashedAnchorPosePath(wsDir, refA, "2d-hd", "#00FF00")
+	if p1 == p2 || p1 == p3 || p2 == p3 {
+		t.Fatalf("expected distinct anchor cache keys for style/chroma changes: p1=%q p2=%q p3=%q", p1, p2, p3)
+	}
+	if err := os.WriteFile(refA, makeMinimalPNG(t, 48, 48), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p4 := hashedAnchorPosePath(wsDir, refA, "2d-hd", "#FF00FF")
+	if p4 == p1 {
+		t.Fatalf("expected anchor cache key to change when reference image content changes: %q", p4)
+	}
+
+	// Reject missing refPath on sprite_animate cleanly.
+	badAnimRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sprite_animate",
+		Arguments: map[string]any{
+			"refPath":    "",
+			"action":     "run",
+			"outPngPath": filepath.Join(wsDir, "run.png"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool transport error: %v", err)
+	}
+	if msg := callToolErrorText(t, badAnimRes); !strings.Contains(msg, "refPath is required") {
+		t.Fatalf("expected refPath error, got: %s", msg)
+	}
+}
+
+func TestNativeFileDialogsShareSaveAndOpenFolder(t *testing.T) {
+	ctx := context.Background()
+	session, _ := connectInMemoryMCP(t)
+	wsDir := t.TempDir()
+	customSaveDir := filepath.Join(t.TempDir(), "my-paprika-sprites")
+	if err := os.MkdirAll(customSaveDir, 0o755); err != nil {
+		t.Fatalf("mkdir customSaveDir: %v", err)
+	}
+	chosenProjectPath := filepath.Join(customSaveDir, "paprika.spriteproj.json")
+
+	origOpen := pickOpenFileFn
+	origSave := pickSaveFileFn
+	t.Cleanup(func() {
+		pickOpenFileFn = origOpen
+		pickSaveFileFn = origSave
+	})
+
+	var observedSaveDir string
+	pickSaveFileFn = func(_ context.Context, opts playtest.SaveDialogOptions) (playtest.DialogResult, error) {
+		observedSaveDir = opts.DefaultDir
+		return playtest.DialogResult{Path: chosenProjectPath}, nil
+	}
+
+	var observedOpenDir string
+	pickOpenFileFn = func(_ context.Context, opts playtest.OpenDialogOptions) (playtest.DialogResult, error) {
+		observedOpenDir = opts.DefaultDir
+		return playtest.DialogResult{Path: chosenProjectPath}, nil
+	}
+
+	// 1. First Save As opens in <ws>/assets/raw/paprika and returns user's chosen custom folder path.
+	saveDlgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_fs_save_file",
+		Arguments: map[string]any{
+			"kind":          "project",
+			"workspace":     wsDir,
+			"characterName": "paprika",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_fs_save_file failed: %v", err)
+	}
+	saveDlg := decodeStructured[PlaytestFsSaveFileOutput](t, saveDlgRes)
+	wantInitialDir := filepath.Join(wsDir, "assets", "raw", "paprika")
+	if observedSaveDir != wantInitialDir || saveDlg.StartDir != wantInitialDir {
+		t.Fatalf("expected initial save dialog dir %q, got observed=%q startDir=%q", wantInitialDir, observedSaveDir, saveDlg.StartDir)
+	}
+	if saveDlg.Cancelled || saveDlg.Path != chosenProjectPath || saveDlg.Dir != customSaveDir {
+		t.Fatalf("unexpected save dialog output: %+v", saveDlg)
+	}
+
+	// 2. Saving project writes to customSaveDir and persists LastSpriteProject.
+	saveProjRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_save",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"projectPath":   saveDlg.Path,
+			"characterName": "paprika",
+			"style":         "2d-hd",
+			"actions": []map[string]any{
+				{"name": "idle", "framesCount": 6, "fps": 8},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_project_save failed: %v", err)
+	}
+	saved := decodeStructured[PlaytestSpriteProjectSaveOutput](t, saveProjRes)
+	if saved.ProjectPath != chosenProjectPath || saved.Dir != customSaveDir {
+		t.Fatalf("unexpected saved project output: %+v", saved)
+	}
+
+	// 3. Clicking Open... (even without explicit defaultDir!) starts in the EXACT folder where Save saved.
+	openDlgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_fs_pick_file",
+		Arguments: map[string]any{
+			"kind":          "project",
+			"workspace":     wsDir,
+			"characterName": "paprika",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_fs_pick_file failed: %v", err)
+	}
+	openDlg := decodeStructured[PlaytestFsPickFileOutput](t, openDlgRes)
+	if observedOpenDir != customSaveDir || openDlg.StartDir != customSaveDir {
+		t.Fatalf("expected Open dialog to start in exact saved folder %q, got observed=%q startDir=%q", customSaveDir, observedOpenDir, openDlg.StartDir)
+	}
+	if openDlg.Cancelled || openDlg.Path != chosenProjectPath {
+		t.Fatalf("unexpected open dialog output: %+v", openDlg)
+	}
+
+	// 4. Verify image pick copies cleanly into workspace assets/raw/<char>/source_reference.png.
+	srcImg := filepath.Join(customSaveDir, "paprika_sheet.png")
+	if err := os.WriteFile(srcImg, makeMinimalPNG(t, 32, 32), 0o644); err != nil {
+		t.Fatalf("write srcImg: %v", err)
+	}
+	pickOpenFileFn = func(_ context.Context, opts playtest.OpenDialogOptions) (playtest.DialogResult, error) {
+		return playtest.DialogResult{Path: srcImg}, nil
+	}
+	imgDlgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_fs_pick_file",
+		Arguments: map[string]any{
+			"kind":          "image",
+			"workspace":     wsDir,
+			"characterName": "paprika",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_fs_pick_file (image) failed: %v", err)
+	}
+	imgDlg := decodeStructured[PlaytestFsPickFileOutput](t, imgDlgRes)
+	wantStaged := filepath.Join(wsDir, "assets", "raw", "paprika", "source_reference.png")
+	if imgDlg.Cancelled || imgDlg.Path != wantStaged || imgDlg.URL == "" {
+		t.Fatalf("expected staged image at %q with URL, got %+v", wantStaged, imgDlg)
+	}
+	if _, err := os.Stat(wantStaged); err != nil {
+		t.Fatalf("expected staged image file on disk: %v", err)
+	}
+}
+
+func TestSpriteProjectLoadCrossWorkspaceResolvesAllAssets(t *testing.T) {
+	ctx := context.Background()
+	session, _ := connectInMemoryMCP(t)
+
+	wsA := t.TempDir() // Active workspace in Playtest (e.g. aethervanguard)
+	wsB := t.TempDir() // Workspace owning the sprite project (e.g. chibitenshi)
+	heroDir := filepath.Join(wsB, "assets", "raw", "hero")
+	if err := os.MkdirAll(heroDir, 0o755); err != nil {
+		t.Fatalf("mkdir heroDir: %v", err)
+	}
+
+	pngBytes := makeMinimalPNG(t, 64, 64)
+	refFile := filepath.Join(heroDir, "reference.png")
+	srcFile := filepath.Join(heroDir, "source_reference.png")
+	anchorFile := filepath.Join(heroDir, "anchor_pose_chroma.png")
+	chromaFile := filepath.Join(heroDir, "idle_chroma.png")
+	spriteFile := filepath.Join(heroDir, "idle.png")
+	videoFile := filepath.Join(heroDir, "idle_omni.mp4")
+	for _, f := range []string{refFile, srcFile, anchorFile, chromaFile, spriteFile} {
+		if err := os.WriteFile(f, pngBytes, 0o644); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	if err := os.WriteFile(videoFile, []byte("ftypmp42"), 0o644); err != nil {
+		t.Fatalf("write videoFile: %v", err)
+	}
+
+	// Write a legacy v1 .spriteproj.json WITHOUT workspaceRoot, using paths relative to wsB.
+	projFile := filepath.Join(heroDir, "hero.spriteproj.json")
+	projJSON := `{
+  "version": 1,
+  "characterName": "hero",
+  "style": "2d-hd",
+  "refPrompt": "normalise reference to chibi form",
+  "sourceRefPath": "assets/raw/hero/source_reference.png",
+  "refPath": "assets/raw/hero/reference.png",
+  "anchorPosePath": "assets/raw/hero/anchor_pose_chroma.png",
+  "activeAction": "idle",
+  "actions": [
+    {
+      "name": "idle",
+      "prompt": "idle breathing",
+      "framesCount": 6,
+      "fps": 8,
+      "videoPath": "assets/raw/hero/idle_omni.mp4",
+      "videoFilename": "idle_omni.mp4",
+      "chromaPngPath": "assets/raw/hero/idle_chroma.png",
+      "chromaKey": "#FF00FF",
+      "chromaCols": 3,
+      "chromaRows": 2,
+      "spritePngPath": "assets/raw/hero/idle.png"
+    }
+  ]
+}`
+	if err := os.WriteFile(projFile, []byte(projJSON), 0o644); err != nil {
+		t.Fatalf("write projFile: %v", err)
+	}
+
+	// Open the project from wsB while active workspace is wsA.
+	loadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_load",
+		Arguments: map[string]any{
+			"workspace":   wsA,
+			"projectPath": projFile,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_project_load failed: %v", err)
+	}
+	loaded := decodeStructured[PlaytestSpriteProjectLoadOutput](t, loadRes)
+	if len(loaded.MissingAssets) != 0 {
+		t.Fatalf("expected 0 missing assets across workspaces, got: %v", loaded.MissingAssets)
+	}
+	if loaded.ProjectWorkspace != wsB {
+		t.Fatalf("expected inferred projectWorkspace %q, got %q", wsB, loaded.ProjectWorkspace)
+	}
+	if loaded.RefPath != refFile || loaded.RefImageURL == "" {
+		t.Fatalf("expected resolved refPath %q with URL, got path=%q url=%q", refFile, loaded.RefPath, loaded.RefImageURL)
+	}
+	if loaded.SourceRefPath != srcFile || loaded.AnchorPosePath != anchorFile {
+		t.Fatalf("expected source/anchor paths resolved in wsB, got source=%q anchor=%q", loaded.SourceRefPath, loaded.AnchorPosePath)
+	}
+	if len(loaded.Actions) != 1 || loaded.Actions[0].VideoPath != videoFile || loaded.Actions[0].VideoURL == "" {
+		t.Fatalf("expected action video resolved in wsB, got %+v", loaded.Actions)
+	}
+	if loaded.Actions[0].ChromaPngPath != chromaFile || loaded.Actions[0].Sprite == nil || loaded.Actions[0].Sprite.PngPath != spriteFile {
+		t.Fatalf("expected action chroma and sprite resolved in wsB, got %+v", loaded.Actions[0])
+	}
+
+	// Verify opening an Aseprite manifest JSON produces an actionable error.
+	aseManifest := filepath.Join(heroDir, "idle.json")
+	if err := os.WriteFile(aseManifest, []byte(`{"frames":{},"meta":{"image":"idle.png"}}`), 0o644); err != nil {
+		t.Fatalf("write aseManifest: %v", err)
+	}
+	badRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_load",
+		Arguments: map[string]any{
+			"workspace":   wsA,
+			"projectPath": aseManifest,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool transport error: %v", err)
+	}
+	if msg := callToolErrorText(t, badRes); !strings.Contains(msg, "Aseprite sprite manifest") {
+		t.Fatalf("expected actionable Aseprite manifest error, got: %s", msg)
+	}
+}
+
+func TestColdStartIsolationAndNativeDirectoryPicker(t *testing.T) {
+	ctx := context.Background()
+	sharedDataDir := t.TempDir()
+
+	wsA := filepath.Join(t.TempDir(), "game-a")
+	wsB := filepath.Join(t.TempDir(), "game-b")
+	for _, ws := range []string{wsA, wsB} {
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/game\n\ngo 1.26\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Session 1: open wsA explicitly. Must NEVER persist global LastWorkspace or leak across calls.
+	svc1, err := playtest.NewService(playtest.Config{DataDir: sharedDataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1 := NewServer(svc1)
+	caps1 := &mcp.ClientCapabilities{}
+	caps1.AddExtension("io.modelcontextprotocol/ui", map[string]any{})
+	cli1 := mcp.NewClient(&mcp.Implementation{Name: "test-1", Version: "0.1.0"}, &mcp.ClientOptions{Capabilities: caps1})
+	st1, ct1 := mcp.NewInMemoryTransports()
+	if _, err := srv1.Connect(ctx, st1, nil); err != nil {
+		t.Fatal(err)
+	}
+	sess1, err := cli1.Connect(ctx, ct1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openA, err := sess1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "open_playtest",
+		Arguments: map[string]any{"workspace": wsA},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outA := decodeStructured[OpenPlaytestOutput](t, openA)
+	if outA.Workspace != wsA {
+		t.Fatalf("expected wsA %q, got %q", wsA, outA.Workspace)
+	}
+
+	// Same running server process: open_playtest({}) for another conversation MUST stay cleanly unbound!
+	sameProcEmpty, err := sess1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "open_playtest",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameProcOut := decodeStructured[OpenPlaytestOutput](t, sameProcEmpty); sameProcOut.Workspace != "" {
+		t.Fatalf("expected same-process open_playtest({}) to stay unbound, got %q", sameProcOut.Workspace)
+	}
+	_ = sess1.Close()
+	_ = svc1.Close()
+
+	// Session 2 (fresh cold start on same DataDir): open_playtest({}) starts strictly unbound.
+	svc2, err := playtest.NewService(playtest.Config{DataDir: sharedDataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc2.Close() })
+	srv2 := NewServer(svc2)
+	caps2 := &mcp.ClientCapabilities{}
+	caps2.AddExtension("io.modelcontextprotocol/ui", map[string]any{})
+	cli2 := mcp.NewClient(&mcp.Implementation{Name: "test-2", Version: "0.1.0"}, &mcp.ClientOptions{Capabilities: caps2})
+	st2, ct2 := mcp.NewInMemoryTransports()
+	if _, err := srv2.Connect(ctx, st2, nil); err != nil {
+		t.Fatal(err)
+	}
+	sess2, err := cli2.Connect(ctx, ct2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess2.Close() })
+
+	coldOpen, err := sess2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "open_playtest",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coldOut := decodeStructured[OpenPlaytestOutput](t, coldOpen)
+	if coldOut.Workspace != "" {
+		t.Fatalf("expected cold open_playtest({}) to start clean without stale workspace, got %q", coldOut.Workspace)
+	}
+
+	// Verify stateless playtest_resolve_workspace inspects wsB without mutating global server state.
+	resB, err := sess2.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_resolve_workspace",
+		Arguments: map[string]any{
+			"workspace": wsB,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_resolve_workspace failed: %v", err)
+	}
+	resBOut := decodeStructured[PlaytestResolveWorkspaceOutput](t, resB)
+	if resBOut.Info.Workspace != wsB || !resBOut.Info.HasGoMod {
+		t.Fatalf("unexpected playtest_resolve_workspace output: %+v", resBOut)
+	}
+	getStateEmpty, err := sess2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_get_state",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("playtest_get_state failed: %v", err)
+	}
+	if stOut := decodeStructured[PlaytestStateOutput](t, getStateEmpty); stOut.Workspace != "" {
+		t.Fatalf("expected playtest_get_state({}) to remain stateless/unbound, got %q", stOut.Workspace)
+	}
+}
+
+func makeWobblyTestStripPNG(t *testing.T, cellW, cellH, frames int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, cellW*frames, cellH))
+	xOffsets := []int{0, 4, -4, 3}
+	for f := 0; f < frames; f++ {
+		dx := xOffsets[f%len(xOffsets)]
+		xBase := f*cellW + cellW/2 + dx
+		// Head block
+		for y := 6; y < 18; y++ {
+			for x := xBase - 5; x <= xBase+5; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 220, G: 190, B: 170, A: 255})
+			}
+		}
+		// Narrow neck pinch
+		for y := 18; y < 20; y++ {
+			for x := xBase - 2; x <= xBase+2; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 180, G: 140, B: 120, A: 255})
+			}
+		}
+		// Core torso block
+		for y := 20; y < 38; y++ {
+			for x := xBase - 6; x <= xBase+6; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 50, G: 110, B: 200, A: 255})
+			}
+		}
+		// Grounded feet touching bottom baseline (cellH - 3)
+		for y := 38; y <= cellH-3; y++ {
+			for x := xBase - 5; x <= xBase-2; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 40, G: 40, B: 50, A: 255})
+			}
+			for x := xBase + 2; x <= xBase+5; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 40, G: 40, B: 50, A: 255})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode wobbly strip failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeVirtualPixelChromaStripPNG(t *testing.T, cellW, cellH, frames, scale int) []byte {
+	t.Helper()
+	w := cellW * frames * scale
+	h := cellH * scale
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	bg := color.RGBA{R: 255, G: 0, B: 255, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+	fillBlock := func(vx, vy int, c color.RGBA) {
+		for dy := 0; dy < scale; dy++ {
+			for dx := 0; dx < scale; dx++ {
+				img.SetRGBA(vx*scale+dx, vy*scale+dy, c)
+			}
+		}
+	}
+	for f := 0; f < frames; f++ {
+		cx := f*cellW + cellW/2
+		// Head
+		for y := 4; y < 14; y++ {
+			for x := cx - 4; x <= cx+4; x++ {
+				fillBlock(x, y, color.RGBA{R: 220, G: 190, B: 170, A: 255})
+			}
+		}
+		// Torso
+		for y := 14; y < 24; y++ {
+			for x := cx - 5; x <= cx+5; x++ {
+				fillBlock(x, y, color.RGBA{R: 60, G: 120, B: 210, A: 255})
+			}
+		}
+		// Grounded feet
+		for y := 24; y < cellH-2; y++ {
+			for x := cx - 4; x <= cx-1; x++ {
+				fillBlock(x, y, color.RGBA{R: 40, G: 40, B: 55, A: 255})
+			}
+			for x := cx + 1; x <= cx+4; x++ {
+				fillBlock(x, y, color.RGBA{R: 40, G: 40, B: 55, A: 255})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode virtual pixel strip failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestVisualCraftEnginesAndSpriteNormalizeEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	session, _ := connectInMemoryMCP(t)
+	tmpDir := t.TempDir()
+
+	// 1. pixel_process: extract native 1x pixels from a 10x virtual-pixel chroma strip with RGB333 snap + Bayer4 dithering.
+	hiResStrip := filepath.Join(tmpDir, "virtual_strip_10x.png")
+	if err := os.WriteFile(hiResStrip, makeVirtualPixelChromaStripPNG(t, 32, 32, 4, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pxOutPng := filepath.Join(tmpDir, "extracted.png")
+	pxOutJson := filepath.Join(tmpDir, "extracted.json")
+	pxRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "pixel_process",
+		Arguments: map[string]any{
+			"filePath":    hiResStrip,
+			"slotCols":    4,
+			"slotRows":    1,
+			"targetCellW": 32,
+			"targetCellH": 32,
+			"chromaKey":   "auto",
+			"rgb333":      true,
+			"dither":      "bayer4",
+			"outPngPath":  pxOutPng,
+			"outJsonPath": pxOutJson,
+		},
+	})
+	if err != nil {
+		t.Fatalf("pixel_process CallTool failed: %v", err)
+	}
+	pxOut := decodeStructured[PixelProcessOutput](t, pxRes)
+	if pxOut.Width != 128 || pxOut.Height != 32 || pxOut.QA.OpaquePixels == 0 || len(pxOut.Palette) == 0 {
+		t.Fatalf("unexpected pixel_process output: %+v", pxOut)
+	}
+	for _, hexCol := range pxOut.Palette {
+		c, parseErr := pixel.ParseHexColor(hexCol)
+		if parseErr != nil || !pixel.IsRGB333(c) {
+			t.Fatalf("expected RGB333 palette color, got %q (err=%v)", hexCol, parseErr)
+		}
+	}
+	if _, err := os.Stat(pxOutPng); err != nil {
+		t.Fatalf("expected pixel_process PNG at %q: %v", pxOutPng, err)
+	}
+	if _, err := os.Stat(pxOutJson); err != nil {
+		t.Fatalf("expected pixel_process JSON at %q: %v", pxOutJson, err)
+	}
+
+	// 2. sprite_normalize with stabilize + lock_head + gait_qc.
+	wobblyPath := filepath.Join(tmpDir, "wobbly.png")
+	if err := os.WriteFile(wobblyPath, makeWobblyTestStripPNG(t, 48, 48, 4), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stabPng := filepath.Join(tmpDir, "stabilized.png")
+	stabRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sprite_normalize",
+		Arguments: map[string]any{
+			"filePath":    wobblyPath,
+			"cols":        4,
+			"rows":        1,
+			"frameWidth":  48,
+			"frameHeight": 48,
+			"center":      false,
+			"stabilize":   true,
+			"lock_head":   true,
+			"head_ratio":  0.40,
+			"gait_qc":     true,
+			"outPngPath":  stabPng,
+		},
+	})
+	if err != nil {
+		t.Fatalf("sprite_normalize stabilize CallTool failed: %v", err)
+	}
+	stabOut := decodeStructured[SpriteNormalizeOutput](t, stabRes)
+	if stabOut.GaitQC == nil || stabOut.StabilizeResult == nil {
+		t.Fatalf("expected gait_qc and stabilize_result, got %+v", stabOut)
+	}
+	if stabOut.StabilizeResult.AfterQC.TorsoCxWobblePx >= stabOut.StabilizeResult.BeforeQC.TorsoCxWobblePx {
+		t.Fatalf("expected stabilize to reduce torso wobble: before=%.2f after=%.2f",
+			stabOut.StabilizeResult.BeforeQC.TorsoCxWobblePx, stabOut.StabilizeResult.AfterQC.TorsoCxWobblePx)
+	}
+
+	// 3. sprite_normalize with perspective + direction_strips auto-mirroring + fail-fast checks.
+	mirroredPng := filepath.Join(tmpDir, "side2_mirrored.png")
+	mirroredJson := filepath.Join(tmpDir, "side2_mirrored.json")
+	mirrorRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sprite_normalize",
+		Arguments: map[string]any{
+			"perspective": "side2",
+			"direction_strips": map[string]string{
+				"R": pxOutPng,
+			},
+			"frameWidth":  32,
+			"frameHeight": 32,
+			"gait_qc":     true,
+			"outPngPath":  mirroredPng,
+			"outJsonPath": mirroredJson,
+		},
+	})
+	if err != nil {
+		t.Fatalf("sprite_normalize direction_strips CallTool failed: %v", err)
+	}
+	mirrorOut := decodeStructured[SpriteNormalizeOutput](t, mirrorRes)
+	if !slices.Equal(mirrorOut.Directions, []string{"R", "L"}) || mirrorOut.MirroredFrom["L"] != "R" {
+		t.Fatalf("unexpected mirrored metadata: dirs=%v mirrored_from=%v", mirrorOut.Directions, mirrorOut.MirroredFrom)
+	}
+	if mirrorOut.SheetRows != 2 || mirrorOut.TotalFrames != 8 || mirrorOut.GaitQC == nil || !mirrorOut.GaitQC.Passed {
+		t.Fatalf("unexpected mirrored sheet output: %+v", mirrorOut)
+	}
+
+	badPerspRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "sprite_normalize",
+		Arguments: map[string]any{
+			"perspective":      "invalid3d",
+			"direction_strips": map[string]string{"R": pxOutPng},
+		},
+	})
+	if err != nil {
+		t.Fatalf("bad perspective CallTool failed: %v", err)
+	}
+	if errTxt := callToolErrorText(t, badPerspRes); !strings.Contains(errTxt, "unknown perspective") {
+		t.Fatalf("expected unknown perspective error, got %q", errTxt)
+	}
+
+	// 4. App-only Sprite Studio wrapper: playtest_pixel_process.
+	gameWS := filepath.Join(tmpDir, "game-ws")
+	if err := os.MkdirAll(gameWS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gameWS, "go.mod"), []byte("module example.com/pixelgame\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ptPxRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_pixel_process",
+		Arguments: map[string]any{
+			"workspace":     gameWS,
+			"characterName": "hero",
+			"action":        "walk",
+			"filePath":      hiResStrip,
+			"slotCols":      4,
+			"slotRows":      1,
+			"targetCellW":   32,
+			"targetCellH":   32,
+			"chromaKey":     "auto",
+			"rgb333":        true,
+			"dither":        "bayer2",
+			"stabilize":     true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_pixel_process CallTool failed: %v", err)
+	}
+	ptPxOut := decodeStructured[PlaytestPixelProcessOutput](t, ptPxRes)
+	if ptPxOut.Sprite.FrameWidth != 32 || ptPxOut.Sprite.FrameHeight != 32 || ptPxOut.Result.QA.OpaquePixels == 0 || ptPxOut.GaitQC == nil {
+		t.Fatalf("unexpected playtest_pixel_process output: %+v", ptPxOut)
+	}
+	for _, hexCol := range ptPxOut.Result.Palette {
+		c, parseErr := pixel.ParseHexColor(hexCol)
+		if parseErr != nil || !pixel.IsRGB333(c) {
+			t.Fatalf("expected RGB333 palette color from playtest_pixel_process, got %q (err=%v)", hexCol, parseErr)
+		}
 	}
 }

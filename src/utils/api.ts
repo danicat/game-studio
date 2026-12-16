@@ -1,5 +1,5 @@
 /**
- * Copyright 2026 Google LLC
+ * Copyright 2026 Daniela Petruzalek
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,34 +20,58 @@ import {
   clearPlaytestContext,
   downloadPlaytestFile,
   getHostCapabilities,
+  openHostAuxFile,
   sendPlaytestMessage,
   type RequestOptions,
   type StudioThemePreference,
 } from './mcpApp.ts';
 
-export type MCPAuthMode = 'auto' | 'vertex' | 'apikey';
-
-export interface MCPConfigView {
-  authMode: MCPAuthMode;
-  googleCloudProject: string;
-  googleCloudLocation: string;
-  hasGeminiApiKey: boolean;
-}
-
-export interface MCPConfigUpdate {
-  authMode?: MCPAuthMode;
-  googleCloudProject?: string;
-  googleCloudLocation?: string;
-  geminiApiKey?: string;
-  clearGeminiApiKey?: boolean;
-}
-
 export interface EnvStatus {
   genAiMode: string;
+  genAiBackend: string;
+  genAiSource: string;
+  genAiEnvPath: string;
+  genAiEnvExists: boolean;
   genAiConfigured: boolean;
   genAiDetail: string;
   goToolchain: string;
   wasmReady: boolean;
+}
+
+export interface GitWorktreeEntry {
+  path: string;
+  targetPath: string;
+  branch: string;
+  head?: string;
+  isMain: boolean;
+  isCurrent: boolean;
+  detached?: boolean;
+}
+
+export interface GitWorkspaceMeta {
+  inGitRepo: boolean;
+  repoRoot?: string;
+  repoName?: string;
+  commonDir?: string;
+  branch?: string;
+  isWorktree: boolean;
+  relativePath?: string;
+  worktrees?: GitWorktreeEntry[];
+}
+
+export interface SpriteProjectListItem {
+  characterName: string;
+  filename: string;
+  path: string;
+  relPath: string;
+}
+
+export interface WorkspaceInfo {
+  workspace: string;
+  pkg: string;
+  packages: string[];
+  hasGoMod: boolean;
+  git?: GitWorkspaceMeta;
 }
 
 export interface OpenPlaytestPayload {
@@ -55,6 +79,8 @@ export interface OpenPlaytestPayload {
   pkg?: string;
   packages?: string[];
   hasGoMod?: boolean;
+  git?: GitWorkspaceMeta;
+  workspaceSpriteProjects?: SpriteProjectListItem[];
   autoBuild?: boolean;
   muted?: boolean;
   dvrDurationSec?: number;
@@ -63,35 +89,12 @@ export interface OpenPlaytestPayload {
 }
 
 export interface PlaytestStatePayload extends OpenPlaytestPayload {
+  preferencesPath?: string;
   captureUploadUrl?: string;
+  refTemplateUrl?: string;
   uploadToken?: string;
   envStatus?: EnvStatus;
-  mcpConfig?: MCPConfigView;
   reloadedAt?: string;
-}
-
-export interface FsInfoResponse {
-  defaultDir: string;
-  downloadsDir: string;
-  desktopDir: string;
-  homeDir: string;
-  workspaceDir: string;
-}
-
-export interface FsListDirectoryEntry {
-  name: string;
-  path: string;
-  type: 'directory';
-  hasGoMod: boolean;
-}
-
-export interface FsListResponse {
-  dir: string;
-  parentDir: string | null;
-  directories: FsListDirectoryEntry[];
-  hasGoMod: boolean;
-  packages: string[];
-  defaultPkg: string;
 }
 
 export interface BuildWasmSuccess {
@@ -135,6 +138,7 @@ export interface SendBugToChatParams {
   note?: string;
   consoleLogs?: string[];
   workspace?: string;
+  worktreeBranch?: string;
   pkg?: string;
   frameOffset?: string;
   resolution?: string;
@@ -146,6 +150,7 @@ export interface SendBuildErrorToChatParams {
   buildError: string;
   note?: string;
   workspace?: string;
+  worktreeBranch?: string;
   pkg?: string;
 }
 
@@ -153,6 +158,7 @@ export interface SendStudioErrorToChatParams {
   errorTitle: string;
   errorDetail?: string;
   workspace?: string;
+  worktreeBranch?: string;
 }
 
 export interface SendToChatResponse {
@@ -164,15 +170,27 @@ export interface SendToChatResponse {
 }
 
 let activeWorkspacePath = '';
+let activeWorkspaceGitMeta: GitWorkspaceMeta | null = null;
 const workspaceChangeListeners: Array<(workspace: string) => void> = [];
 
 export function getWorkspacePath(): string {
   return activeWorkspacePath;
 }
 
+export function getWorkspaceGitMeta(): GitWorkspaceMeta | null {
+  return activeWorkspaceGitMeta;
+}
+
+export function setWorkspaceGitMeta(meta: GitWorkspaceMeta | null | undefined): void {
+  activeWorkspaceGitMeta = meta ?? null;
+}
+
 export function setWorkspacePath(workspacePath: string): void {
   const trimmed = workspacePath.trim();
   activeWorkspacePath = trimmed;
+  if (!trimmed) {
+    activeWorkspaceGitMeta = null;
+  }
   for (const cb of workspaceChangeListeners) {
     cb(trimmed);
   }
@@ -182,40 +200,67 @@ export function onWorkspaceChange(cb: (workspace: string) => void): void {
   workspaceChangeListeners.push(cb);
 }
 
+function linkedWorktreeLine(explicitBranch?: string): string | null {
+  const branch = (explicitBranch || '').trim();
+  if (branch) {
+    return `Worktree: ${branch} (linked)`;
+  }
+  if (activeWorkspaceGitMeta?.isWorktree) {
+    return `Worktree: ${activeWorkspaceGitMeta.branch || 'detached'} (linked)`;
+  }
+  return null;
+}
+
+export function formatConnectWorkspaceMessage(): string {
+  return [
+    '[Game Studio · Connect Workspace]',
+    'Open this conversation\'s active workspace in Game Studio by calling open_playtest with the active workspace path.',
+  ].join('\n');
+}
+
+export async function requestBindWorkspaceFromAgent(): Promise<void> {
+  await sendPlaytestMessage(formatConnectWorkspaceMessage());
+}
+
 export async function savePreferences(prefs: {
-  workspace?: string;
-  pkg?: string;
   muted?: boolean;
   dvrDurationSec?: number;
   theme?: StudioThemePreference;
-  authMode?: MCPAuthMode;
-  googleCloudProject?: string;
-  googleCloudLocation?: string;
-  geminiApiKey?: string;
-  clearGeminiApiKey?: boolean;
 }): Promise<void> {
   if (!getHostCapabilities().connected) return;
   await callPlaytestTool('playtest_set_preferences', prefs);
 }
 
-export async function reloadMcpServer(
-  update?: MCPConfigUpdate
-): Promise<PlaytestStatePayload> {
+export async function reloadMcpServer(): Promise<PlaytestStatePayload> {
   const args: Record<string, unknown> = {};
-  if (update) {
-    if (update.authMode !== undefined) args.authMode = update.authMode;
-    if (update.googleCloudProject !== undefined) args.googleCloudProject = update.googleCloudProject;
-    if (update.googleCloudLocation !== undefined) args.googleCloudLocation = update.googleCloudLocation;
-    if (update.geminiApiKey !== undefined && update.geminiApiKey.trim() !== '') {
-      args.geminiApiKey = update.geminiApiKey.trim();
-    }
-    if (update.clearGeminiApiKey) args.clearGeminiApiKey = true;
-  }
+  const ws = getWorkspacePath().trim();
+  if (ws) args.workspace = ws;
   const state = await callPlaytestTool<PlaytestStatePayload>('playtest_reload_mcp', args);
   if (typeof state.captureUploadUrl === 'string' && typeof state.uploadToken === 'string') {
     setCaptureUploadConfig(state.captureUploadUrl, state.uploadToken);
   }
   return state;
+}
+
+export interface OpenEnvFileResult {
+  path: string;
+  fileUri: string;
+  created: boolean;
+  openedInHost: boolean;
+}
+
+export async function openPluginEnvFile(): Promise<OpenEnvFileResult> {
+  const res = await callPlaytestTool<{ path: string; fileUri: string; created: boolean }>(
+    'playtest_open_env',
+    {}
+  );
+  const openedInHost = res.fileUri ? await openHostAuxFile(res.fileUri) : false;
+  return {
+    path: res.path || '',
+    fileUri: res.fileUri || '',
+    created: Boolean(res.created),
+    openedInHost,
+  };
 }
 
 export async function clearAttachedChatContext(): Promise<void> {
@@ -302,20 +347,23 @@ export function formatCaptureMessage(
   const fmt = isMp4 ? 'MP4' : 'PNG';
   const resolution = params.resolution || 'canvas';
   const frameOffset = params.frameOffset || 'live';
-  const workspace = params.workspace || getWorkspacePath() || '.';
+  const workspace = (params.workspace || getWorkspacePath()).trim();
   const pkg = params.pkg || '.';
 
   const lines: string[] = [`[Game Studio · ${kind}]`];
   if (params.note && params.note.trim()) {
     lines.push(params.note.trim());
   }
+  lines.push('', `File: ${saved.filePath}`);
+  const wtLine = linkedWorktreeLine(params.worktreeBranch);
+  if (wtLine) lines.push(wtLine);
   lines.push(
-    '',
-    `File: ${saved.filePath}`,
     `Resource: ${saved.resourceUri}`,
-    `Target: ${resolution} ${fmt} (${frameOffset}) · pkg ${pkg}`,
-    `Workspace: ${workspace}`
+    `Target: ${resolution} ${fmt} (${frameOffset}) · pkg ${pkg}`
   );
+  if (workspace) {
+    lines.push(`Workspace: ${workspace}`);
+  }
 
   const logs = Array.isArray(params.consoleLogs) ? params.consoleLogs.slice(-50) : [];
   if (logs.length > 0) {
@@ -338,8 +386,15 @@ export function clearCaptureUploadConfig(): void {
   cachedCaptureUploadToken = '';
 }
 
-export async function fetchPlaytestSessionState(): Promise<PlaytestStatePayload> {
-  const state = await callPlaytestTool<PlaytestStatePayload>('playtest_get_state', {});
+export async function fetchPlaytestSessionState(
+  workspace?: string,
+  pkg?: string
+): Promise<PlaytestStatePayload> {
+  const ws = (workspace ?? getWorkspacePath()).trim();
+  const args: Record<string, unknown> = {};
+  if (ws) args.workspace = ws;
+  if (pkg && pkg.trim()) args.pkg = pkg.trim();
+  const state = await callPlaytestTool<PlaytestStatePayload>('playtest_get_state', args);
   if (typeof state.captureUploadUrl === 'string' && typeof state.uploadToken === 'string') {
     setCaptureUploadConfig(state.captureUploadUrl, state.uploadToken);
   }
@@ -531,13 +586,21 @@ export async function attachBugToChat(params: SendBugToChatParams): Promise<Send
     saved.mimeType === 'video/mp4'
       ? 'Playtest DVR MP4 attached from Game Studio'
       : 'Playtest screenshot attached from Game Studio';
-  await attachPlaytestContext(summary, {
-    type: 'resource_link',
-    uri: saved.resourceUri,
-    name: saved.filename,
-    mimeType: saved.mimeType,
-    description: params.note?.trim() || defaultDesc,
-  });
+  const chipLabel =
+    saved.mimeType === 'video/mp4'
+      ? `Game Studio · ${saved.filename}`
+      : `Game Studio · ${saved.filename}`;
+  await attachPlaytestContext(
+    summary,
+    {
+      type: 'resource_link',
+      uri: saved.resourceUri,
+      name: saved.filename,
+      mimeType: saved.mimeType,
+      description: params.note?.trim() || defaultDesc,
+    },
+    chipLabel
+  );
   return {
     success: true,
     mode: 'screenshot',
@@ -548,20 +611,18 @@ export async function attachBugToChat(params: SendBugToChatParams): Promise<Send
 }
 
 export function formatBuildErrorMessage(params: SendBuildErrorToChatParams): string {
-  const workspace = params.workspace || getWorkspacePath() || '.';
+  const workspace = (params.workspace || getWorkspacePath()).trim();
   const pkg = params.pkg || '.';
   const lines: string[] = ['[Game Studio · Build Error]'];
   if (params.note && params.note.trim()) {
     lines.push(params.note.trim());
   }
-  lines.push(
-    '',
-    `Target: Go WASM · pkg ${pkg}`,
-    `Workspace: ${workspace}`,
-    '',
-    'Context:',
-    params.buildError.trim()
-  );
+  lines.push('');
+  const wtLine = linkedWorktreeLine(params.worktreeBranch);
+  if (wtLine) lines.push(wtLine);
+  lines.push(`Target: Go WASM · pkg ${pkg}`);
+  if (workspace) lines.push(`Workspace: ${workspace}`);
+  lines.push('', 'Context:', params.buildError.trim());
   return lines.join('\n');
 }
 
@@ -578,7 +639,11 @@ export async function sendBuildErrorToChat(
 export async function attachBuildErrorToChat(
   params: SendBuildErrorToChatParams
 ): Promise<SendToChatResponse> {
-  await attachPlaytestContext(formatBuildErrorMessage(params));
+  await attachPlaytestContext(
+    formatBuildErrorMessage(params),
+    undefined,
+    `Game Studio · Build Error (${params.pkg || '.'})`
+  );
   return {
     success: true,
     mode: 'build-error',
@@ -588,16 +653,13 @@ export async function attachBuildErrorToChat(
 export function formatStudioErrorMessage(params: SendStudioErrorToChatParams): string {
   const errorTitle = params.errorTitle.trim() || 'Game Studio Error';
   const detail = (params.errorDetail && params.errorDetail.trim()) || errorTitle;
-  const workspace = params.workspace || getWorkspacePath() || '.';
-  return [
-    '[Game Studio · Studio Error]',
-    errorTitle,
-    '',
-    `Workspace: ${workspace}`,
-    '',
-    'Context:',
-    detail,
-  ].join('\n');
+  const workspace = (params.workspace || getWorkspacePath()).trim();
+  const lines: string[] = ['[Game Studio · Studio Error]', errorTitle, ''];
+  const wtLine = linkedWorktreeLine(params.worktreeBranch);
+  if (wtLine) lines.push(wtLine);
+  if (workspace) lines.push(`Workspace: ${workspace}`);
+  lines.push('', 'Context:', detail);
+  return lines.join('\n');
 }
 
 export async function sendStudioErrorToChat(
@@ -610,14 +672,656 @@ export async function sendStudioErrorToChat(
   };
 }
 
-export async function fetchFsInfo(): Promise<FsInfoResponse> {
-  return callPlaytestTool<FsInfoResponse>('playtest_fs_info', {
-    workspace: getWorkspacePath() || undefined,
+export type SpriteTagDirection = 'forward' | 'reverse' | 'pingpong';
+
+export interface SpriteFrameSpec {
+  index: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  durationMs: number;
+}
+
+export interface SpriteTagSpec {
+  name: string;
+  from: number;
+  to: number;
+  direction: SpriteTagDirection;
+}
+
+export interface SpriteSheetData {
+  name: string;
+  pngPath: string;
+  jsonPath: string;
+  hasJson: boolean;
+  imageUrl: string;
+  sheetWidth: number;
+  sheetHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  cols: number;
+  rows: number;
+  frames: SpriteFrameSpec[];
+  tags: SpriteTagSpec[];
+}
+
+export interface SpriteNormalizeReport {
+  passed: boolean;
+  error?: string;
+  totalFrames: number;
+  fillRatioPct: number;
+  opaquePixelPct: number;
+  centerOfMassX: number;
+  centerOfMassY: number;
+  issues?: string[];
+}
+
+export interface GaitQCReport {
+  passed: boolean;
+  frameCount: number;
+  headPixelBoilPct: number;
+  hatTipWobblePx: number;
+  headWidthJitterPx: number;
+  torsoCxWobblePx: number;
+  neckShearSpanPx: number;
+  floatingFootAlert: boolean;
+  minFootSpanPx: number;
+  bobSpanPx: number;
+  clipFrames: number;
+  emptyFrames: number;
+  issues: string[];
+}
+
+export async function loadSpriteSheet(path: string): Promise<SpriteSheetData> {
+  return callPlaytestTool<SpriteSheetData>('playtest_sprite_load', { path });
+}
+
+export type SpriteStylePreset = '2d-hd' | 'pixel-art';
+export type SpritePipelineMode = 'omni' | 'grid';
+
+export interface SpriteGenerateRefResponse {
+  characterName: string;
+  refPath: string;
+  imageUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface SpriteGenerateActionResponse {
+  action: string;
+  pipeline?: SpritePipelineMode;
+  anchorPosePath?: string;
+  videoPath?: string;
+  sampledIndices?: number[];
+  chromaPngPath: string;
+  chromaImageUrl: string;
+  chromaKey: string;
+  cols: number;
+  rows: number;
+  sprite: SpriteSheetData;
+  gait_qc?: GaitQCReport;
+}
+
+export interface SpritePackActionSpec {
+  path: string;
+  cols: number;
+  rows?: number;
+  chromaKey?: string;
+  tag: string;
+  durationMs?: number;
+  loop?: SpriteTagDirection;
+  excludedFrames?: number[];
+}
+
+export interface SpritePackAtlasResponse {
+  atlasPngPath: string;
+  atlasJsonPath: string;
+  sprite: SpriteSheetData;
+  report: SpriteNormalizeReport;
+  gait_qc?: GaitQCReport;
+}
+
+export type PixelDitherMode = 'none' | 'bayer2' | 'bayer4';
+
+export interface PixelProcessQAReport {
+  width: number;
+  height: number;
+  opaquePixels: number;
+  mixelScore: number;
+  orphanPixels: number;
+  uniqueColors: number;
+  chromaLeakPct: number;
+  wrapErrorX: number;
+  wrapErrorY: number;
+  warnings?: string[];
+}
+
+export interface PixelProcessResult {
+  inputPath: string;
+  width: number;
+  height: number;
+  slotCols: number;
+  slotRows: number;
+  pitch?: { stepX: number; stepY: number; confidence?: number };
+  detectedKey?: string;
+  palette?: string[];
+  qa: PixelProcessQAReport;
+  outPngPath?: string;
+  outJsonPath?: string;
+}
+
+export interface PlaytestPixelProcessResponse {
+  result: PixelProcessResult;
+  sprite: SpriteSheetData;
+  gait_qc?: GaitQCReport;
+}
+
+export async function runPixelProcess(params: {
+  workspace?: string;
+  characterName?: string;
+  action?: string;
+  filePath: string;
+  outPngPath?: string;
+  outJsonPath?: string;
+  slotCols?: number;
+  slotRows?: number;
+  targetCellW?: number;
+  targetCellH?: number;
+  chromaKey?: string;
+  rgb333?: boolean;
+  dither?: PixelDitherMode;
+  maxColors?: number;
+  durationMs?: number;
+  stabilize?: boolean;
+}): Promise<PlaytestPixelProcessResponse> {
+  return callPlaytestTool<PlaytestPixelProcessResponse>(
+    'playtest_pixel_process',
+    {
+      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+      characterName: params.characterName || undefined,
+      action: params.action || undefined,
+      filePath: params.filePath,
+      outPngPath: params.outPngPath || undefined,
+      outJsonPath: params.outJsonPath || undefined,
+      slotCols: params.slotCols,
+      slotRows: params.slotRows,
+      targetCellW: params.targetCellW,
+      targetCellH: params.targetCellH,
+      chromaKey: params.chromaKey || undefined,
+      rgb333: Boolean(params.rgb333),
+      dither: params.dither || 'none',
+      maxColors: params.maxColors,
+      durationMs: params.durationMs,
+      stabilize: Boolean(params.stabilize),
+    },
+    { timeout: 120_000 }
+  );
+}
+
+export async function generateSpriteReference(params: {
+  workspace?: string;
+  characterName: string;
+  prompt: string;
+  sourceImagePath?: string;
+  style: SpriteStylePreset;
+}): Promise<SpriteGenerateRefResponse> {
+  return callPlaytestTool<SpriteGenerateRefResponse>(
+    'playtest_sprite_generate_ref',
+    {
+      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+      characterName: params.characterName,
+      prompt: params.prompt,
+      sourceImagePath: params.sourceImagePath || undefined,
+      style: params.style,
+    },
+    { timeout: 180_000 }
+  );
+}
+
+export async function maskEditSpriteFrame(params: {
+  workspace?: string;
+  characterName?: string;
+  action?: string;
+  chromaPngPath: string;
+  outPngPath?: string;
+  cols: number;
+  rows: number;
+  chromaKey?: string;
+  style: SpriteStylePreset;
+  durationMs?: number;
+  frameIndex: number;
+  maskPngBase64: string;
+  prompt: string;
+  refPath?: string;
+}): Promise<SpriteGenerateActionResponse> {
+  return callPlaytestTool<SpriteGenerateActionResponse>(
+    'playtest_sprite_mask_edit',
+    {
+      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+      characterName: params.characterName || undefined,
+      action: params.action || undefined,
+      chromaPngPath: params.chromaPngPath,
+      outPngPath: params.outPngPath || undefined,
+      cols: params.cols,
+      rows: params.rows,
+      chromaKey: params.chromaKey || undefined,
+      style: params.style,
+      durationMs: params.durationMs,
+      frameIndex: params.frameIndex,
+      maskPngBase64: params.maskPngBase64,
+      prompt: params.prompt,
+      refPath: params.refPath || undefined,
+    },
+    { timeout: 180_000 }
+  );
+}
+
+export async function packSpriteMasterAtlas(params: {
+  workspace?: string;
+  characterName: string;
+  style: SpriteStylePreset;
+  chromaKey?: string;
+  actions: SpritePackActionSpec[];
+}): Promise<SpritePackAtlasResponse> {
+  return callPlaytestTool<SpritePackAtlasResponse>('playtest_sprite_pack_atlas', {
+    workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+    characterName: params.characterName,
+    style: params.style,
+    chromaKey: params.chromaKey || undefined,
+    actions: params.actions,
   });
 }
 
-export async function fetchFsList(dir: string): Promise<FsListResponse> {
-  return callPlaytestTool<FsListResponse>('playtest_fs_list', {
-    dir: dir.trim() || undefined,
+export function formatSpriteContextMessage(params: {
+  characterName: string;
+  style: SpriteStylePreset;
+  refPath?: string;
+  atlasPngPath?: string;
+  atlasJsonPath?: string;
+  activeAction?: string;
+  activePngPath?: string;
+  tags?: string[];
+  note?: string;
+  workspace?: string;
+  worktreeBranch?: string;
+}): string {
+  const workspace = (params.workspace || getWorkspacePath()).trim();
+  const lines: string[] = ['[Game Studio · Sprite Studio]'];
+  if (params.note && params.note.trim()) {
+    lines.push(params.note.trim());
+  }
+  lines.push('');
+  if (params.atlasPngPath) {
+    lines.push(`File: ${params.atlasPngPath}`);
+    if (params.atlasJsonPath) {
+      lines.push(`Manifest: ${params.atlasJsonPath}`);
+    }
+  } else if (params.activePngPath) {
+    lines.push(`File: ${params.activePngPath}`);
+  } else if (params.refPath) {
+    lines.push(`File: ${params.refPath}`);
+  }
+  const wtLine = linkedWorktreeLine(params.worktreeBranch);
+  if (wtLine) lines.push(wtLine);
+  if (params.refPath && params.refPath !== params.atlasPngPath && params.refPath !== params.activePngPath) {
+    lines.push(`Reference: ${params.refPath}`);
+  }
+  const tagSummary = params.tags && params.tags.length > 0 ? params.tags.join(', ') : params.activeAction || 'none';
+  lines.push(
+    `Target: ${params.characterName || 'hero'} (${params.style}) · animations: ${tagSummary}`
+  );
+  if (workspace) {
+    lines.push(`Workspace: ${workspace}`);
+  }
+  return lines.join('\n');
+}
+
+export async function sendSpriteContextToChat(
+  message: string,
+  mode: 'send' | 'attach',
+  label?: string
+): Promise<void> {
+  if (mode === 'attach') {
+    await attachPlaytestContext(message, undefined, label || 'Game Studio · Sprite Studio');
+  } else {
+    await sendPlaytestMessage(message);
+  }
+}
+
+export interface SpriteGenerateVideoResponse {
+  action: string;
+  anchorPosePath: string;
+  videoPath: string;
+  videoUrl: string;
+  chromaKey: string;
+  bytesWritten: number;
+  durationSec: number;
+}
+
+export type SpriteExportFormat = 'aseprite' | 'gif' | 'png-json';
+
+export interface SpriteExportResponse {
+  format: SpriteExportFormat;
+  filePath: string;
+  jsonPath?: string;
+  filename: string;
+  mimeType: string;
+  downloadUrl: string;
+  jsonUrl?: string;
+  bytesWritten: number;
+}
+
+export async function generateSpriteVideo(params: {
+  workspace?: string;
+  characterName: string;
+  refPath: string;
+  anchorPosePath?: string;
+  action: string;
+  prompt?: string;
+  style: SpriteStylePreset;
+  chromaKey?: string;
+  onProgress?: (progress: BuildWasmProgress) => void;
+}): Promise<SpriteGenerateVideoResponse> {
+  return callPlaytestTool<SpriteGenerateVideoResponse>(
+    'playtest_sprite_generate_video',
+    {
+      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+      characterName: params.characterName,
+      refPath: params.refPath,
+      anchorPosePath: params.anchorPosePath || undefined,
+      action: params.action,
+      prompt: params.prompt?.trim() || undefined,
+      style: params.style,
+      chromaKey: params.chromaKey || undefined,
+    },
+    {
+      timeout: 300_000,
+      resetTimeoutOnProgress: true,
+      onprogress: params.onProgress
+        ? (p) => {
+            params.onProgress?.({
+              progress: p.progress,
+              total: p.total,
+              message: p.message,
+            });
+          }
+        : undefined,
+    }
+  );
+}
+
+export async function extractSpriteAction(params: {
+  workspace?: string;
+  characterName: string;
+  action: string;
+  videoPath: string;
+  frames: number;
+  style: SpriteStylePreset;
+  chromaKey?: string;
+  durationMs?: number;
+  looping?: boolean;
+  onProgress?: (progress: BuildWasmProgress) => void;
+}): Promise<SpriteGenerateActionResponse> {
+  return callPlaytestTool<SpriteGenerateActionResponse>(
+    'playtest_sprite_extract_action',
+    {
+      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+      characterName: params.characterName,
+      action: params.action,
+      videoPath: params.videoPath,
+      frames: params.frames,
+      style: params.style,
+      chromaKey: params.chromaKey || undefined,
+      durationMs: params.durationMs,
+      looping: params.looping,
+    },
+    {
+      timeout: 120_000,
+      resetTimeoutOnProgress: true,
+      onprogress: params.onProgress
+        ? (p) => {
+            params.onProgress?.({
+              progress: p.progress,
+              total: p.total,
+              message: p.message,
+            });
+          }
+        : undefined,
+    }
+  );
+}
+
+export interface SpriteProjectActionSpec {
+  name: string;
+  prompt?: string;
+  framesCount: number;
+  fps: number;
+  videoPath?: string;
+  videoFilename?: string;
+  chromaPngPath?: string;
+  chromaKey?: string;
+  chromaCols?: number;
+  chromaRows?: number;
+  spritePngPath?: string;
+  excludedFrames?: number[];
+}
+
+export interface SpriteProjectSaveResponse {
+  projectPath: string;
+  dir: string;
+  filename: string;
+  downloadUrl: string;
+  savedAt: string;
+}
+
+export interface SpriteProjectActionHydrated {
+  name: string;
+  prompt: string;
+  framesCount: number;
+  fps: number;
+  videoPath?: string;
+  videoUrl?: string;
+  videoFilename?: string;
+  chromaPngPath?: string;
+  chromaImageUrl?: string;
+  chromaKey?: string;
+  chromaCols?: number;
+  chromaRows?: number;
+  sprite?: SpriteSheetData;
+  excludedFrames?: number[];
+}
+
+export interface SpriteProjectLoadResponse {
+  projectPath: string;
+  projectWorkspace?: string;
+  dir?: string;
+  filename: string;
+  savedAt?: string;
+  characterName: string;
+  style: SpriteStylePreset;
+  refPrompt?: string;
+  sourceRefPath?: string;
+  refPath?: string;
+  refImageUrl?: string;
+  anchorPosePath?: string;
+  atlasPngPath?: string;
+  atlasJsonPath?: string;
+  atlasSprite?: SpriteSheetData;
+  activeAction: string;
+  actions: SpriteProjectActionHydrated[];
+  missingAssets?: string[];
+}
+
+export async function saveSpriteProject(params: {
+  workspace?: string;
+  projectPath?: string;
+  characterName: string;
+  style: SpriteStylePreset;
+  refPrompt?: string;
+  sourceRefPath?: string;
+  refPath?: string;
+  anchorPosePath?: string;
+  atlasPngPath?: string;
+  atlasJsonPath?: string;
+  activeAction?: string;
+  actions: SpriteProjectActionSpec[];
+}): Promise<SpriteProjectSaveResponse> {
+  return callPlaytestTool<SpriteProjectSaveResponse>('playtest_sprite_project_save', {
+    workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+    projectPath: params.projectPath || undefined,
+    characterName: params.characterName,
+    style: params.style,
+    refPrompt: params.refPrompt?.trim() || undefined,
+    sourceRefPath: params.sourceRefPath || undefined,
+    refPath: params.refPath || undefined,
+    anchorPosePath: params.anchorPosePath || undefined,
+    atlasPngPath: params.atlasPngPath || undefined,
+    atlasJsonPath: params.atlasJsonPath || undefined,
+    activeAction: params.activeAction || undefined,
+    actions: params.actions,
   });
+}
+
+export async function loadSpriteProject(params: {
+  workspace?: string;
+  projectPath?: string;
+  projectJson?: string;
+  filename?: string;
+}): Promise<SpriteProjectLoadResponse> {
+  return callPlaytestTool<SpriteProjectLoadResponse>('playtest_sprite_project_load', {
+    workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+    projectPath: params.projectPath || undefined,
+    projectJson: params.projectJson || undefined,
+    filename: params.filename || undefined,
+  });
+}
+
+export async function exportSpriteFile(params: {
+  workspace?: string;
+  characterName: string;
+  spritePngPath: string;
+  format: SpriteExportFormat;
+  outPath?: string;
+}): Promise<SpriteExportResponse> {
+  return callPlaytestTool<SpriteExportResponse>('playtest_sprite_export', {
+    workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+    characterName: params.characterName,
+    spritePngPath: params.spritePngPath,
+    format: params.format,
+    outPath: params.outPath || undefined,
+  });
+}
+
+export type NativeFilePickerKind = 'project' | 'image' | 'video';
+export type NativeFileSaveKind = 'project' | 'aseprite' | 'gif' | 'png';
+
+export interface NativePickFileResponse {
+  cancelled: boolean;
+  path?: string;
+  sourcePath?: string;
+  dir?: string;
+  filename?: string;
+  url?: string;
+  startDir?: string;
+}
+
+export interface NativeSaveFileResponse {
+  cancelled: boolean;
+  path?: string;
+  dir?: string;
+  filename?: string;
+  startDir?: string;
+}
+
+export async function pickNativeFile(params: {
+  kind: NativeFilePickerKind;
+  workspace?: string;
+  characterName?: string;
+  action?: string;
+  defaultDir?: string;
+  title?: string;
+}): Promise<NativePickFileResponse> {
+  return callPlaytestTool<NativePickFileResponse>(
+    'playtest_fs_pick_file',
+    {
+      kind: params.kind,
+      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+      characterName: params.characterName || undefined,
+      action: params.action || undefined,
+      defaultDir: params.defaultDir || undefined,
+      title: params.title || undefined,
+    },
+    { timeout: 300_000 }
+  );
+}
+
+export interface ResolveWorkspaceResponse {
+  info: WorkspaceInfo;
+  spriteProjects?: SpriteProjectListItem[];
+}
+
+export async function resolveWorkspace(params: {
+  workspace: string;
+  pkg?: string;
+}): Promise<ResolveWorkspaceResponse> {
+  return callPlaytestTool<ResolveWorkspaceResponse>('playtest_resolve_workspace', {
+    workspace: params.workspace.trim(),
+    pkg: params.pkg?.trim() || undefined,
+  });
+}
+
+export async function pickNativeSaveFile(params: {
+  kind: NativeFileSaveKind;
+  workspace?: string;
+  characterName?: string;
+  defaultDir?: string;
+  defaultName?: string;
+  title?: string;
+}): Promise<NativeSaveFileResponse> {
+  return callPlaytestTool<NativeSaveFileResponse>(
+    'playtest_fs_save_file',
+    {
+      kind: params.kind,
+      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
+      characterName: params.characterName || undefined,
+      defaultDir: params.defaultDir || undefined,
+      defaultName: params.defaultName || undefined,
+      title: params.title || undefined,
+    },
+    { timeout: 300_000 }
+  );
+}
+
+export async function fetchRefTemplateBlobUrl(): Promise<string> {
+  const { url, token } = await resolveCaptureUploadConfig();
+  const target = new URL('/playtest/ref-template', url);
+  const resp = await fetch(target.toString(), {
+    method: 'GET',
+    headers: { 'X-Playtest-Token': token },
+    cache: 'no-store',
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to load character reference template (HTTP ${resp.status})`);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function fetchSpriteImageBlobUrl(imageUrl: string): Promise<string> {
+  const { token } = await resolveCaptureUploadConfig();
+  const sep = imageUrl.includes('?') ? '&' : '?';
+  const resp = await fetch(`${imageUrl}${sep}_t=${Date.now()}`, {
+    method: 'GET',
+    headers: {
+      'X-Playtest-Token': token,
+    },
+    cache: 'no-store',
+  });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Failed to load sprite image (HTTP ${resp.status}): ${body || resp.statusText}`);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
 }

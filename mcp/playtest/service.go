@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,9 +34,10 @@ type Config struct {
 	DataDir             string
 	AppHTMLOverridePath string
 	BuildTimeout        time.Duration
+	EnvInspector        func(ctx context.Context, envPath string) EnvStatus
 }
 
-// Service manages WASM builds, ephemeral HTTP runner serving, capture storage, and persisted UI state.
+// Service manages WASM builds, ephemeral HTTP runner serving, capture storage, and persisted UI preferences.
 type Service struct {
 	dataDir             string
 	appHTMLOverridePath string
@@ -45,14 +46,20 @@ type Service struct {
 
 	state *stateStore
 
+	envMu        sync.RWMutex
+	envInspector func(ctx context.Context, envPath string) EnvStatus
+	envStatus    EnvStatus
+	envReady     bool
+
 	buildsMu      sync.RWMutex
 	builds        map[string]wasmBuildRecord
 	buildOrder    []string
 	latestBuildID string
 
-	listener net.Listener
-	httpSrv  *http.Server
-	origin   string
+	listener   net.Listener
+	httpSrv    *http.Server
+	listenHost string
+	origin     string
 
 	logMu sync.Mutex
 }
@@ -92,7 +99,12 @@ func NewService(cfg Config) (*Service, error) {
 		buildTimeout:        timeout,
 		token:               hex.EncodeToString(tokenBytes[:]),
 		state:               st,
+		envInspector:        cfg.EnvInspector,
 		builds:              make(map[string]wasmBuildRecord),
+	}
+
+	if svc.envInspector != nil {
+		go svc.RefreshEnvStatus(context.Background())
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -100,7 +112,8 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("bind ephemeral loopback listener: %w", err)
 	}
 	svc.listener = ln
-	svc.origin = fmt.Sprintf("http://%s", ln.Addr().String())
+	svc.listenHost = ln.Addr().String()
+	svc.origin = fmt.Sprintf("http://%s", svc.listenHost)
 	svc.httpSrv = &http.Server{
 		Handler:           svc.httpHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -135,6 +148,83 @@ func (s *Service) Token() string {
 // DataDir returns the persistent data directory path.
 func (s *Service) DataDir() string {
 	return s.dataDir
+}
+
+// EnvFilePath returns the canonical Layer 1 .env path inside dataDir (${PLUGIN_DATA}/.env).
+func (s *Service) EnvFilePath() string {
+	if s == nil || strings.TrimSpace(s.dataDir) == "" {
+		return ""
+	}
+	return filepath.Join(s.dataDir, ".env")
+}
+
+// PreferencesFilePath returns the Layer 3 UI ergonomics preferences path (${PLUGIN_DATA}/preferences.json).
+func (s *Service) PreferencesFilePath() string {
+	if s == nil || strings.TrimSpace(s.dataDir) == "" {
+		return ""
+	}
+	return filepath.Join(s.dataDir, "preferences.json")
+}
+
+// SetEnvInspector registers the Layer 1 credential + toolchain probe and kicks off an async background warm-up
+// so opening Settings never stalls on cloud metadata timeouts.
+func (s *Service) SetEnvInspector(fn func(ctx context.Context, envPath string) EnvStatus) {
+	s.envMu.Lock()
+	s.envInspector = fn
+	s.envReady = false
+	s.envMu.Unlock()
+	if fn != nil {
+		go s.RefreshEnvStatus(context.Background())
+	}
+}
+
+// RefreshEnvStatus runs the Layer 1 credential + toolchain probe synchronously and updates the cache.
+func (s *Service) RefreshEnvStatus(ctx context.Context) EnvStatus {
+	s.envMu.RLock()
+	fn := s.envInspector
+	s.envMu.RUnlock()
+
+	if fn == nil {
+		goVer, wasmReady := InspectGoToolchain(ctx)
+		st := EnvStatus{
+			GenAIMode:    "Not configured",
+			GenAIBackend: "Not configured",
+			GenAISource:  "None",
+			GenAIEnvPath: s.EnvFilePath(),
+			GoToolchain:  goVer,
+			WasmReady:    wasmReady,
+		}
+		s.envMu.Lock()
+		s.envStatus = st
+		s.envReady = true
+		s.envMu.Unlock()
+		return st
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	st := fn(probeCtx, s.EnvFilePath())
+
+	s.envMu.Lock()
+	s.envStatus = st
+	s.envReady = true
+	s.envMu.Unlock()
+	return st
+}
+
+// GetEnvStatus returns the pre-warmed Layer 1 credential + toolchain status without blocking when available,
+// or refreshes synchronously when forceRefresh is true (e.g. after editing .env).
+func (s *Service) GetEnvStatus(ctx context.Context, forceRefresh bool) EnvStatus {
+	if !forceRefresh {
+		s.envMu.RLock()
+		ready := s.envReady
+		st := s.envStatus
+		s.envMu.RUnlock()
+		if ready {
+			return st
+		}
+	}
+	return s.RefreshEnvStatus(ctx)
 }
 
 // LogFilePath returns the persistent Playtest diagnostic log path inside dataDir when configured.
@@ -177,33 +267,46 @@ func (s *Service) GetState() PersistedState {
 	return s.state.Get()
 }
 
-// UpdatePreferences eagerly persists workspace, package, mute, DVR duration, and UI theme settings.
-func (s *Service) UpdatePreferences(workspace, pkg *string, muted *bool, dvrDurationSec *int, theme *string) (PersistedState, error) {
-	return s.UpdateAllPreferences(workspace, pkg, muted, dvrDurationSec, theme, nil)
+// SetWorkspaceSpriteProject records the last saved/opened .spriteproj.json strictly scoped to workspace.
+func (s *Service) SetWorkspaceSpriteProject(workspace, projectPath string) error {
+	cleanProj := strings.TrimSpace(projectPath)
+	cleanWS := canonicalPath(workspace)
+	_, err := s.state.Update(func(st *PersistedState) {
+		if cleanWS != "" {
+			if st.WorkspaceSpriteProjects == nil {
+				st.WorkspaceSpriteProjects = make(map[string]string)
+			}
+			if cleanProj == "" {
+				delete(st.WorkspaceSpriteProjects, cleanWS)
+			} else {
+				st.WorkspaceSpriteProjects[cleanWS] = cleanProj
+			}
+		}
+	})
+	return err
 }
 
-// UpdateAllPreferences atomically persists Playtest preferences and optional MCP server overrides.
-func (s *Service) UpdateAllPreferences(workspace, pkg *string, muted *bool, dvrDurationSec *int, theme *string, mcpUpd *MCPConfigUpdate) (PersistedState, error) {
-	var normWS string
-	if workspace != nil && strings.TrimSpace(*workspace) != "" {
-		w, err := s.ValidateWorkspacePath(*workspace)
-		if err != nil {
-			return PersistedState{}, err
-		}
-		normWS = w
+// GetWorkspaceSpriteProject returns the last saved/opened .spriteproj.json strictly for workspace (empty if none or missing).
+func (s *Service) GetWorkspaceSpriteProject(workspace string) string {
+	cleanWS := canonicalPath(workspace)
+	if cleanWS == "" {
+		return ""
 	}
+	st := s.state.Get()
+	p := strings.TrimSpace(st.WorkspaceSpriteProjects[cleanWS])
+	if p == "" {
+		return ""
+	}
+	if info, err := os.Stat(p); err != nil || info.IsDir() {
+		return ""
+	}
+	return p
+}
 
+// UpdatePreferences eagerly persists Layer 3 UI ergonomics preferences (mute, DVR duration, and theme)
+// to ${PLUGIN_DATA}/preferences.json.
+func (s *Service) UpdatePreferences(muted *bool, dvrDurationSec *int, theme *string) (PersistedState, error) {
 	return s.state.Update(func(st *PersistedState) {
-		if workspace != nil {
-			st.LastWorkspace = normWS
-		}
-		if pkg != nil {
-			trimmed := strings.TrimSpace(*pkg)
-			if trimmed == "" {
-				trimmed = "."
-			}
-			st.LastPkg = trimmed
-		}
 		if muted != nil {
 			st.Muted = *muted
 		}
@@ -213,48 +316,17 @@ func (s *Service) UpdateAllPreferences(workspace, pkg *string, muted *bool, dvrD
 		if theme != nil {
 			st.Theme = NormalizeTheme(*theme)
 		}
-		if mcpUpd != nil {
-			applyMCPConfigUpdate(&st.MCPConfig, *mcpUpd)
-		}
 	})
 }
 
-// UpdateMCPConfig persists partial MCP server configuration overrides.
-func (s *Service) UpdateMCPConfig(upd MCPConfigUpdate) (PersistedState, error) {
-	return s.state.Update(func(st *PersistedState) {
-		applyMCPConfigUpdate(&st.MCPConfig, upd)
-	})
-}
-
-// ReloadState reloads playtest-state.json fresh from disk into memory.
+// ReloadState reloads preferences.json fresh from disk into memory.
 func (s *Service) ReloadState() (PersistedState, error) {
 	st, err := s.state.Reload()
 	if err != nil {
-		s.logError("mcp", "failed to reload state from disk: %v", err)
+		s.logError("mcp", "failed to reload preferences from disk: %v", err)
 		return PersistedState{}, err
 	}
 	return st, nil
-}
-
-func applyMCPConfigUpdate(cfg *MCPConfig, upd MCPConfigUpdate) {
-	if upd.AuthMode != nil {
-		cfg.AuthMode = NormalizeMCPAuthMode(*upd.AuthMode)
-	}
-	if upd.GoogleCloudProject != nil {
-		cfg.GoogleCloudProject = strings.TrimSpace(*upd.GoogleCloudProject)
-	}
-	if upd.GoogleCloudLocation != nil {
-		cfg.GoogleCloudLocation = strings.TrimSpace(*upd.GoogleCloudLocation)
-	}
-	if upd.ClearGeminiAPIKey != nil && *upd.ClearGeminiAPIKey {
-		cfg.GeminiAPIKey = ""
-	}
-	if upd.GeminiAPIKey != nil {
-		trimmed := strings.TrimSpace(*upd.GeminiAPIKey)
-		if trimmed != "" {
-			cfg.GeminiAPIKey = trimmed
-		}
-	}
 }
 
 // Close shuts down the ephemeral HTTP bridge cleanly.

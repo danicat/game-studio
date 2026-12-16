@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -91,17 +91,9 @@ func makeTestPNG(t *testing.T, w, h int) []byte {
 
 func TestImageModelResolutionAndValidation(t *testing.T) {
 	validModels := map[string]string{
-		"":                            modelNanoBanana21,
-		"nano-banana-2.1":             modelNanoBanana21,
-		"nano-banana-2-1":             modelNanoBanana21,
-		"gemini-nano-banana-2.1":      modelNanoBanana21,
-		"nano-banana-2":               modelNanoBanana2,
-		"gemini-3.1-flash-image":      modelNanoBanana2,
-		"nano-banana-2-lite":          modelNanoBanana2Lite,
-		"nano-banana-lite":            modelNanoBanana2Lite,
-		"gemini-3.1-flash-lite-image": modelNanoBanana2Lite,
-		"nano-banana-pro":             modelNanoBananaPro,
-		"gemini-3-pro-image":          modelNanoBananaPro,
+		"":                     modelNanoBanana3,
+		"nano-banana-3":        modelNanoBanana3,
+		"gemini-nano-banana-3": modelNanoBanana3,
 	}
 	for input, want := range validModels {
 		got, err := resolveImageModel(input)
@@ -120,10 +112,24 @@ func TestImageModelResolutionAndValidation(t *testing.T) {
 		}
 	}
 
-	for _, retired := range []string{"nano-banana", "gemini-2.5-flash-image", "gemini-3-pro-image-preview"} {
+	for _, retired := range []string{
+		"nano-banana",
+		"nano-banana-2",
+		"nano-banana-2.1",
+		"nano-banana-2-1",
+		"nano-banana-2-lite",
+		"nano-banana-lite",
+		"nano-banana-pro",
+		"gemini-2.5-flash-image",
+		"gemini-nano-banana-2.1",
+		"gemini-3.1-flash-image",
+		"gemini-3.1-flash-lite-image",
+		"gemini-3-pro-image",
+		"gemini-3-pro-image-preview",
+	} {
 		_, err := resolveImageModel(retired)
-		if err == nil || !strings.Contains(err.Error(), "retired model") {
-			t.Fatalf("expected retired model error for %q, got %v", retired, err)
+		if err == nil || !strings.Contains(err.Error(), "nano-banana-3") {
+			t.Fatalf("expected previous/retired model error pointing to nano-banana-3 for %q, got %v", retired, err)
 		}
 	}
 
@@ -133,108 +139,167 @@ func TestImageModelResolutionAndValidation(t *testing.T) {
 }
 
 func TestImageCapabilityGuards(t *testing.T) {
-	// 512 / 512px normalized to 512px and allowed only on nano-banana-2.
+	// Legacy 512 / 512px rejected with guidance to use 512x512.
 	for _, res := range []string{"512", "512px"} {
-		cfg, err := validateImageOptions(ImageOptions{
+		if _, err := validateImageOptions(ImageOptions{
 			Prompt:     "pixel art hero",
 			OutPath:    "out.png",
-			Model:      "nano-banana-2",
 			Resolution: res,
+		}); err == nil || !strings.Contains(err.Error(), "512x512") {
+			t.Fatalf("expected %q rejection pointing to 512x512, got %v", res, err)
+		}
+	}
+
+	// Custom WxH pixel dimensions supported (without aspectRatio) and rejected when combined with aspectRatio.
+	for _, custom := range []string{"512x512", "1024x256", "1536x256", "1024x1024", "2048x2048"} {
+		cfg, err := validateImageOptions(ImageOptions{
+			Prompt:     "4-frame sprite strip",
+			OutPath:    "strip.png",
+			Resolution: custom,
+			Background: "transparent",
 		})
 		if err != nil {
-			t.Fatalf("expected nano-banana-2 to accept %q: %v", res, err)
+			t.Fatalf("expected custom resolution %q to succeed: %v", custom, err)
 		}
-		if cfg.imageSize != "512px" {
-			t.Fatalf("expected normalized imageSize 512px, got %q", cfg.imageSize)
-		}
-
-		for _, other := range []string{"nano-banana-2.1", "nano-banana-2-lite", "nano-banana-pro"} {
-			if _, err := validateImageOptions(ImageOptions{
-				Prompt:     "pixel art hero",
-				OutPath:    "out.png",
-				Model:      other,
-				Resolution: res,
-			}); err == nil || !strings.Contains(err.Error(), "nano-banana-2") {
-				t.Fatalf("expected 512px rejection on %q, got %v", other, err)
-			}
+		if cfg.imageSize != custom || cfg.aspectRatio != "" || !cfg.isCustomSize || cfg.background != "transparent" {
+			t.Fatalf("unexpected custom resolution cfg: %+v", cfg)
 		}
 	}
-
-	// Lite rejects 2K, 4K, search, imageSearch.
-	for _, res := range []string{"2K", "4K"} {
+	if _, err := validateImageOptions(ImageOptions{
+		Prompt:      "strip",
+		OutPath:     "strip.png",
+		Resolution:  "1024x256",
+		AspectRatio: "4:1",
+	}); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("expected aspectRatio + custom WxH rejection, got %v", err)
+	}
+	for _, badCustom := range []string{"100x100", "4096x4096", "2000x100"} {
 		if _, err := validateImageOptions(ImageOptions{
-			Prompt:     "icon",
-			OutPath:    "out.png",
-			Model:      "nano-banana-2-lite",
-			Resolution: res,
+			Prompt:     "strip",
+			OutPath:    "strip.png",
+			Resolution: badCustom,
 		}); err == nil {
-			t.Fatalf("expected nano-banana-2-lite to reject %q", res)
+			t.Fatalf("expected out-of-range custom resolution %q to fail", badCustom)
 		}
-	}
-	if _, err := validateImageOptions(ImageOptions{
-		Prompt:  "icon",
-		OutPath: "out.png",
-		Model:   "nano-banana-2-lite",
-		Search:  true,
-	}); err == nil || !strings.Contains(err.Error(), "search grounding") {
-		t.Fatalf("expected search rejection on nano-banana-2-lite, got %v", err)
-	}
-	if _, err := validateImageOptions(ImageOptions{
-		Prompt:      "icon",
-		OutPath:     "out.png",
-		Model:       "nano-banana-2-lite",
-		ImageSearch: true,
-	}); err == nil || !strings.Contains(err.Error(), "search grounding") {
-		t.Fatalf("expected imageSearch rejection on nano-banana-2-lite, got %v", err)
 	}
 
-	// Pro rejects extended aspect ratios and imageSearch, allows search.
-	for _, ratio := range []string{"1:4", "4:1", "1:8", "8:1"} {
+	// 1K, 2K, 4K, 8K tiers + all 14 aspect ratios + search/imageSearch + thinking levels.
+	for _, tier := range []string{"1K", "2K", "4K", "8K"} {
 		if _, err := validateImageOptions(ImageOptions{
-			Prompt:      "banner",
-			OutPath:     "out.png",
-			Model:       "nano-banana-pro",
-			AspectRatio: ratio,
-		}); err == nil {
-			t.Fatalf("expected nano-banana-pro to reject aspectRatio %q", ratio)
+			Prompt:        "title art",
+			OutPath:       "art.png",
+			Resolution:    tier,
+			AspectRatio:   "4:1",
+			ThinkingLevel: "high",
+			Search:        true,
+			ImageSearch:   true,
+		}); err != nil {
+			t.Fatalf("expected nano-banana-3 to accept %q + 4:1 + high + search: %v", tier, err)
 		}
 	}
+
+	// Binary mask validation: paired baseImage/maskImage, .png mask, opaque only, max 2K.
 	if _, err := validateImageOptions(ImageOptions{
-		Prompt:      "banner",
-		OutPath:     "out.png",
-		Model:       "nano-banana-pro",
-		ImageSearch: true,
-	}); err == nil || !strings.Contains(err.Error(), "imageSearch") {
-		t.Fatalf("expected imageSearch rejection on nano-banana-pro, got %v", err)
+		Prompt:    "swap sword",
+		OutPath:   "edited.png",
+		MaskImage: "mask.png",
+	}); err == nil || !strings.Contains(err.Error(), "baseImage") {
+		t.Fatalf("expected maskImage without baseImage to fail, got %v", err)
 	}
 	if _, err := validateImageOptions(ImageOptions{
-		Prompt:  "banner",
-		OutPath: "out.png",
-		Model:   "nano-banana-pro",
-		Search:  true,
+		Prompt:    "swap sword",
+		OutPath:   "edited.png",
+		BaseImage: "base.png",
+	}); err == nil || !strings.Contains(err.Error(), "maskImage") {
+		t.Fatalf("expected baseImage without maskImage to fail, got %v", err)
+	}
+	if _, err := validateImageOptions(ImageOptions{
+		Prompt:     "swap sword",
+		OutPath:    "edited.png",
+		BaseImage:  "base.png",
+		MaskImage:  "mask.png",
+		Background: "transparent",
+	}); err == nil || !strings.Contains(err.Error(), "opaque") {
+		t.Fatalf("expected transparent background with maskImage to fail, got %v", err)
+	}
+	if _, err := validateImageOptions(ImageOptions{
+		Prompt:     "swap sword",
+		OutPath:    "edited.png",
+		BaseImage:  "base.png",
+		MaskImage:  "mask.png",
+		Resolution: "4K",
+	}); err == nil || !strings.Contains(err.Error(), "2K") {
+		t.Fatalf("expected 4K resolution with maskImage to fail, got %v", err)
+	}
+	if _, err := validateImageOptions(ImageOptions{
+		Prompt:    "swap sword",
+		OutPath:   "edited.png",
+		BaseImage: "base.png",
+		MaskImage: "mask.jpg",
+	}); err == nil || !strings.Contains(err.Error(), ".png") {
+		t.Fatalf("expected non-PNG maskImage to fail, got %v", err)
+	}
+	if _, err := validateImageOptions(ImageOptions{
+		Prompt:    "swap sword",
+		OutPath:   "edited.png",
+		BaseImage: "base.png",
+		MaskImage: "mask.png",
 	}); err != nil {
-		t.Fatalf("expected nano-banana-pro to accept search=true: %v", err)
+		t.Fatalf("expected valid baseImage + maskImage to pass: %v", err)
 	}
 
-	// ThinkingLevel medium only on nano-banana-2.1.
+	// Upscale task: defaults to 2K, allows empty prompt, rejects 1K / custom WxH, requires input.
+	upCfg, err := validateImageOptions(ImageOptions{
+		Task:        "upscale",
+		InputImages: []string{"draft.png"},
+		OutPath:     "upscaled.png",
+	})
+	if err != nil || upCfg.imageSize != "2K" || upCfg.aspectRatio != "" {
+		t.Fatalf("expected upscale defaults (2K, empty aspectRatio), got %+v (err=%v)", upCfg, err)
+	}
 	if _, err := validateImageOptions(ImageOptions{
-		Prompt:        "sprite sheet",
-		OutPath:       "out.png",
-		Model:         "nano-banana-2.1",
-		ThinkingLevel: "medium",
-	}); err != nil {
-		t.Fatalf("expected nano-banana-2.1 to accept thinkingLevel medium: %v", err)
+		Task:        "upscale",
+		InputImages: []string{"draft.png"},
+		Resolution:  "1K",
+		OutPath:     "upscaled.png",
+	}); err == nil {
+		t.Fatal("expected upscale to reject 1K target")
 	}
-	for _, m := range []string{"nano-banana-2", "nano-banana-2-lite", "nano-banana-pro"} {
-		if _, err := validateImageOptions(ImageOptions{
-			Prompt:        "sprite sheet",
-			OutPath:       "out.png",
-			Model:         m,
-			ThinkingLevel: "medium",
-		}); err == nil {
-			t.Fatalf("expected %q to reject thinkingLevel medium", m)
-		}
+	if _, err := validateImageOptions(ImageOptions{
+		Task:    "upscale",
+		OutPath: "upscaled.png",
+	}); err == nil {
+		t.Fatal("expected upscale without input image or previousInteractionId to fail")
 	}
+
+	// SVG layering defaults to 2K and accepts outDir without outPath.
+	svgCfg, err := validateImageOptions(ImageOptions{
+		Prompt: "Game title logo",
+		Task:   "svg_layering",
+		OutDir: "ui_out",
+	})
+	if err != nil || svgCfg.imageSize != "2K" || svgCfg.task != "svg_layering" {
+		t.Fatalf("expected svg_layering defaults (2K), got %+v (err=%v)", svgCfg, err)
+	}
+
+	// PreviousInteractionID defaults apiMode to interactions and rejects explicit models mode.
+	prevCfg, err := validateImageOptions(ImageOptions{
+		Prompt:                "make cape red",
+		PreviousInteractionID: "inter-123",
+		OutPath:               "turn2.png",
+	})
+	if err != nil || prevCfg.apiMode != "interactions" {
+		t.Fatalf("expected previousInteractionId to select interactions mode, got %+v (err=%v)", prevCfg, err)
+	}
+	if _, err := validateImageOptions(ImageOptions{
+		Prompt:                "make cape red",
+		APIMode:               "models",
+		PreviousInteractionID: "inter-123",
+		OutPath:               "turn2.png",
+	}); err == nil {
+		t.Fatal("expected previousInteractionId with explicit models mode to fail")
+	}
+
 	if _, err := validateImageOptions(ImageOptions{
 		Prompt:        "sprite sheet",
 		OutPath:       "out.png",
@@ -365,19 +430,15 @@ func TestFailFastClientAuth(t *testing.T) {
 		t.Fatalf("expected ADC error, got %v", err)
 	}
 
-	// 2b. GUI launch auto-enables Enterprise when gcloud ADC has a quota_project_id
-	// even without GOOGLE_GENAI_USE_ENTERPRISE or GOOGLE_CLOUD_PROJECT in env.
+	// 2b. Ambient ADC must NEVER silently auto-enable Enterprise billing without explicit
+	// GOOGLE_GENAI_USE_ENTERPRISE / GOOGLE_GENAI_USE_VERTEXAI / GOOGLE_CLOUD_PROJECT in env or .env.
 	autoADCPath := filepath.Join(t.TempDir(), "auto_adc.json")
 	if writeErr := os.WriteFile(autoADCPath, []byte(`{"client_id":"c","client_secret":"s","refresh_token":"r","type":"authorized_user","quota_project_id":"auto-detected-proj"}`), 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", autoADCPath)
-	autoClient, err := NewClient(ctx, AuthOptions{})
-	if err != nil {
-		t.Fatalf("expected auto-detected ADC enterprise client, got %v", err)
-	}
-	if cfg := autoClient.ClientConfig(); cfg.Project != "auto-detected-proj" || cfg.Backend != genai.BackendVertexAI {
-		t.Fatalf("unexpected auto-detected ClientConfig: %+v", cfg)
+	if _, err := NewClient(ctx, AuthOptions{}); err == nil {
+		t.Fatalf("expected fail-fast when only ambient ADC exists without explicit enterprise/project config")
 	}
 	clearAuthEnv(t)
 
@@ -510,10 +571,10 @@ func TestGenerateImageInteractionsAndModelsRoundTrip(t *testing.T) {
 	outInteractions := filepath.Join(t.TempDir(), "nested", "hero.png")
 	rep1, err := GenerateImage(ctx, ImageOptions{
 		Prompt:        "Hero sprite",
-		Model:         "nano-banana-2",
+		Model:         "nano-banana-3",
 		APIMode:       "interactions",
-		Resolution:    "512",
-		AspectRatio:   "4:1",
+		Resolution:    "1024x256",
+		Background:    "transparent",
 		ThinkingLevel: "high",
 		ImageSearch:   true,
 		InputImages:   []string{refPath},
@@ -526,10 +587,10 @@ func TestGenerateImageInteractionsAndModelsRoundTrip(t *testing.T) {
 		t.Fatalf("expected /interactions path, got %q", lastPath)
 	}
 	rf, _ := lastReq["response_format"].(map[string]any)
-	if rf["image_size"] != "512px" || rf["aspect_ratio"] != "4:1" {
+	if rf["image_size"] != "1024x256" || rf["background"] != "transparent" || rf["mime_type"] != "image/png" {
 		t.Fatalf("unexpected interactions response_format: %+v", rf)
 	}
-	if rep1.Model != modelNanoBanana2 || rep1.APIMode != "interactions" || rep1.Width != 16 || rep1.Height != 12 {
+	if rep1.Model != modelNanoBanana3 || rep1.APIMode != "interactions" || rep1.Width != 16 || rep1.Height != 12 || rep1.InteractionID != "inter-123" {
 		t.Fatalf("unexpected image report: %+v", rep1)
 	}
 	if rep1.Text != "Generated sprite sheet" || len(rep1.GroundingSources) != 1 || rep1.GroundingSources[0] != "https://example.com/pixel-art" {
@@ -542,7 +603,7 @@ func TestGenerateImageInteractionsAndModelsRoundTrip(t *testing.T) {
 	outModels := filepath.Join(t.TempDir(), "models.png")
 	rep2, err := GenerateImage(ctx, ImageOptions{
 		Prompt:        "Hero portrait",
-		Model:         "nano-banana-2.1",
+		Background:    "transparent",
 		ThinkingLevel: "medium",
 		Search:        true,
 		OutPath:       outModels,
@@ -553,11 +614,138 @@ func TestGenerateImageInteractionsAndModelsRoundTrip(t *testing.T) {
 	if !strings.Contains(lastPath, "generateContent") {
 		t.Fatalf("expected generateContent path, got %q", lastPath)
 	}
-	if rep2.Model != modelNanoBanana21 || rep2.APIMode != "models" || rep2.Width != 16 || rep2.Height != 12 {
+	if rep2.Model != modelNanoBanana3 || rep2.APIMode != "models" || rep2.Width != 16 || rep2.Height != 12 {
 		t.Fatalf("unexpected models image report: %+v", rep2)
 	}
 	if rep2.Text != "Models output caption" || len(rep2.GroundingSources) != 1 || rep2.GroundingSources[0] != "https://example.com/models-source" {
 		t.Fatalf("unexpected models text/groundingSources: %+v", rep2)
+	}
+}
+
+func TestNanoBanana3MultiLayerSVGAndMaskingRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	pngBytes := makeTestPNG(t, 8, 8)
+	tmp := t.TempDir()
+	basePath := filepath.Join(tmp, "base.png")
+	maskPath := filepath.Join(tmp, "mask.png")
+
+	// Build a valid 512x512 opaque base PNG and matching white-on-black binary mask PNG.
+	opaqueBase := image.NewRGBA(image.Rect(0, 0, 512, 512))
+	binMask := image.NewRGBA(image.Rect(0, 0, 512, 512))
+	for y := 0; y < 512; y++ {
+		for x := 0; x < 512; x++ {
+			opaqueBase.SetRGBA(x, y, color.RGBA{R: 40, G: 80, B: 140, A: 255})
+			if x >= 200 && x < 300 && y >= 200 && y < 300 {
+				binMask.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+			} else {
+				binMask.SetRGBA(x, y, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+			}
+		}
+	}
+	var baseBuf, maskBuf bytes.Buffer
+	if err := png.Encode(&baseBuf, opaqueBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(&maskBuf, binMask); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(basePath, baseBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(maskPath, maskBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify transparent base image fails fast before calling API.
+	if err := validateBinaryMaskInputs(pngBytes, maskBuf.Bytes()); err == nil {
+		t.Fatalf("expected mismatched/tiny transparent base image to fail binary mask validation")
+	}
+
+	svgPayload := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="10" y="50">PLAY</text></svg>`)
+	var lastReq map[string]any
+	mode := "layers"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &lastReq)
+		w.Header().Set("Content-Type", "application/json")
+		if mode == "svg" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []any{
+					map[string]any{
+						"content": map[string]any{
+							"role": "model",
+							"parts": []any{
+								map[string]any{"inlineData": map[string]any{"mimeType": "image/svg+xml", "data": base64.StdEncoding.EncodeToString(svgPayload)}},
+								map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(pngBytes)}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role": "model",
+						"parts": []any{
+							map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(pngBytes)}},
+							map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(pngBytes)}},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	clearAuthEnv(t)
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
+
+	// 1. Multi-layer decomposition into outDir + binary mask metadata check
+	layersDir := filepath.Join(tmp, "layers")
+	repLayers, err := GenerateImage(ctx, ImageOptions{
+		Prompt:    "Decompose scene back to front",
+		BaseImage: basePath,
+		MaskImage: maskPath,
+		OutDir:    layersDir,
+	})
+	if err != nil {
+		t.Fatalf("GenerateImage(layers+mask) failed: %v", err)
+	}
+	if len(repLayers.OutPaths) != 2 {
+		t.Fatalf("expected 2 written layer paths, got %+v", repLayers.OutPaths)
+	}
+	for _, p := range repLayers.OutPaths {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected layer file %q on disk: %v", p, err)
+		}
+	}
+	reqBytes, _ := json.Marshal(lastReq)
+	if !strings.Contains(string(reqBytes), "BASE_IMAGE") || !strings.Contains(string(reqBytes), "MASK") {
+		t.Fatalf("expected BASE_IMAGE and MASK imageMetadata in request, got %s", string(reqBytes))
+	}
+
+	// 2. Layered SVG writes both .svg and _preview.png
+	mode = "svg"
+	svgDir := filepath.Join(tmp, "svg_ui")
+	repSVG, err := GenerateImage(ctx, ImageOptions{
+		Prompt: "Title screen logo",
+		Task:   "svg_layering",
+		OutDir: svgDir,
+	})
+	if err != nil {
+		t.Fatalf("GenerateImage(svg_layering) failed: %v", err)
+	}
+	if len(repSVG.OutPaths) != 2 || !strings.HasSuffix(repSVG.OutPaths[0], ".svg") || !strings.HasSuffix(repSVG.OutPaths[1], "_preview.png") {
+		t.Fatalf("unexpected svg_layering OutPaths: %+v", repSVG.OutPaths)
+	}
+	rawSVG, err := os.ReadFile(repSVG.OutPaths[0])
+	if err != nil || !strings.Contains(string(rawSVG), "<svg") {
+		t.Fatalf("expected real SVG file on disk, got err=%v content=%q", err, string(rawSVG))
 	}
 }
 
@@ -785,52 +973,71 @@ func TestVerifyWAVFormat(t *testing.T) {
 	}
 }
 
-func TestResolveRuntimeAuthWithSettingsOverrides(t *testing.T) {
+func TestResolveRuntimeAuthFromPluginDataEnvFile(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Settings API key works when env is completely empty and reports Settings source.
+	// 1. EnsureEnvTemplate creates a mode 0600 commented template without overwriting existing files.
 	clearAuthEnv(t)
-	st := InspectAuthStatusWithOptions(ctx, AuthOptions{
-		AuthMode: "auto",
-		APIKey:   "settings-api-key",
-	})
-	if !st.Configured || st.Mode != "Gemini API key" || !strings.Contains(st.Detail, "Game Studio Settings") {
-		t.Fatalf("expected configured Settings API key, got %+v", st)
+	envPath := EnvFilePath(t.TempDir())
+	created, err := EnsureEnvTemplate(envPath)
+	if err != nil || !created {
+		t.Fatalf("EnsureEnvTemplate first call failed: created=%v err=%v", created, err)
 	}
-	if strings.Contains(st.Detail, "settings-api-key") {
-		t.Fatalf("AuthStatus.Detail must never leak raw API key: %q", st.Detail)
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat .env template: %v", err)
 	}
-
-	// 2. Explicit apikey mode without any key fails fast with Missing API key status.
-	clearAuthEnv(t)
-	stMissingKey := InspectAuthStatusWithOptions(ctx, AuthOptions{
-		AuthMode: "apikey",
-	})
-	if stMissingKey.Configured || stMissingKey.Mode != "Missing API key" {
-		t.Fatalf("expected Missing API key status, got %+v", stMissingKey)
+	if perms := info.Mode().Perm(); perms != 0o600 {
+		t.Fatalf("expected .env mode 0600, got %04o", perms)
+	}
+	createdAgain, err := EnsureEnvTemplate(envPath)
+	if err != nil || createdAgain {
+		t.Fatalf("EnsureEnvTemplate must not overwrite existing .env: createdAgain=%v err=%v", createdAgain, err)
 	}
 
-	// 3. Explicit apikey mode overrides Vertex AI env vars when a key is present.
-	clearAuthEnv(t)
-	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "true")
-	t.Setenv("GOOGLE_CLOUD_PROJECT", "env-proj")
-	res := resolveRuntimeAuth(ctx, AuthOptions{
-		AuthMode: "apikey",
-		APIKey:   "override-key",
-	})
-	if res.err != nil || res.useEnterprise || res.apiKey != "override-key" {
-		t.Fatalf("expected apikey mode to override enterprise env, got %+v", res)
+	// Commented template has no active credentials (zero silent auto-detect).
+	stEmpty := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if stEmpty.Configured || stEmpty.Backend != "Not configured" || stEmpty.Source != "None" || !stEmpty.EnvExists {
+		t.Fatalf("expected unconfigured status for commented template, got %+v", stEmpty)
 	}
 
-	// 4. Settings Project + Location in auto mode selects Vertex AI over env API key.
+	// 2. Unexpanded ${...} placeholders in .env or process env are treated as unset.
+	if err := os.WriteFile(envPath, []byte("GEMINI_API_KEY=\"${GEMINI_API_KEY}\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GEMINI_API_KEY", "${GEMINI_API_KEY}")
+	stPlaceholder := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if stPlaceholder.Configured {
+		t.Fatalf("expected unexpanded ${...} placeholder to be treated as unset, got %+v", stPlaceholder)
+	}
+
+	// 3. Valid GEMINI_API_KEY in ${PLUGIN_DATA}/.env configures Gemini Developer API without leaking raw key.
+	t.Setenv("GEMINI_API_KEY", "")
+	if err := os.WriteFile(envPath, []byte("# plugin env\nGEMINI_API_KEY=\"envfile-secret-key-999\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stFile := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if !stFile.Configured || stFile.Backend != "Gemini Developer API" || stFile.Source != envPath {
+		t.Fatalf("expected configured .env Gemini Developer API, got %+v", stFile)
+	}
+	if strings.Contains(stFile.Detail, "envfile-secret-key-999") {
+		t.Fatalf("AuthStatus.Detail must never leak raw API key: %q", stFile.Detail)
+	}
+
+	// 4. Explicit process env overrides .env for CLI/CI runs.
+	t.Setenv("GEMINI_API_KEY", "process-override-key")
+	resOverride := resolveRuntimeAuth(ctx, AuthOptions{EnvFilePath: envPath})
+	if resOverride.err != nil || resOverride.apiKey != "process-override-key" || resOverride.source != "Process environment" {
+		t.Fatalf("expected process env to override .env, got %+v", resOverride)
+	}
+
+	// 5. Explicit Vertex AI variables in .env select Vertex AI / Gemini Enterprise.
 	clearAuthEnv(t)
-	t.Setenv("GEMINI_API_KEY", "env-key")
-	resVertex := resolveRuntimeAuth(ctx, AuthOptions{
-		AuthMode: "auto",
-		Project:  "settings-gcp-project",
-		Location: "us-west1",
-	})
-	if !resVertex.useEnterprise || resVertex.project != "settings-gcp-project" || resVertex.location != "us-west1" {
-		t.Fatalf("expected Settings project/location to select Vertex AI with us-west1, got %+v", resVertex)
+	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=\"true\"\nGOOGLE_CLOUD_PROJECT=\"envfile-gcp-proj\"\nGOOGLE_CLOUD_LOCATION=\"us-west1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resVertex := resolveRuntimeAuth(ctx, AuthOptions{EnvFilePath: envPath})
+	if !resVertex.useEnterprise || resVertex.project != "envfile-gcp-proj" || resVertex.location != "us-west1" || resVertex.source != envPath {
+		t.Fatalf("expected .env Vertex AI config, got %+v", resVertex)
 	}
 }

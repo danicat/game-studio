@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -111,6 +111,8 @@ type NormalizeOptionsInput struct {
 	Tolerance       int
 	HasTolerance    bool
 	ChromaKey       string
+	AlphaThreshold  int
+	HasAlphaThresh  bool
 	PixelArt        bool
 	Center          bool
 	Ground          bool
@@ -651,6 +653,13 @@ func Normalize(opts NormalizeOptionsInput) (SynthReport, error) {
 		pad = max(0, opts.Pad)
 	}
 
+	alphaThresh := uint8(8)
+	hasAlphaThresh := false
+	if opts.HasAlphaThresh {
+		alphaThresh = uint8(max(0, min(254, opts.AlphaThreshold)))
+		hasAlphaThresh = true
+	}
+
 	var cs *CompiledSprite
 	var stem string
 
@@ -686,6 +695,8 @@ func Normalize(opts NormalizeOptionsInput) (SynthReport, error) {
 			FrameHeight:     opts.FrameHeight,
 			ColorTolerance:  uint8(tol),
 			ChromaKey:       opts.ChromaKey,
+			AlphaThreshold:  alphaThresh,
+			HasAlphaThresh:  hasAlphaThresh,
 			PixelArt:        opts.PixelArt,
 			AutoCenterX:     opts.Center,
 			GroundBottom:    opts.Ground,
@@ -728,6 +739,8 @@ func Normalize(opts NormalizeOptionsInput) (SynthReport, error) {
 			GridRows:        opts.Rows,
 			ColorTolerance:  uint8(tol),
 			ChromaKey:       opts.ChromaKey,
+			AlphaThreshold:  alphaThresh,
+			HasAlphaThresh:  hasAlphaThresh,
 			PixelArt:        opts.PixelArt,
 			AutoCenterX:     opts.Center,
 			GroundBottom:    opts.Ground,

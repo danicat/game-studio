@@ -26,7 +26,7 @@ Pure Go engineering guidelines for building modular, high-performance, cross-pla
 - **`game-design`**: Authors `GDD.md` and orchestrates end-to-end game creation (`game-design` -> `game-art` -> `game-audio` -> `ebitengineer` -> `open_playtest`).
 - **`game-art`**: Bakes `.png` + standard Aseprite `.json` (`meta.frameTags` with `from`, `to`, `direction`) via `image_generate`, `sprite_normalize`, and `sprite_compile`.
 - **`game-audio`**: Bakes 4-byte aligned `44.1 kHz` stereo `.wav` / `.mp3` files via `music_synthesize`, `sfx_synthesize`, and `music_generate`.
-- **`open_playtest`**: Launches the 60 FPS WebAssembly Playtest Side Pane with DVR MP4 and annotated PNG capture after tests and WASM builds pass.
+- **`open_playtest`**: Launches the WebAssembly Playtest Side Pane with DVR MP4 and annotated PNG capture after tests and WASM builds pass.
 
 ---
 
@@ -103,7 +103,7 @@ go test -race ./...
 GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/game
 ```
 
-Once both commands pass cleanly, call `open_playtest` to launch the 60 FPS WASM Playtest Side Pane.
+Once both commands pass cleanly, call `open_playtest` to launch the WebAssembly Playtest Side Pane.
 
 ---
 

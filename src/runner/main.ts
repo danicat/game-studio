@@ -1,5 +1,5 @@
 /**
- * Copyright 2026 Google LLC
+ * Copyright 2026 Daniela Petruzalek
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -66,16 +66,19 @@ interface AudioChunkRecord {
 
 interface TrackedAudioNode extends AudioNode {
   __playtestInternal?: boolean;
+  __playtestMasterGain?: GainNode & TrackedAudioNode;
   __playtestTap?: ScriptProcessorNode;
 }
 
 interface TrackedAudioContext extends AudioContext {
+  __playtestRegistered?: boolean;
+  __playtestMasterGain?: GainNode & TrackedAudioNode;
   __playtestTapNode?: ScriptProcessorNode;
   __playtestSilentGain?: GainNode;
 }
 
 const TARGET_FPS = 60;
-const MIN_FRAME_INTERVAL_MS = 15.0; // Locks 60Hz and 120Hz ProMotion displays to exact 60 FPS
+const MIN_FRAME_INTERVAL_MS = 15.0; // Minimum frame interval cap (~60Hz) for DVR capture pacing
 const NOMINAL_FRAME_US = Math.round(1_000_000 / TARGET_FPS);
 const KEYFRAME_INTERVAL = 30; // 0.5s GOPs for fast scrubbing and tight ring-buffer eviction
 const MAX_DVR_CAPTURE_SEC = 120;
@@ -192,50 +195,115 @@ function bootRunner(): void {
     }
   }
 
-  function attachAudioCaptureTap(ctx: TrackedAudioContext): void {
+  const origAudioConnect =
+    typeof AudioNode !== 'undefined' && AudioNode.prototype && typeof AudioNode.prototype.connect === 'function'
+      ? (AudioNode.prototype.connect as (...args: unknown[]) => unknown)
+      : null;
+  const origAudioDisconnect =
+    typeof AudioNode !== 'undefined' && AudioNode.prototype && typeof AudioNode.prototype.disconnect === 'function'
+      ? (AudioNode.prototype.disconnect as (...args: unknown[]) => unknown)
+      : null;
+
+  const OrigAudioContext = window.AudioContext || window.webkitAudioContext;
+  const origAudioResume =
+    OrigAudioContext && OrigAudioContext.prototype && typeof OrigAudioContext.prototype.resume === 'function'
+      ? OrigAudioContext.prototype.resume
+      : null;
+
+  function applyMasterGain(ctx: TrackedAudioContext): void {
+    const mg = ctx.__playtestMasterGain;
+    if (!mg) return;
+    const targetGain = tornDown || isMuted ? 0 : 1;
     try {
-      const dest = ctx.destination as TrackedAudioNode | undefined;
-      if (!ctx || !dest || dest.__playtestTap) {
-        return;
+      mg.gain.cancelScheduledValues(ctx.currentTime);
+      mg.gain.setValueAtTime(targetGain, ctx.currentTime);
+    } catch {
+      // Ignore scheduling errors on closed/uninitialized contexts
+    }
+    mg.gain.value = targetGain;
+  }
+
+  function registerAudioContext(ctx: TrackedAudioContext): void {
+    if (!ctx || ctx.__playtestRegistered) {
+      return;
+    }
+    ctx.__playtestRegistered = true;
+    audioContexts.push(ctx);
+
+    const dest = ctx.destination as TrackedAudioNode | undefined;
+    let masterGain: (GainNode & TrackedAudioNode) | undefined;
+    if (dest && origAudioConnect) {
+      try {
+        masterGain = ctx.createGain() as GainNode & TrackedAudioNode;
+        masterGain.__playtestInternal = true;
+        masterGain.gain.value = tornDown || isMuted ? 0 : 1;
+        origAudioConnect.call(masterGain, dest);
+        dest.__playtestMasterGain = masterGain;
+        ctx.__playtestMasterGain = masterGain;
+      } catch {
+        // Ignore master gain creation error if context is closed
       }
-      const tapNode = ctx.createScriptProcessor(2048, 2, 2) as ScriptProcessorNode & TrackedAudioNode;
-      const silentGain = ctx.createGain() as GainNode & TrackedAudioNode;
-      silentGain.gain.value = 0;
-      tapNode.__playtestInternal = true;
-      silentGain.__playtestInternal = true;
-      tapNode.onaudioprocess = (ev) => {
-        const inBuf = ev.inputBuffer;
-        if (!inBuf || inBuf.length === 0) return;
-        const left = inBuf.getChannelData(0);
-        const right = inBuf.numberOfChannels > 1 ? inBuf.getChannelData(1) : left;
-        recordAudioChunk(left, right, ctx.sampleRate || 44100);
-      };
-      tapNode.connect(silentGain);
-      silentGain.connect(ctx.destination);
-      dest.__playtestTap = tapNode;
-      ctx.__playtestTapNode = tapNode;
-      ctx.__playtestSilentGain = silentGain;
+    }
+
+    try {
+      if (dest && !dest.__playtestTap && origAudioConnect) {
+        const tapNode = ctx.createScriptProcessor(2048, 2, 2) as ScriptProcessorNode & TrackedAudioNode;
+        const silentGain = ctx.createGain() as GainNode & TrackedAudioNode;
+        silentGain.gain.value = 0;
+        tapNode.__playtestInternal = true;
+        silentGain.__playtestInternal = true;
+        tapNode.onaudioprocess = (ev) => {
+          const inBuf = ev.inputBuffer;
+          if (!inBuf || inBuf.length === 0) return;
+          const left = inBuf.getChannelData(0);
+          const right = inBuf.numberOfChannels > 1 ? inBuf.getChannelData(1) : left;
+          recordAudioChunk(left, right, ctx.sampleRate || 44100);
+        };
+        origAudioConnect.call(tapNode, silentGain);
+        origAudioConnect.call(silentGain, dest);
+        if (masterGain) {
+          origAudioConnect.call(masterGain, tapNode);
+        }
+        dest.__playtestTap = tapNode;
+        ctx.__playtestTapNode = tapNode;
+        ctx.__playtestSilentGain = silentGain;
+      }
     } catch {
       // Ignore audio tap setup errors if runtime restricts ScriptProcessorNode
     }
+
+    applyMasterGain(ctx);
+    if (tornDown || window.__PLAYTEST_PAUSED__ || (isMuted && !ctx.__playtestMasterGain)) {
+      ctx.suspend().catch(() => {});
+    }
   }
 
-  if (typeof AudioNode !== 'undefined' && AudioNode.prototype && typeof AudioNode.prototype.connect === 'function') {
-    const origConnect = AudioNode.prototype.connect as (...args: unknown[]) => unknown;
+  if (origAudioConnect) {
     (AudioNode.prototype as unknown as { connect: (...args: unknown[]) => unknown }).connect = function (
       this: TrackedAudioNode,
       ...args: unknown[]
     ) {
       const destination = args[0] as TrackedAudioNode | undefined;
-      const res = origConnect.apply(this, args);
+      if (!this.__playtestInternal && destination && destination.context) {
+        const destCtx = destination.context as TrackedAudioContext;
+        if (destination === destCtx.destination) {
+          registerAudioContext(destCtx);
+          if (destination.__playtestMasterGain && destination.__playtestMasterGain !== this) {
+            origAudioConnect.call(this, destination.__playtestMasterGain, ...args.slice(1));
+            return destination;
+          }
+        }
+      }
+      const res = origAudioConnect.apply(this, args);
       if (
         !this.__playtestInternal &&
         destination &&
+        !destination.__playtestMasterGain &&
         destination.__playtestTap &&
         destination.__playtestTap !== this
       ) {
         try {
-          origConnect.call(this, destination.__playtestTap);
+          origAudioConnect.call(this, destination.__playtestTap);
         } catch {
           // Ignore secondary tap channel mismatch
         }
@@ -244,15 +312,34 @@ function bootRunner(): void {
     };
   }
 
-  const OrigAudioContext = window.AudioContext || window.webkitAudioContext;
+  if (origAudioDisconnect) {
+    (AudioNode.prototype as unknown as { disconnect: (...args: unknown[]) => unknown }).disconnect = function (
+      this: TrackedAudioNode,
+      ...args: unknown[]
+    ) {
+      const destination = args[0] as TrackedAudioNode | undefined;
+      if (!this.__playtestInternal && destination && destination.__playtestMasterGain) {
+        return origAudioDisconnect.call(this, destination.__playtestMasterGain, ...args.slice(1));
+      }
+      return origAudioDisconnect.apply(this, args);
+    };
+  }
+
   if (OrigAudioContext) {
+    if (origAudioResume) {
+      OrigAudioContext.prototype.resume = function (this: TrackedAudioContext): Promise<void> {
+        registerAudioContext(this);
+        applyMasterGain(this);
+        if (tornDown || window.__PLAYTEST_PAUSED__ || (isMuted && !this.__playtestMasterGain)) {
+          return Promise.resolve();
+        }
+        return origAudioResume.call(this);
+      };
+    }
+
     const WrappedAudioContext = function (this: unknown, ...args: ConstructorParameters<typeof AudioContext>) {
       const ctx = new OrigAudioContext(...args) as TrackedAudioContext;
-      audioContexts.push(ctx);
-      attachAudioCaptureTap(ctx);
-      if (isMuted || window.__PLAYTEST_PAUSED__) {
-        ctx.suspend().catch(() => {});
-      }
+      registerAudioContext(ctx);
       return ctx;
     } as unknown as typeof AudioContext;
     WrappedAudioContext.prototype = OrigAudioContext.prototype;
@@ -309,19 +396,29 @@ function bootRunner(): void {
   }
 
   function syncAudioState(): void {
-    const shouldSuspend = tornDown || isMuted || Boolean(window.__PLAYTEST_PAUSED__);
+    const isPausedOrDead = tornDown || Boolean(window.__PLAYTEST_PAUSED__);
     for (let i = 0; i < audioContexts.length; i++) {
       const ctx = audioContexts[i];
       if (ctx.state === 'closed') continue;
+      applyMasterGain(ctx);
+      const shouldSuspend = isPausedOrDead || (isMuted && !ctx.__playtestMasterGain);
       if (shouldSuspend && ctx.state === 'running') {
         ctx.suspend().catch(() => {});
       } else if (!shouldSuspend && ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
+        if (origAudioResume) {
+          origAudioResume.call(ctx).catch(() => {});
+        } else {
+          ctx.resume().catch(() => {});
+        }
       }
+    }
+    const mediaEls = document.querySelectorAll<HTMLMediaElement>('audio, video');
+    for (let i = 0; i < mediaEls.length; i++) {
+      mediaEls[i].muted = tornDown || isMuted;
     }
   }
 
-  // 3. PS4-Style Live 60 FPS Hardware WebCodecs H.264 GOP Ring Buffer (fixed 120s window)
+  // 3. Hardware WebCodecs H.264 GOP Ring Buffer (fixed 120s window)
   let dvrGops: DvrGop[] = [];
   let liveEncoder: VideoEncoder | null = null;
   let encoderInitPromise: Promise<void> | null = null;
@@ -476,7 +573,7 @@ function bootRunner(): void {
         }
       }
     }
-    throw new Error(`No supported H.264 60 FPS VideoEncoder config for ${width}x${height}`);
+    throw new Error(`No supported H.264 VideoEncoder config for ${width}x${height}`);
   }
 
   function evictOldGops(): void {
@@ -517,7 +614,7 @@ function bootRunner(): void {
     if (tornDown) return;
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
       if (!encoderErrorMsg) {
-        encoderErrorMsg = 'WebCodecs VideoEncoder is unavailable; cannot record 60 FPS H.264 DVR.';
+        encoderErrorMsg = 'WebCodecs VideoEncoder is unavailable; cannot record H.264 DVR.';
         console.error('[Playtest DVR] ' + encoderErrorMsg);
       }
       return;
@@ -603,7 +700,7 @@ function bootRunner(): void {
       } catch (err) {
         if (gen !== encoderGeneration) return;
         encoderErrorMsg = err instanceof Error ? err.message : String(err);
-        console.error('[Playtest DVR] Failed to initialize 60 FPS VideoEncoder:', encoderErrorMsg);
+        console.error('[Playtest DVR] Failed to initialize VideoEncoder:', encoderErrorMsg);
       } finally {
         if (gen === encoderGeneration) {
           encoderInitPromise = null;
@@ -846,7 +943,7 @@ function bootRunner(): void {
     audioContexts.length = 0;
   }
 
-  // 4. requestAnimationFrame Pause & Live 60 FPS Hardware DVR Hook
+  // 4. requestAnimationFrame Pause & Live Hardware DVR Hook
   window.__PLAYTEST_PAUSED__ = false;
   const pausedCallbacks: FrameRequestCallback[] = [];
   const origRAF = window.requestAnimationFrame.bind(window);
@@ -1098,7 +1195,7 @@ function bootRunner(): void {
       let playerX = 140;
       let playerY = 230;
       let velY = 0;
-      console.log('[Playtest Calibration Scene] Ready (640x360 @ 60fps).');
+      console.log('[Playtest Calibration Scene] Ready (640x360).');
       postToParent({ type: 'READY' });
       const step = () => {
         if (keys.ArrowLeft || keys.KeyA) playerX = Math.max(24, playerX - 3.5);

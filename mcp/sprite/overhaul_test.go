@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -83,6 +83,28 @@ func TestBorderFloodFillPreservesInteriorGreenEyes(t *testing.T) {
 	eyePx := img.RGBAAt(32, 32)
 	if eyePx.A != 255 || eyePx.G < 180 {
 		t.Fatalf("interior green eye was eroded by chroma-key: %+v", eyePx)
+	}
+}
+
+func TestEnclosedPureChromaHoleIsRemovedWhileGreenEyeSurvives(t *testing.T) {
+	img := makeGreenKeyStrip(1, 64, 64, true)
+	// Paint an enclosed pure #00FF00 pocket (like inside a halo or bent arm loop) inside the blue body.
+	pureGreen := color.RGBA{R: 0, G: 255, B: 0, A: 255}
+	for y := 20; y <= 24; y++ {
+		for x := 20; x <= 24; x++ {
+			img.SetRGBA(x, y, pureGreen)
+		}
+	}
+
+	stripHighResChromaKey(img, 1, 1, 18, "#00FF00")
+
+	// Enclosed pure chroma pocket must be cleared to transparent.
+	if holePx := img.RGBAAt(22, 22); holePx.A != 0 {
+		t.Fatalf("expected enclosed pure #00FF00 hole to be transparent, got %+v", holePx)
+	}
+	// Painted interior green eye (20, 220, 30) must stay intact.
+	if eyePx := img.RGBAAt(32, 32); eyePx.A != 255 || eyePx.G < 180 {
+		t.Fatalf("interior green eye should survive enclosed-hole pass, got %+v", eyePx)
 	}
 }
 

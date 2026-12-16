@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
@@ -35,15 +36,16 @@ import (
 )
 
 const authRemediationMessage = `Authentication guidance:
-  Option 1: Configure in Game Studio Settings -> MCP Server (Google Cloud Project, Region, or Gemini API Key) and click Reload MCP Server.
+  Store credentials in your plugin data .env file (~/.gemini/antigravity/plugin_data/agy-game-studio/.env, mode 0600) or export them in process environment:
+  Option 1: Gemini Developer API (API Key):
+    GEMINI_API_KEY="your-api-key"
   Option 2: Vertex AI / Gemini Enterprise (Application Default Credentials):
-    gcloud auth application-default login
-    export GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
-    export GOOGLE_CLOUD_LOCATION="global"
-    export GOOGLE_GENAI_USE_ENTERPRISE="true"
-  Option 3: Gemini Developer API (API Key):
-    export GEMINI_API_KEY="your-api-key"
-CRITICAL FOR AGENTS: Fail fast. Do NOT attempt unauthorized workarounds, fallback media generators, or procedural placeholder files. Stop immediately, report this exact authentication error to the user, and ask them to configure credentials.`
+    Run "gcloud auth application-default login" in your terminal, then set:
+    GOOGLE_GENAI_USE_ENTERPRISE="true"
+    GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
+    GOOGLE_CLOUD_LOCATION="global"
+  You can also click "Open .env" in Game Studio Settings or activate the setup-ai skill.
+CRITICAL FOR AGENTS: Fail fast. Never ask the user to paste raw API keys into chat. Do NOT attempt unauthorized workarounds, fallback media generators, or procedural placeholder files.`
 
 var supportedImageMIMETypes = map[string]string{
 	".png":  "image/png",
@@ -54,20 +56,21 @@ var supportedImageMIMETypes = map[string]string{
 	".heif": "image/heif",
 }
 
-// AuthOptions configures Vertex AI / Gemini Enterprise or Gemini Developer API authentication.
-// Settings-backed overrides (AuthMode, Project, Location, APIKey) are injected strictly by the
-// trusted server layer from Playtest settings and are never model-overridable tool inputs.
+// AuthOptions configures Layer 1 Vertex AI / Gemini Enterprise or Gemini Developer API authentication.
+// Credentials resolve strictly from explicit process env (for CLI/CI overrides) and ${PLUGIN_DATA}/.env (mode 0600).
+// Layer 1 auth is never overridden from the iframe or Settings dialog.
 type AuthOptions struct {
-	Enterprise bool
-	AuthMode   string
-	Project    string
-	Location   string
-	APIKey     string
+	Enterprise    bool
+	EnvFilePath   string
+	UseV1Beta     bool
+	RequireGlobal bool
+	Timeout       time.Duration
 }
 
 type inputImageData struct {
-	mimeType string
-	data     []byte
+	mimeType      string
+	data          []byte
+	referenceType string // "", "BASE_IMAGE", or "MASK"
 }
 
 func isTruthyEnv(val string) bool {
@@ -92,14 +95,19 @@ func firstNonEmpty(vals ...string) string {
 // path as NewClient (never returning secret API key values).
 type AuthStatus struct {
 	Mode       string
+	Backend    string
+	Source     string
+	EnvPath    string
+	EnvExists  bool
 	Configured bool
 	Detail     string
 }
 
 type resolvedAuth struct {
 	useEnterprise bool
-	forcedAPIKey  bool
-	fromSettings  bool
+	source        string
+	envPath       string
+	envExists     bool
 	apiKey        string
 	project       string
 	location      string
@@ -107,14 +115,33 @@ type resolvedAuth struct {
 	err           error
 }
 
-func resolveVertexAuth(ctx context.Context, configuredProject, location string, fromSettings bool) resolvedAuth {
+func lookupLayer1Var(fileEnv map[string]string, envPath string, keys ...string) (val string, source string) {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); !IsUnsetValue(v) {
+			return v, "Process environment"
+		}
+	}
+	for _, k := range keys {
+		if v := strings.TrimSpace(fileEnv[k]); !IsUnsetValue(v) {
+			if envPath != "" {
+				return v, envPath
+			}
+			return v, ".env"
+		}
+	}
+	return "", "None"
+}
+
+func resolveVertexAuth(ctx context.Context, configuredProject, location, source, envPath string, envExists bool) resolvedAuth {
 	creds, err := credentials.DetectDefault(&credentials.DetectOptions{
 		Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
 	})
 	if err != nil {
 		return resolvedAuth{
 			useEnterprise: true,
-			fromSettings:  fromSettings,
+			source:        source,
+			envPath:       envPath,
+			envExists:     envExists,
 			project:       configuredProject,
 			location:      location,
 			err:           fmt.Errorf("failed to load Google Cloud Application Default Credentials for Vertex AI / Gemini Enterprise: %w\n\n%s", err, authRemediationMessage),
@@ -131,15 +158,19 @@ func resolveVertexAuth(ctx context.Context, configuredProject, location string, 
 	if project == "" {
 		return resolvedAuth{
 			useEnterprise: true,
-			fromSettings:  fromSettings,
+			source:        source,
+			envPath:       envPath,
+			envExists:     envExists,
 			location:      location,
 			creds:         creds,
-			err:           fmt.Errorf("no GCP Project ID found for Vertex AI / Gemini Enterprise (set Google Cloud Project in Settings -> MCP Server, export GOOGLE_CLOUD_PROJECT, or configure gcloud ADC quota project)\n\n%s", authRemediationMessage),
+			err:           fmt.Errorf("no GCP Project ID found for Vertex AI / Gemini Enterprise (set GOOGLE_CLOUD_PROJECT in %s or process environment)\n\n%s", firstNonEmpty(envPath, ".env"), authRemediationMessage),
 		}
 	}
 	return resolvedAuth{
 		useEnterprise: true,
-		fromSettings:  fromSettings,
+		source:        source,
+		envPath:       envPath,
+		envExists:     envExists,
 		project:       project,
 		location:      location,
 		creds:         creds,
@@ -147,142 +178,125 @@ func resolveVertexAuth(ctx context.Context, configuredProject, location string, 
 }
 
 func resolveRuntimeAuth(ctx context.Context, opts AuthOptions) resolvedAuth {
-	authMode := strings.ToLower(strings.TrimSpace(opts.AuthMode))
-	cfgAPIKey := strings.TrimSpace(opts.APIKey)
-	envAPIKey := firstNonEmpty(os.Getenv("GEMINI_API_KEY"), os.Getenv("GOOGLE_API_KEY"))
-	apiKey := firstNonEmpty(cfgAPIKey, envAPIKey)
-	apiKeyFromSettings := cfgAPIKey != ""
-
-	cfgProject := strings.TrimSpace(opts.Project)
-	envProject := firstNonEmpty(os.Getenv("GOOGLE_CLOUD_PROJECT"), os.Getenv("GCP_PROJECT"))
-	configuredProject := firstNonEmpty(cfgProject, envProject)
-
-	cfgLocation := strings.TrimSpace(opts.Location)
-	envLocation := firstNonEmpty(os.Getenv("GOOGLE_CLOUD_LOCATION"), os.Getenv("GOOGLE_CLOUD_REGION"))
-	location := firstNonEmpty(cfgLocation, envLocation, "global")
-
-	vertexFromSettings := cfgProject != "" || cfgLocation != "" || authMode == "vertex"
-
-	if opts.Enterprise || authMode == "vertex" {
-		return resolveVertexAuth(ctx, configuredProject, location, vertexFromSettings)
-	}
-
-	if authMode == "apikey" {
-		if apiKey != "" {
-			return resolvedAuth{
-				apiKey:       apiKey,
-				fromSettings: apiKeyFromSettings,
-			}
-		}
+	envPath := strings.TrimSpace(opts.EnvFilePath)
+	fileEnv, envExists, parseErr := ParseEnvFile(envPath)
+	if parseErr != nil {
 		return resolvedAuth{
-			forcedAPIKey: true,
-			fromSettings: true,
-			err:          fmt.Errorf("API Key mode is selected in Game Studio Settings, but no Gemini API key is configured\n\n%s", authRemediationMessage),
+			source:    envPath,
+			envPath:   envPath,
+			envExists: envExists,
+			err:       fmt.Errorf("failed to load Layer 1 credentials from %s: %w\n\n%s", envPath, parseErr, authRemediationMessage),
 		}
 	}
 
-	envEnterprise := isTruthyEnv(os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE"))
-	envVertex := isTruthyEnv(os.Getenv("GOOGLE_GENAI_USE_VERTEXAI"))
-
-	explicitEnterprise := envEnterprise ||
-		envVertex ||
-		(cfgProject != "" && cfgAPIKey == "") ||
+	apiKey, apiKeySource := lookupLayer1Var(fileEnv, envPath, "GEMINI_API_KEY", "GOOGLE_API_KEY")
+	configuredProject, projectSource := lookupLayer1Var(fileEnv, envPath, "GOOGLE_CLOUD_PROJECT", "GCP_PROJECT")
+	location, locSource := lookupLayer1Var(fileEnv, envPath, "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION")
+	if location == "" {
+		location = "global"
+	}
+	enterpriseVal, enterpriseSource := lookupLayer1Var(fileEnv, envPath, "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI")
+	explicitEnterprise := opts.Enterprise ||
+		isTruthyEnv(enterpriseVal) ||
 		(apiKey == "" && configuredProject != "")
 
+	vertexSource := firstNonEmpty(
+		nonNone(projectSource),
+		nonNone(enterpriseSource),
+		nonNone(locSource),
+		"Application Default Credentials",
+	)
+
 	if explicitEnterprise {
-		return resolveVertexAuth(ctx, configuredProject, location, vertexFromSettings)
+		return resolveVertexAuth(ctx, configuredProject, location, vertexSource, envPath, envExists)
 	}
 
 	if apiKey != "" {
 		return resolvedAuth{
-			apiKey:       apiKey,
-			fromSettings: apiKeyFromSettings,
+			source:    apiKeySource,
+			envPath:   envPath,
+			envExists: envExists,
+			apiKey:    apiKey,
 		}
 	}
 
-	// Auto-detect gcloud Application Default Credentials when launched from a GUI app
-	// without GOOGLE_GENAI_USE_ENTERPRISE or GOOGLE_CLOUD_PROJECT in process env.
-	if creds, err := credentials.DetectDefault(&credentials.DetectOptions{
-		Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
-	}); err == nil && creds != nil {
-		project := ""
-		if adcProject, projErr := creds.ProjectID(ctx); projErr == nil && strings.TrimSpace(adcProject) != "" {
-			project = strings.TrimSpace(adcProject)
-		} else if quotaProject, quotaErr := creds.QuotaProjectID(ctx); quotaErr == nil && strings.TrimSpace(quotaProject) != "" {
-			project = strings.TrimSpace(quotaProject)
-		}
-		if project != "" {
-			return resolvedAuth{
-				useEnterprise: true,
-				fromSettings:  cfgLocation != "",
-				project:       project,
-				location:      location,
-				creds:         creds,
-			}
-		}
-	}
-
+	// Never silently auto-detect hidden cross-plugin files or unconfigured ADC that could bill the wrong account.
 	return resolvedAuth{
-		err: fmt.Errorf("GEMINI_API_KEY is not set and Vertex AI / Gemini Enterprise credentials (GOOGLE_CLOUD_PROJECT / ADC) are not configured\n\n%s", authRemediationMessage),
+		source:    "None",
+		envPath:   envPath,
+		envExists: envExists,
+		err:       fmt.Errorf("AI credentials are not configured (set GEMINI_API_KEY or GOOGLE_GENAI_USE_ENTERPRISE + GOOGLE_CLOUD_PROJECT in %s or process environment)\n\n%s", firstNonEmpty(envPath, "~/.gemini/antigravity/plugin_data/agy-game-studio/.env"), authRemediationMessage),
 	}
 }
 
-// InspectAuthStatus resolves read-only AI credential readiness from process env / ADC without exposing raw API keys.
+func nonNone(source string) string {
+	if strings.EqualFold(strings.TrimSpace(source), "none") {
+		return ""
+	}
+	return strings.TrimSpace(source)
+}
+
+// InspectAuthStatus resolves read-only AI credential readiness from process env without exposing raw API keys.
 func InspectAuthStatus(ctx context.Context) AuthStatus {
 	return InspectAuthStatusWithOptions(ctx, AuthOptions{})
 }
 
-// InspectAuthStatusWithOptions resolves AI credential readiness using the exact same resolver as
-// image_generate and music_generate (including Settings overrides) without exposing raw API keys.
+// InspectAuthStatusWithOptions resolves AI credential readiness using the exact same Layer 1 resolver as
+// image_generate, sprite_animate, and music_generate without exposing raw API keys.
 func InspectAuthStatusWithOptions(ctx context.Context, opts AuthOptions) AuthStatus {
 	res := resolveRuntimeAuth(ctx, opts)
 	if res.useEnterprise {
 		if res.err == nil && res.project != "" {
-			source := "Using system environment or gcloud sign-in."
-			if res.fromSettings {
-				source = "Using Game Studio Settings."
-			}
 			return AuthStatus{
 				Mode:       "Vertex AI",
+				Backend:    "Vertex AI / Gemini Enterprise",
+				Source:     res.source,
+				EnvPath:    res.envPath,
+				EnvExists:  res.envExists,
 				Configured: true,
-				Detail:     fmt.Sprintf("Project %s (%s). %s", res.project, res.location, source),
+				Detail:     fmt.Sprintf("Project %s (%s) via %s.", res.project, res.location, res.source),
 			}
 		}
 		if res.creds != nil && res.project == "" {
 			return AuthStatus{
 				Mode:       "Missing project",
+				Backend:    "Vertex AI / Gemini Enterprise",
+				Source:     res.source,
+				EnvPath:    res.envPath,
+				EnvExists:  res.envExists,
 				Configured: false,
-				Detail:     "Google Cloud sign-in found, but no project is set. Enter a Google Cloud project below.",
+				Detail:     "Google Cloud ADC found, but GOOGLE_CLOUD_PROJECT is not set in .env or process environment.",
 			}
 		}
 		return AuthStatus{
 			Mode:       "Not signed in",
+			Backend:    "Vertex AI / Gemini Enterprise",
+			Source:     res.source,
+			EnvPath:    res.envPath,
+			EnvExists:  res.envExists,
 			Configured: false,
-			Detail:     "Run gcloud auth application-default login for Vertex AI, or switch to API Key mode.",
+			Detail:     "Run gcloud auth application-default login for Vertex AI, or configure GEMINI_API_KEY in .env.",
 		}
 	}
 	if res.err == nil && res.apiKey != "" {
-		detail := "Using Gemini API key from your system environment."
-		if res.fromSettings {
-			detail = "Using Gemini API key from Game Studio Settings."
-		}
 		return AuthStatus{
 			Mode:       "Gemini API key",
+			Backend:    "Gemini Developer API",
+			Source:     res.source,
+			EnvPath:    res.envPath,
+			EnvExists:  res.envExists,
 			Configured: true,
-			Detail:     detail,
-		}
-	}
-	if res.forcedAPIKey {
-		return AuthStatus{
-			Mode:       "Missing API key",
-			Configured: false,
-			Detail:     "API Key mode is selected, but no Gemini API key is set.",
+			Detail:     fmt.Sprintf("Gemini API key loaded from %s.", res.source),
 		}
 	}
 	return AuthStatus{
-		Mode:       "Offline only",
+		Mode:       "Not configured",
+		Backend:    "Not configured",
+		Source:     "None",
+		EnvPath:    res.envPath,
+		EnvExists:  res.envExists,
 		Configured: false,
-		Detail:     "Playtest works offline. Add a Google Cloud project or Gemini API key to generate AI art and music.",
+		Detail:     "Playtest and local sprite tools work offline. Open .env or ask chat to run setup-ai to enable Nano Banana 3, Omni 1.2, and Lyria.",
 	}
 }
 
@@ -294,17 +308,30 @@ func NewClient(ctx context.Context, opts AuthOptions) (*genai.Client, error) {
 	if res.err != nil {
 		return nil, res.err
 	}
+	var httpOpts genai.HTTPOptions
+	if opts.Timeout > 0 {
+		t := opts.Timeout
+		httpOpts.Timeout = &t
+	}
 	if res.useEnterprise {
+		if opts.RequireGlobal && !strings.EqualFold(res.location, "global") {
+			return nil, fmt.Errorf("requested model requires the global Vertex AI endpoint (set GOOGLE_CLOUD_LOCATION=\"global\" in %s or process environment, got %q)", firstNonEmpty(res.envPath, ".env"), res.location)
+		}
 		return genai.NewClient(ctx, &genai.ClientConfig{
 			Backend:     genai.BackendEnterprise,
 			Project:     res.project,
 			Location:    res.location,
 			Credentials: res.creds,
+			HTTPOptions: httpOpts,
 		})
 	}
+	if opts.UseV1Beta {
+		httpOpts.APIVersion = "v1beta"
+	}
 	return genai.NewClient(ctx, &genai.ClientConfig{
-		Backend: genai.BackendGeminiAPI,
-		APIKey:  res.apiKey,
+		Backend:     genai.BackendGeminiAPI,
+		APIKey:      res.apiKey,
+		HTTPOptions: httpOpts,
 	})
 }
 
@@ -378,18 +405,33 @@ func buildInteractionsInput(prompt string, images []inputImageData, promptFirst 
 		return interactions.NewInteractionsInput(prompt)
 	}
 	contents := make([]interactions.Content, 0, len(images)+1)
-	if promptFirst {
+	if promptFirst && strings.TrimSpace(prompt) != "" {
 		contents = append(contents, interactions.NewContent(interactions.TextContent{Text: prompt}))
 	}
 	for _, img := range images {
 		b64 := base64.StdEncoding.EncodeToString(img.data)
 		mime := interactions.ImageContentMimeType(img.mimeType)
-		contents = append(contents, interactions.NewContent(interactions.ImageContent{
+		ic := interactions.ImageContent{
 			Data:     &b64,
 			MimeType: &mime,
-		}))
+		}
+		switch img.referenceType {
+		case "BASE_IMAGE":
+			ic.Annotations = []interactions.ImageAnnotation{
+				interactions.NewImageAnnotation(interactions.ImageMetadata{
+					ReferenceType: interactions.ImageReferenceTypeBaseImage.ToPointer(),
+				}),
+			}
+		case "MASK":
+			ic.Annotations = []interactions.ImageAnnotation{
+				interactions.NewImageAnnotation(interactions.ImageMetadata{
+					ReferenceType: interactions.ImageReferenceTypeMask.ToPointer(),
+				}),
+			}
+		}
+		contents = append(contents, interactions.NewContent(ic))
 	}
-	if !promptFirst {
+	if !promptFirst && strings.TrimSpace(prompt) != "" {
 		contents = append(contents, interactions.NewContent(interactions.TextContent{Text: prompt}))
 	}
 	return interactions.NewInteractionsInput(contents)
@@ -397,13 +439,24 @@ func buildInteractionsInput(prompt string, images []inputImageData, promptFirst 
 
 func buildModelsContents(prompt string, images []inputImageData, promptFirst bool) []*genai.Content {
 	parts := make([]*genai.Part, 0, len(images)+1)
-	if promptFirst {
+	if promptFirst && strings.TrimSpace(prompt) != "" {
 		parts = append(parts, genai.NewPartFromText(prompt))
 	}
 	for _, img := range images {
-		parts = append(parts, genai.NewPartFromBytes(img.data, img.mimeType))
+		p := genai.NewPartFromBytes(img.data, img.mimeType)
+		switch img.referenceType {
+		case "BASE_IMAGE":
+			p.ImageMetadata = &genai.ImageMetadata{
+				ReferenceType: genai.ImageReferenceTypeBaseImage,
+			}
+		case "MASK":
+			p.ImageMetadata = &genai.ImageMetadata{
+				ReferenceType: genai.ImageReferenceTypeMask,
+			}
+		}
+		parts = append(parts, p)
 	}
-	if !promptFirst {
+	if !promptFirst && strings.TrimSpace(prompt) != "" {
 		parts = append(parts, genai.NewPartFromText(prompt))
 	}
 	return []*genai.Content{genai.NewContentFromParts(parts, genai.RoleUser)}

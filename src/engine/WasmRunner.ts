@@ -1,5 +1,5 @@
 /**
- * Copyright 2026 Google LLC
+ * Copyright 2026 Daniela Petruzalek
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -137,7 +137,7 @@ export class WasmRunner {
 
   /**
    * Mounts the loopback-hosted `/playtest/runner?...` endpoint inside a child `<iframe>`.
-   * Frames and 60 FPS H.264 DVR slabs cross origin boundaries via zero-copy `postMessage` Transferables,
+   * Frames and H.264 DVR slabs cross origin boundaries via zero-copy `postMessage` Transferables,
    * strictly validated against `runnerOrigin`.
    */
   public async launchBuild(buildId: string, runnerUrl: string): Promise<void> {

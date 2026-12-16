@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 Daniela Petruzalek
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +15,8 @@
 package playtest
 
 import (
+	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,12 +26,13 @@ import (
 	"github.com/danicat/agy-game-studio/mcp/pathjail"
 )
 
-// WorkspaceInfo summarizes a resolved Go workspace and runnable packages.
+// WorkspaceInfo summarizes a resolved Go workspace, runnable packages, and git worktree context.
 type WorkspaceInfo struct {
-	Workspace string   `json:"workspace"`
-	Pkg       string   `json:"pkg"`
-	Packages  []string `json:"packages"`
-	HasGoMod  bool     `json:"hasGoMod"`
+	Workspace string            `json:"workspace"`
+	Pkg       string            `json:"pkg"`
+	Packages  []string          `json:"packages"`
+	HasGoMod  bool              `json:"hasGoMod"`
+	Git       *GitWorkspaceMeta `json:"git,omitempty"`
 }
 
 // FsInfo exposes default quick-navigation directories for the MCP App UI.
@@ -82,6 +85,67 @@ func hasNonTestGoFile(dir string) bool {
 		}
 		name := entry.Name()
 		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			return true
+		}
+	}
+	return false
+}
+
+func goFileDeclaresPackageMain(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	inBlockComment := false
+	sc := bufio.NewScanner(f)
+	for lines := 0; lines < 120 && sc.Scan(); lines++ {
+		line := strings.TrimSpace(sc.Text())
+		if inBlockComment {
+			if idx := strings.Index(line, "*/"); idx >= 0 {
+				line = strings.TrimSpace(line[idx+2:])
+				inBlockComment = false
+			} else {
+				continue
+			}
+		}
+		for strings.HasPrefix(line, "/*") {
+			if idx := strings.Index(line, "*/"); idx >= 0 {
+				line = strings.TrimSpace(line[idx+2:])
+			} else {
+				inBlockComment = true
+				line = ""
+				break
+			}
+		}
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if strings.HasPrefix(line, "package ") {
+			fields := strings.Fields(line)
+			return len(fields) >= 2 && fields[1] == "main"
+		}
+		return false
+	}
+	return false
+}
+
+// hasMainPackage reports whether dir contains at least one non-test Go file declaring `package main`.
+func hasMainPackage(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if goFileDeclaresPackageMain(filepath.Join(dir, name)) {
 			return true
 		}
 	}
@@ -149,46 +213,24 @@ func DiscoverMainPackage(workspaceDir, requestedPkg string) (string, error) {
 		return "./" + normalized, nil
 	}
 
+	if hasMainPackage(resolvedWorkspace) {
+		return ".", nil
+	}
+
+	discovered := DiscoverRunnableGoPackages(resolvedWorkspace)
+	if len(discovered) > 0 {
+		return discovered[0], nil
+	}
+
 	if hasNonTestGoFile(resolvedWorkspace) {
 		return ".", nil
 	}
 
-	for _, parentFolder := range []string{"cmd", "examples"} {
-		searchDir := filepath.Join(resolvedWorkspace, parentFolder)
-		sStat, err := os.Stat(searchDir)
-		if err != nil || !sStat.IsDir() {
-			continue
-		}
-		subEntries, err := os.ReadDir(searchDir)
-		if err != nil {
-			continue
-		}
-		var subNames []string
-		for _, e := range subEntries {
-			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-				subNames = append(subNames, e.Name())
-			}
-		}
-		sort.Strings(subNames)
-
-		for _, subName := range subNames {
-			subDir := filepath.Join(searchDir, subName)
-			if _, err := os.Stat(filepath.Join(subDir, "main.go")); err == nil {
-				return "./" + parentFolder + "/" + subName, nil
-			}
-		}
-		for _, subName := range subNames {
-			subDir := filepath.Join(searchDir, subName)
-			if hasNonTestGoFile(subDir) {
-				return "./" + parentFolder + "/" + subName, nil
-			}
-		}
-	}
-
-	return "", fmt.Errorf("no buildable Go package found in workspace %q; expected .go files in workspace root (\".\") or under \"./cmd/<name>/main.go\"", resolvedWorkspace)
+	return "", fmt.Errorf("no buildable Go package found in workspace %q; expected a package main in workspace root (\".\") or under \"./cmd/<name>\" or \"./examples/<name>\"", resolvedWorkspace)
 }
 
-// DiscoverRunnableGoPackages returns relative runnable Go package paths found under dirPath.
+// DiscoverRunnableGoPackages returns relative runnable Go `package main` paths found under dirPath.
+// Scans root (.), cmd/*, examples/*, and nested examples/*/cmd/* while skipping library roots.
 func DiscoverRunnableGoPackages(dirPath string) []string {
 	stat, err := os.Stat(dirPath)
 	if err != nil || !stat.IsDir() {
@@ -196,8 +238,17 @@ func DiscoverRunnableGoPackages(dirPath string) []string {
 	}
 
 	var packages []string
-	if hasNonTestGoFile(dirPath) {
-		packages = append(packages, ".")
+	seen := make(map[string]struct{})
+	addPkg := func(rel string) {
+		if _, ok := seen[rel]; ok {
+			return
+		}
+		seen[rel] = struct{}{}
+		packages = append(packages, rel)
+	}
+
+	if hasMainPackage(dirPath) {
+		addPkg(".")
 	}
 
 	for _, parentFolder := range []string{"cmd", "examples"} {
@@ -212,16 +263,41 @@ func DiscoverRunnableGoPackages(dirPath string) []string {
 		}
 		var subNames []string
 		for _, e := range subEntries {
-			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") && e.Name() != "node_modules" && e.Name() != "vendor" {
 				subNames = append(subNames, e.Name())
 			}
 		}
 		sort.Strings(subNames)
 		for _, subName := range subNames {
-			if hasNonTestGoFile(filepath.Join(searchDir, subName)) {
-				packages = append(packages, "./"+parentFolder+"/"+subName)
+			subDir := filepath.Join(searchDir, subName)
+			if hasMainPackage(subDir) {
+				addPkg("./" + parentFolder + "/" + subName)
+				continue
+			}
+			// Check nested cmd/* inside examples/<game>/cmd/*
+			if parentFolder == "examples" {
+				nestedCmd := filepath.Join(subDir, "cmd")
+				if nestedEntries, nErr := os.ReadDir(nestedCmd); nErr == nil {
+					var nestedNames []string
+					for _, ne := range nestedEntries {
+						if ne.IsDir() && !strings.HasPrefix(ne.Name(), ".") {
+							nestedNames = append(nestedNames, ne.Name())
+						}
+					}
+					sort.Strings(nestedNames)
+					for _, nn := range nestedNames {
+						if hasMainPackage(filepath.Join(nestedCmd, nn)) {
+							addPkg("./examples/" + subName + "/cmd/" + nn)
+						}
+					}
+				}
 			}
 		}
+	}
+
+	// Fallback if no explicit `package main` was found anywhere: include root if it has .go files.
+	if len(packages) == 0 && hasNonTestGoFile(dirPath) {
+		addPkg(".")
 	}
 
 	return packages
@@ -285,11 +361,18 @@ func (s *Service) ResolveWorkspace(workspaceInput, requestedPkg string) (Workspa
 		hasGoMod = true
 	}
 
+	gitMeta := InspectGitWorkspace(context.Background(), resolvedPath)
+	var gitPtr *GitWorkspaceMeta
+	if gitMeta.InGitRepo {
+		gitPtr = &gitMeta
+	}
+
 	return WorkspaceInfo{
 		Workspace: resolvedPath,
 		Pkg:       pkg,
 		Packages:  packages,
 		HasGoMod:  hasGoMod,
+		Git:       gitPtr,
 	}, nil
 }
 
@@ -325,14 +408,6 @@ func (s *Service) GetFsInfo(workspace string) FsInfo {
 		if norm, err := NormalizeWorkspacePath(workspace); err == nil && !isBlockedSystemPath(norm) {
 			if st, err := os.Stat(norm); err == nil && st.IsDir() {
 				workspaceDir = norm
-			}
-		}
-	}
-	if workspaceDir == "" {
-		lastWS := strings.TrimSpace(s.state.Get().LastWorkspace)
-		if lastWS != "" && !isBlockedSystemPath(lastWS) {
-			if st, err := os.Stat(lastWS); err == nil && st.IsDir() {
-				workspaceDir = lastWS
 			}
 		}
 	}
