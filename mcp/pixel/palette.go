@@ -925,7 +925,7 @@ func BakePaletteCycle(q *QuantizeResult, opts CycleBakeOptions) (*CycleBakeResul
 	manifest := AsepriteSheetJSON{
 		Frames: aseFrames,
 		Meta: AsepriteMetaJSON{
-			App:         "agy-game-studio",
+			App:         "game-studio",
 			Version:     "1.0",
 			Image:       imageName,
 			Format:      "RGBA8888",
@@ -1004,7 +1004,7 @@ func BuildGridManifest(imageName string, cellW, cellH, cols, rows, durationMs in
 	return AsepriteSheetJSON{
 		Frames: frames,
 		Meta: AsepriteMetaJSON{
-			App:         "agy-game-studio",
+			App:         "game-studio",
 			Version:     "1.0",
 			Image:       imageName,
 			Format:      "RGBA8888",

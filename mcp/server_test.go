@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -30,12 +31,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/danicat/agy-game-studio/mcp/pixel"
-	"github.com/danicat/agy-game-studio/mcp/playtest"
+	"github.com/danicat/game-studio/mcp/media"
+	"github.com/danicat/game-studio/mcp/pixel"
+	"github.com/danicat/game-studio/mcp/playtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func connectInMemoryMCPWithCaps(t *testing.T, advertiseUI bool) (*mcp.ClientSession, *playtest.Service) {
+func connectInMemoryMCPWithConfig(t *testing.T, advertiseUI bool, cfg ServerConfig) (*mcp.ClientSession, *playtest.Service) {
 	t.Helper()
 	ctx := context.Background()
 	svc, err := playtest.NewService(playtest.Config{
@@ -48,7 +50,7 @@ func connectInMemoryMCPWithCaps(t *testing.T, advertiseUI bool) (*mcp.ClientSess
 		_ = svc.Close()
 	})
 
-	server := NewServer(svc)
+	server := NewServerWithConfig(svc, cfg)
 	var clientOpts *mcp.ClientOptions
 	if advertiseUI {
 		caps := &mcp.ClientCapabilities{}
@@ -69,6 +71,10 @@ func connectInMemoryMCPWithCaps(t *testing.T, advertiseUI bool) (*mcp.ClientSess
 		_ = session.Close()
 	})
 	return session, svc
+}
+
+func connectInMemoryMCPWithCaps(t *testing.T, advertiseUI bool) (*mcp.ClientSession, *playtest.Service) {
+	return connectInMemoryMCPWithConfig(t, advertiseUI, ServerConfig{})
 }
 
 func connectInMemoryMCP(t *testing.T) (*mcp.ClientSession, *playtest.Service) {
@@ -148,10 +154,12 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 	}
 	appOnlyTools := []string{
 		"playtest_get_state",
+		"playtest_await_bind",
 		"playtest_build",
 		"playtest_set_preferences",
-		"playtest_reload_mcp",
-		"playtest_open_env",
+		"app_get_settings",
+		"app_configure_enterprise_auth",
+		"app_refresh_auth",
 		"playtest_fs_pick_file",
 		"playtest_fs_save_file",
 		"playtest_resolve_workspace",
@@ -794,20 +802,155 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		t.Fatalf("expected open_playtest({}) to stay strictly unbound (no global workspace leak), got %q", emptyOut.Workspace)
 	}
 
-	// 3. CLI clients that do not advertise io.modelcontextprotocol/ui MUST be denied playtest_get_state, playtest_reload_mcp, and playtest_open_env.
+	// 3. CLI clients that do not advertise io.modelcontextprotocol/ui MUST be denied playtest_get_state, playtest_await_bind, and all three app_* auth tools.
 	cliSession, _ := connectInMemoryMCPWithCaps(t, false)
-	for _, toolName := range []string{"playtest_get_state", "playtest_reload_mcp", "playtest_open_env"} {
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "playtest_get_state", args: map[string]any{}},
+		{name: "playtest_await_bind", args: map[string]any{"bind_token": "tok-cli-denied-1234"}},
+		{name: "app_get_settings", args: map[string]any{}},
+		{name: "app_configure_enterprise_auth", args: map[string]any{"project": "cli-denied-proj"}},
+		{name: "app_refresh_auth", args: map[string]any{}},
+	} {
 		res, callErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
-			Name:      toolName,
-			Arguments: map[string]any{},
+			Name:      tc.name,
+			Arguments: tc.args,
 		})
 		if callErr != nil {
-			t.Fatalf("%s transport error: %v", toolName, callErr)
+			t.Fatalf("%s transport error: %v", tc.name, callErr)
 		}
 		errTxt := callToolErrorText(t, res)
 		if !strings.Contains(errTxt, "io.modelcontextprotocol/ui") {
-			t.Fatalf("expected %s to require io.modelcontextprotocol/ui, got %q", toolName, errTxt)
+			t.Fatalf("expected %s to require io.modelcontextprotocol/ui, got %q", tc.name, errTxt)
 		}
+	}
+}
+
+func TestOpenPlaytestBindTokenRendezvous(t *testing.T) {
+	ctx := context.Background()
+	session, _ := connectInMemoryMCP(t)
+
+	wsA := filepath.Join(t.TempDir(), "checkout-a")
+	wsB := filepath.Join(t.TempDir(), "checkout-b")
+	for _, ws := range []string{wsA, wsB} {
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/testgame\n\ngo 1.26\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Concurrent waiters on two distinct tokens receive only their own workspace (zero cross-contamination).
+	type awaitOutcome struct {
+		out PlaytestAwaitBindOutput
+		err error
+	}
+	chA := make(chan awaitOutcome, 1)
+	chB := make(chan awaitOutcome, 1)
+
+	go func() {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "playtest_await_bind",
+			Arguments: map[string]any{
+				"bind_token": "bind-token-alpha-1111",
+				"timeoutMs":  5000,
+			},
+		})
+		if err != nil {
+			chA <- awaitOutcome{err: err}
+			return
+		}
+		chA <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
+	}()
+	go func() {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "playtest_await_bind",
+			Arguments: map[string]any{
+				"bind_token": "bind-token-beta-2222",
+				"timeoutMs":  5000,
+			},
+		})
+		if err != nil {
+			chB <- awaitOutcome{err: err}
+			return
+		}
+		chB <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
+	}()
+
+	// Fulfill B first, then A.
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"workspace":  wsB,
+			"bind_token": "bind-token-beta-2222",
+		},
+	}); err != nil {
+		t.Fatalf("open_playtest(wsB) failed: %v", err)
+	}
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"workspace":  wsA,
+			"bind_token": "bind-token-alpha-1111",
+		},
+	}); err != nil {
+		t.Fatalf("open_playtest(wsA) failed: %v", err)
+	}
+
+	gotA := <-chA
+	gotB := <-chB
+	if gotA.err != nil || !gotA.out.Bound || gotA.out.Workspace != wsA {
+		t.Fatalf("token A mismatch: %+v", gotA)
+	}
+	if gotB.err != nil || !gotB.out.Bound || gotB.out.Workspace != wsB {
+		t.Fatalf("token B mismatch: %+v", gotB)
+	}
+
+	// 2. Tokens are strictly single-use: re-awaiting a consumed token times out unbound.
+	replayRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_await_bind",
+		Arguments: map[string]any{
+			"bind_token": "bind-token-alpha-1111",
+			"timeoutMs":  120,
+		},
+	})
+	if err != nil {
+		t.Fatalf("replay playtest_await_bind failed: %v", err)
+	}
+	replayOut := decodeStructured[PlaytestAwaitBindOutput](t, replayRes)
+	if replayOut.Bound {
+		t.Fatalf("expected consumed bind_token not to replay, got %+v", replayOut)
+	}
+
+	// 3. Fulfill-before-await race: open_playtest arrives first, waiter picks it up immediately.
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"workspace":  wsA,
+			"bind_token": "bind-token-early-3333",
+		},
+	}); err != nil {
+		t.Fatalf("early open_playtest failed: %v", err)
+	}
+	earlyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_await_bind",
+		Arguments: map[string]any{
+			"bind_token": "bind-token-early-3333",
+			"timeoutMs":  2000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("early playtest_await_bind failed: %v", err)
+	}
+	earlyOut := decodeStructured[PlaytestAwaitBindOutput](t, earlyRes)
+	if !earlyOut.Bound || earlyOut.Workspace != wsA {
+		t.Fatalf("expected immediate pickup for early fulfill, got %+v", earlyOut)
 	}
 }
 
@@ -894,52 +1037,168 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent_adc.json"))
 
-	session, svc := connectInMemoryMCP(t)
+	probeCalls := 0
+	var probeErr error
+	var lastProbeOpts media.AuthOptions
+	session, svc := connectInMemoryMCPWithConfig(t, true, ServerConfig{
+		AuthProbe: func(_ context.Context, opts media.AuthOptions) error {
+			probeCalls++
+			lastProbeOpts = opts
+			return probeErr
+		},
+	})
+	envPath := svc.EnvFilePath()
 
-	// 1. playtest_open_env creates a mode 0600 commented .env template and returns a file:// URI.
-	openEnvRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_open_env",
+	// 1. app_get_settings reports unconfigured status before .env exists.
+	initRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_get_settings",
 		Arguments: map[string]any{},
 	})
 	if err != nil {
-		t.Fatalf("playtest_open_env failed: %v", err)
+		t.Fatalf("app_get_settings failed: %v", err)
 	}
-	openEnvOut := decodeStructured[PlaytestOpenEnvOutput](t, openEnvRes)
-	if !openEnvOut.Created || openEnvOut.Path != svc.EnvFilePath() || !strings.HasPrefix(openEnvOut.FileURI, "file://") {
-		t.Fatalf("unexpected playtest_open_env output: %+v", openEnvOut)
+	initSettings := decodeStructured[AppSettingsOutput](t, initRes)
+	if initSettings.EnvPath != envPath || initSettings.EnvExists || initSettings.Auth.Configured || initSettings.Auth.Backend != "none" {
+		t.Fatalf("unexpected initial app_get_settings output: %+v", initSettings)
 	}
-	if st, statErr := os.Stat(openEnvOut.Path); statErr != nil || st.Mode().Perm() != 0o600 {
+
+	// 2. app_refresh_auth fails fast when .env does not exist on disk.
+	missingRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("app_refresh_auth transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, missingRes); !strings.Contains(errTxt, "does not exist") {
+		t.Fatalf("expected missing .env error, got %q", errTxt)
+	}
+	if probeCalls != 0 {
+		t.Fatalf("probe must not run when .env is missing, got %d calls", probeCalls)
+	}
+
+	// 3. app_configure_enterprise_auth writes mode 0600 .env (defaulting location to global),
+	//    hot-reloads env, and NEVER runs AuthProbe (save-only!).
+	badEntRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_configure_enterprise_auth",
+		Arguments: map[string]any{"project": "   "},
+	})
+	if err != nil {
+		t.Fatalf("app_configure_enterprise_auth transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, badEntRes); !strings.Contains(errTxt, "Project ID") {
+		t.Fatalf("expected empty project rejection, got %q", errTxt)
+	}
+
+	cfgEntRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_configure_enterprise_auth",
+		Arguments: map[string]any{"project": "studio-vertex-proj"},
+	})
+	if err != nil {
+		t.Fatalf("app_configure_enterprise_auth failed: %v", err)
+	}
+	cfgEnt := decodeStructured[AppSettingsOutput](t, cfgEntRes)
+	if !cfgEnt.EnvExists || cfgEnt.Auth.Backend != "gemini_enterprise" || cfgEnt.Auth.Project != "studio-vertex-proj" || cfgEnt.Auth.Location != "global" {
+		t.Fatalf("unexpected app_configure_enterprise_auth output: %+v", cfgEnt)
+	}
+	if probeCalls != 0 {
+		t.Fatalf("app_configure_enterprise_auth must be save-only (0 probe calls), got %d", probeCalls)
+	}
+	if st, statErr := os.Stat(envPath); statErr != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("expected mode 0600 .env file, got err=%v mode=%v", statErr, st.Mode().Perm())
 	}
 
-	// 2. Writing GEMINI_API_KEY into ${PLUGIN_DATA}/.env hot-reloads via playtest_reload_mcp without leaking raw key.
-	const secretKey = "envfile-layer1-secret-key-12345"
-	if err := os.WriteFile(openEnvOut.Path, []byte("GEMINI_API_KEY=\""+secretKey+"\"\n"), 0o600); err != nil {
-		t.Fatalf("write .env: %v", err)
-	}
-
-	reloadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_reload_mcp",
-		Arguments: map[string]any{},
+	// 4. app_refresh_auth fails fast on backend mismatch before probing.
+	mismatchRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_api"},
 	})
 	if err != nil {
-		t.Fatalf("playtest_reload_mcp failed: %v", err)
+		t.Fatalf("app_refresh_auth mismatch transport error: %v", err)
 	}
-	rawReloadJSON, _ := json.Marshal(reloadRes)
-	if strings.Contains(string(rawReloadJSON), secretKey) {
-		t.Fatalf("playtest_reload_mcp leaked raw GEMINI_API_KEY in response: %s", string(rawReloadJSON))
+	if errTxt := callToolErrorText(t, mismatchRes); !strings.Contains(errTxt, `expected backend "gemini_api"`) || !strings.Contains(errTxt, `"gemini_enterprise"`) {
+		t.Fatalf("expected backend mismatch error, got %q", errTxt)
 	}
-	reloaded := decodeStructured[PlaytestStateOutput](t, reloadRes)
-	if reloaded.ReloadedAt == "" {
-		t.Fatalf("expected non-empty reloadedAt timestamp")
-	}
-	if !reloaded.EnvStatus.GenAIConfigured ||
-		reloaded.EnvStatus.GenAIBackend != "Gemini Developer API" ||
-		reloaded.EnvStatus.GenAISource != openEnvOut.Path {
-		t.Fatalf("expected Gemini Developer API configured from .env, got %+v", reloaded.EnvStatus)
+	if probeCalls != 0 {
+		t.Fatalf("probe must not run on backend mismatch, got %d calls", probeCalls)
 	}
 
-	// 3. Verify playtest_get_state and playtest_set_preferences never leak Layer 1 secrets and persist Layer 3 preferences.
+	// 5. app_refresh_auth fails fast when enterprise ADC is not signed in.
+	noADCRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_enterprise"},
+	})
+	if err != nil {
+		t.Fatalf("app_refresh_auth no-ADC transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, noADCRes); !strings.Contains(errTxt, "gcloud auth application-default login") {
+		t.Fatalf("expected ADC login detail error, got %q", errTxt)
+	}
+	if probeCalls != 0 {
+		t.Fatalf("probe must not run when auth is unconfigured, got %d calls", probeCalls)
+	}
+
+	// 6. With valid ADC file, app_refresh_auth passes probe for gemini_enterprise.
+	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"client_id":"c","client_secret":"s","refresh_token":"r","type":"authorized_user"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	entRefreshRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_enterprise"},
+	})
+	if err != nil {
+		t.Fatalf("app_refresh_auth enterprise failed: %v", err)
+	}
+	entRefreshed := decodeStructured[AppSettingsOutput](t, entRefreshRes)
+	if !entRefreshed.Auth.Configured || entRefreshed.Auth.Backend != "gemini_enterprise" || entRefreshed.Auth.Project != "studio-vertex-proj" {
+		t.Fatalf("unexpected enterprise refresh output: %+v", entRefreshed)
+	}
+	if probeCalls != 1 || !lastProbeOpts.Enterprise {
+		t.Fatalf("expected 1 enterprise probe call, got calls=%d opts=%+v", probeCalls, lastProbeOpts)
+	}
+
+	// 7. Switching to GEMINI_API_KEY in .env hot-reloads via app_refresh_auth, redacts probe errors, and succeeds cleanly.
+	const secretKey = "AIzaSyEnvFileSecretKey123456"
+	if err := media.UpsertEnvSecret(envPath, "GEMINI_API_KEY", secretKey); err != nil {
+		t.Fatalf("UpsertEnvSecret failed: %v", err)
+	}
+
+	probeErr = errors.New("401 unauthorized for key " + secretKey)
+	probeFailRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_api"},
+	})
+	if err != nil {
+		t.Fatalf("app_refresh_auth probe fail transport error: %v", err)
+	}
+	failTxt := callToolErrorText(t, probeFailRes)
+	if strings.Contains(failTxt, secretKey) || strings.Contains(failTxt, "AIzaSy") || !strings.Contains(failTxt, "[REDACTED]") {
+		t.Fatalf("expected redacted probe error without secret key, got %q", failTxt)
+	}
+
+	probeErr = nil
+	apiRefreshRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
+		Arguments: map[string]any{"expected_backend": "gemini_api"},
+	})
+	if err != nil {
+		t.Fatalf("app_refresh_auth gemini_api failed: %v", err)
+	}
+	rawRefreshJSON, _ := json.Marshal(apiRefreshRes)
+	if strings.Contains(string(rawRefreshJSON), secretKey) {
+		t.Fatalf("app_refresh_auth leaked raw GEMINI_API_KEY: %s", string(rawRefreshJSON))
+	}
+	apiRefreshed := decodeStructured[AppSettingsOutput](t, apiRefreshRes)
+	if !apiRefreshed.Auth.Configured || apiRefreshed.Auth.Backend != "gemini_api" || apiRefreshed.Auth.Source != envPath {
+		t.Fatalf("expected gemini_api configured from .env, got %+v", apiRefreshed)
+	}
+	if lastProbeOpts.Enterprise {
+		t.Fatalf("expected Enterprise=false on gemini_api probe, got %+v", lastProbeOpts)
+	}
+
+	// 8. Verify playtest_get_state and playtest_set_preferences never leak secrets and persist preferences.
 	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "playtest_get_state",
 		Arguments: map[string]any{},
@@ -949,6 +1208,10 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	}
 	if raw, _ := json.Marshal(getRes); strings.Contains(string(raw), secretKey) {
 		t.Fatalf("playtest_get_state leaked raw GEMINI_API_KEY: %s", string(raw))
+	}
+	stateOut := decodeStructured[PlaytestStateOutput](t, getRes)
+	if stateOut.EnvStatus.GenAIBackendID != "gemini_api" {
+		t.Fatalf("expected playtest_get_state EnvStatus.GenAIBackendID=gemini_api, got %+v", stateOut.EnvStatus)
 	}
 
 	prefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -968,7 +1231,7 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 		t.Fatalf("unexpected PersistedStateView: %+v", prefView)
 	}
 
-	// 4. Verify image_generate authenticates using Layer 1 ${PLUGIN_DATA}/.env GEMINI_API_KEY.
+	// 9. Verify image_generate authenticates using hot-reloaded .env GEMINI_API_KEY.
 	var sawAPIKeyHeader string
 	pngBytes := makeMinimalPNG(t, 4, 4)
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1023,16 +1286,16 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("image_generate with Layer 1 API key failed: %v", err)
+		t.Fatalf("image_generate with .env API key failed: %v", err)
 	}
 	if imgRes.IsError {
 		t.Fatalf("expected image_generate success, got error: %s", callToolErrorText(t, imgRes))
 	}
 	if sawAPIKeyHeader != secretKey {
-		t.Fatalf("expected x-goog-api-key=%q from Layer 1 env, got %q", secretKey, sawAPIKeyHeader)
+		t.Fatalf("expected x-goog-api-key=%q from .env, got %q", secretKey, sawAPIKeyHeader)
 	}
 
-	// 5. External edits to preferences.json are picked up by playtest_reload_mcp({}).
+	// 10. External edits to preferences.json are picked up by app_refresh_auth({}).
 	prefsPath := filepath.Join(svc.DataDir(), "preferences.json")
 	rawOnDisk, err := os.ReadFile(prefsPath)
 	if err != nil {
@@ -1045,33 +1308,14 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	if err := os.WriteFile(prefsPath, []byte(updatedOnDisk), 0o600); err != nil {
 		t.Fatalf("write preferences.json: %v", err)
 	}
-
-	diskReloadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_reload_mcp",
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_refresh_auth",
 		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("playtest_reload_mcp({}) failed: %v", err)
+	}); err != nil {
+		t.Fatalf("app_refresh_auth({}) failed: %v", err)
 	}
-	diskReloaded := decodeStructured[PlaytestStateOutput](t, diskReloadRes)
-	if diskReloaded.Theme != "light" {
-		t.Fatalf("expected playtest_reload_mcp to reload preferences.json theme light, got %+v", diskReloaded.Theme)
-	}
-
-	// 6. Clearing ${PLUGIN_DATA}/.env updates EnvStatus to Not configured immediately on reload.
-	if err := os.Remove(openEnvOut.Path); err != nil {
-		t.Fatalf("remove .env: %v", err)
-	}
-	clearRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_reload_mcp",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("playtest_reload_mcp failed: %v", err)
-	}
-	cleared := decodeStructured[PlaytestStateOutput](t, clearRes)
-	if cleared.EnvStatus.GenAIConfigured || cleared.EnvStatus.GenAIBackend != "Not configured" {
-		t.Fatalf("expected Not configured status after removing .env, got %+v", cleared.EnvStatus)
+	if svc.GetState().Theme != "light" {
+		t.Fatalf("expected app_refresh_auth to reload preferences.json theme light, got %+v", svc.GetState().Theme)
 	}
 }
 

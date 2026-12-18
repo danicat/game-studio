@@ -15,8 +15,8 @@
  */
 
 import type {
+  AppSettingsOutput,
   EnvStatus,
-  OpenEnvFileResult,
   PlaytestStatePayload,
 } from '../utils/api.ts';
 import type { StudioThemePreference } from '../utils/mcpApp.ts';
@@ -32,14 +32,14 @@ export interface StudioSettingsDialogOptions {
   theme: StudioThemePreference;
   preferencesPath?: string;
   envStatus?: EnvStatus;
-  initialTab?: 'general' | 'ai';
+  appSettings?: AppSettingsOutput | null;
+  initialTab?: 'general' | 'ai' | 'compiler';
   refreshState?: () => Promise<PlaytestStatePayload | undefined>;
   onPkgChange: (pkg: string) => Promise<void> | void;
   onDvrDurationChange: (sec: number) => Promise<void> | void;
   onMutedChange: (muted: boolean) => Promise<void> | void;
   onThemeChange: (theme: StudioThemePreference) => Promise<void> | void;
-  onOpenEnvFile?: () => Promise<OpenEnvFileResult>;
-  onReloadMcpServer?: () => Promise<PlaytestStatePayload>;
+  onOpenAuthSetup: () => void;
 }
 
 function escapeHtml(str: string): string {
@@ -61,12 +61,44 @@ function workspaceBaseName(workspacePath: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
+function formatBackendPill(
+  appSettings?: AppSettingsOutput | null,
+  env?: EnvStatus
+): { label: string; ok: boolean; detail: string } {
+  if (appSettings?.auth) {
+    const { configured, backend, project, location, detail } = appSettings.auth;
+    if (backend === 'gemini_enterprise') {
+      const summary =
+        detail ||
+        (project ? `Project ${project} (${location || 'global'})` : 'Vertex AI / Gemini Enterprise');
+      return { label: configured ? 'Enterprise / ADC' : 'Not configured', ok: configured, detail: summary };
+    }
+    if (backend === 'gemini_api') {
+      return {
+        label: configured ? 'Gemini API' : 'Not configured',
+        ok: configured,
+        detail: detail || 'Gemini API key configured.',
+      };
+    }
+    return {
+      label: 'Not configured',
+      ok: false,
+      detail: detail || 'Choose Enterprise / ADC or Gemini API key to enable AI media tools.',
+    };
+  }
+  const ok = Boolean(env?.genAiConfigured);
+  return {
+    label: env?.genAiMode || 'Checking...',
+    ok,
+    detail: env?.genAiDetail || '',
+  };
+}
+
 /**
- * Single native <dialog closedby="any"> Settings modal (Cmd+,) with General and AI & Runtime tabs:
- *   - General: active checkout Go package (in-memory) and Layer 3 ergonomics saved in preferences.json
- *   - AI & Runtime: strictly read-only Layer 1 AI Authentication card (${PLUGIN_DATA}/.env + Open .env + Refresh)
- *     and read-only Go WebAssembly toolchain status.
- * Layer 1 auth settings and secrets are never overridden or entered from the iframe.
+ * Single native <dialog closedby="any"> Settings modal (Cmd+,) with General, AI, and Compiler tabs:
+ *   - General: active workspace Go package and personal ergonomics
+ *   - AI: compact AI Authentication card with Configure AI support launcher
+ *   - Compiler: Go WebAssembly toolchain status
  */
 export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): void {
   const existing = document.getElementById('studio-settings-dialog') as HTMLDialogElement | null;
@@ -83,17 +115,9 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
   const wsName = workspaceBaseName(options.workspace);
   const env = options.envStatus;
-  const genAiMode = env?.genAiMode || 'Checking...';
-  const genAiBackend = env?.genAiBackend || 'Checking...';
-  const genAiSource = env?.genAiSource || 'None';
-  const genAiEnvPath = env?.genAiEnvPath || '~/.gemini/antigravity/plugin_data/agy-game-studio/.env';
-  const genAiOk = Boolean(env?.genAiConfigured);
-  const genAiDetail =
-    env?.genAiDetail ||
-    'Read-only Layer 1 credentials from ${PLUGIN_DATA}/.env (mode 0600) or process environment.';
-  const goToolchain = env?.goToolchain || 'Checking...';
-  const wasmReady = env?.wasmReady ?? false;
-  const prefsPathHint = options.preferencesPath || '${PLUGIN_DATA}/preferences.json';
+  const authSummary = formatBackendPill(options.appSettings, env);
+  const goToolchain = options.appSettings?.go_toolchain || env?.goToolchain || 'Checking...';
+  const wasmReady = options.appSettings?.wasm_ready ?? env?.wasmReady ?? false;
 
   const pkgChoices =
     options.packages && options.packages.length > 0
@@ -105,14 +129,17 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
   const dvrChoices = [10, 30, 60, 120];
   let currentDvr = options.dvrDurationSec;
   let currentTheme = options.theme;
-  let activeTab: 'general' | 'ai' = options.initialTab === 'ai' ? 'ai' : 'general';
-  let isReloadingMcp = false;
-  let isOpeningEnv = false;
+  let activeTab: 'general' | 'ai' | 'compiler' =
+    options.initialTab === 'ai'
+      ? 'ai'
+      : options.initialTab === 'compiler'
+        ? 'compiler'
+        : 'general';
 
   dialog.innerHTML = `
     <div class="dialog-header">
       <div class="dialog-title" id="studio-settings-title">
-        ${renderBrandLogoSvg(18, 'set')}
+        ${renderBrandLogoSvg(20, 'set')}
         <span>Game Studio Settings</span>
       </div>
       <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings">
@@ -122,13 +149,19 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
     <div class="settings-tabs-bar" role="tablist" aria-label="Settings sections">
       <button type="button" role="tab" id="tab-settings-general" class="settings-tab-btn" data-settings-tab="general" aria-selected="${String(activeTab === 'general')}" aria-controls="panel-settings-general">General</button>
-      <button type="button" role="tab" id="tab-settings-ai" class="settings-tab-btn" data-settings-tab="ai" aria-selected="${String(activeTab === 'ai')}" aria-controls="panel-settings-ai">AI &amp; Runtime</button>
+      <button type="button" role="tab" id="tab-settings-ai" class="settings-tab-btn" data-settings-tab="ai" aria-selected="${String(activeTab === 'ai')}" aria-controls="panel-settings-ai">AI</button>
+      <button type="button" role="tab" id="tab-settings-compiler" class="settings-tab-btn" data-settings-tab="compiler" aria-selected="${String(activeTab === 'compiler')}" aria-controls="panel-settings-compiler">Compiler</button>
     </div>
 
     <div class="dialog-body">
       <div id="panel-settings-general" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-general"${activeTab === 'general' ? '' : ' hidden'}>
-        <section class="settings-section" aria-label="Active checkout">
-          <div class="settings-section-title">Active Checkout (${escapeHtml(wsName)})</div>
+        <section class="settings-section" aria-label="Workspace">
+          <div class="settings-section-title">Workspace</div>
+
+          <div class="settings-row">
+            <span>Project</span>
+            <span class="env-status-value mono">${escapeHtml(wsName)}</span>
+          </div>
 
           <label class="settings-row">
             <span>Game package</span>
@@ -141,13 +174,12 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
                 .join('')}
             </select>
           </label>
-          <p class="env-status-hint">Applies only to this bound checkout in memory. Never saved across repositories.</p>
         </section>
 
         <hr class="settings-divider" />
 
-        <section class="settings-section" aria-label="Personal preferences">
-          <div class="settings-section-title">Preferences (preferences.json)</div>
+        <section class="settings-section" aria-label="Preferences">
+          <div class="settings-section-title">Preferences</div>
 
           <div class="settings-row">
             <span>Replay clip length</span>
@@ -174,53 +206,34 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
               <button type="button" class="seg-btn" data-theme-pref="dark" aria-pressed="${String(currentTheme === 'dark')}">Dark</button>
             </div>
           </div>
-          <p class="env-status-hint">Writes personal UI preferences to <span class="mono">${escapeHtml(prefsPathHint)}</span>.</p>
         </section>
       </div>
 
       <div id="panel-settings-ai" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-ai"${activeTab === 'ai' ? '' : ' hidden'}>
         <section class="settings-section" aria-label="AI authentication">
-          <div class="settings-section-title">AI Authentication (Read-Only)</div>
+          <div class="settings-section-title">AI Authentication</div>
           <div class="env-status-card" id="settings-ai-auth-card">
             <div class="env-status-row">
-              <span class="env-status-label">Status</span>
-              <span data-env-genai-pill class="env-status-pill ${genAiOk ? 'ok' : ''}">${escapeHtml(genAiMode)}</span>
+              <span class="env-status-label">Backend</span>
+              <span data-env-genai-pill class="env-status-pill ${authSummary.ok ? 'ok' : ''}">${escapeHtml(authSummary.label)}</span>
             </div>
-            <div class="env-status-row">
-              <span class="env-status-label">Active backend</span>
-              <span data-env-genai-backend class="env-status-value">${escapeHtml(genAiBackend)}</span>
-            </div>
-            <div class="env-status-row">
-              <span class="env-status-label">Resolved source</span>
-              <span data-env-genai-source class="env-status-value mono">${escapeHtml(genAiSource)}</span>
-            </div>
-            <div class="env-status-row env-status-row-stack">
-              <span class="env-status-label">.env file</span>
-              <span data-env-genai-path class="env-status-path mono">${escapeHtml(genAiEnvPath)}</span>
-            </div>
-            <p data-env-genai-detail class="env-status-hint">${escapeHtml(genAiDetail)}</p>
+            <p data-env-genai-detail class="env-status-hint"${authSummary.detail ? '' : ' hidden'}>${escapeHtml(authSummary.detail)}</p>
 
             <div class="settings-mcp-actions">
-              <button type="button" class="btn btn-sm btn-primary" id="btn-open-env">
-                ${ICONS.folder}
-                <span id="btn-open-env-label">Open .env</span>
-              </button>
-              <button type="button" class="btn btn-sm btn-outline" id="btn-mcp-reload">
-                ${ICONS.rebuild}
-                <span id="btn-mcp-reload-label">Refresh Status</span>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-configure-ai-support">
+                <span>Configure AI support</span>
               </button>
             </div>
           </div>
-          <p class="env-status-hint">Reads Layer 1 credentials from <span class="mono">.env</span> (mode 0600) with process environment overrides for CLI/CI. Never paste raw API keys into chat; ask chat to run <span class="mono">setup-ai</span> or edit <span class="mono">.env</span> directly.</p>
         </section>
+      </div>
 
-        <hr class="settings-divider" />
-
-        <section class="settings-section" aria-label="Go WebAssembly toolchain">
-          <div class="settings-section-title">Go Compiler (Read-Only)</div>
+      <div id="panel-settings-compiler" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-compiler"${activeTab === 'compiler' ? '' : ' hidden'}>
+        <section class="settings-section" aria-label="Go compiler">
+          <div class="settings-section-title">Go Compiler</div>
           <div class="env-status-card">
             <div class="env-status-row">
-              <span class="env-status-label">Go WebAssembly</span>
+              <span class="env-status-label">WebAssembly</span>
               <span data-env-go-pill class="env-status-pill ${wasmReady ? 'ok' : 'warn'}">${escapeHtml(goToolchain)}</span>
             </div>
           </div>
@@ -247,8 +260,9 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
   const tabButtons = dialog.querySelectorAll<HTMLButtonElement>('[data-settings-tab]');
   const generalPanel = dialog.querySelector('#panel-settings-general') as HTMLElement | null;
   const aiPanel = dialog.querySelector('#panel-settings-ai') as HTMLElement | null;
+  const compilerPanel = dialog.querySelector('#panel-settings-compiler') as HTMLElement | null;
 
-  const setActiveTab = (nextTab: 'general' | 'ai') => {
+  const setActiveTab = (nextTab: 'general' | 'ai' | 'compiler') => {
     activeTab = nextTab;
     tabButtons.forEach((btn) => {
       const isSelected = btn.dataset.settingsTab === activeTab;
@@ -256,41 +270,30 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     });
     if (generalPanel) generalPanel.hidden = activeTab !== 'general';
     if (aiPanel) aiPanel.hidden = activeTab !== 'ai';
+    if (compilerPanel) compilerPanel.hidden = activeTab !== 'compiler';
   };
 
   tabButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
-      const target = btn.dataset.settingsTab === 'ai' ? 'ai' : 'general';
+      const raw = btn.dataset.settingsTab;
+      const target = raw === 'ai' ? 'ai' : raw === 'compiler' ? 'compiler' : 'general';
       setActiveTab(target);
     });
   });
 
-  const openEnvBtn = dialog.querySelector('#btn-open-env') as HTMLButtonElement | null;
-  const reloadMcpBtn = dialog.querySelector('#btn-mcp-reload') as HTMLButtonElement | null;
-
   const updateEnvDom = (nextEnv?: EnvStatus) => {
     if (!nextEnv) return;
+    const summary = formatBackendPill(undefined, nextEnv);
     const genaiPill = dialog.querySelector('[data-env-genai-pill]') as HTMLElement | null;
-    const genaiBackend = dialog.querySelector('[data-env-genai-backend]') as HTMLElement | null;
-    const genaiSource = dialog.querySelector('[data-env-genai-source]') as HTMLElement | null;
-    const genaiPath = dialog.querySelector('[data-env-genai-path]') as HTMLElement | null;
     const genaiDetail = dialog.querySelector('[data-env-genai-detail]') as HTMLElement | null;
     const goPill = dialog.querySelector('[data-env-go-pill]') as HTMLElement | null;
     if (genaiPill) {
-      genaiPill.textContent = nextEnv.genAiMode || 'Not configured';
-      genaiPill.className = `env-status-pill ${nextEnv.genAiConfigured ? 'ok' : ''}`;
-    }
-    if (genaiBackend) {
-      genaiBackend.textContent = nextEnv.genAiBackend || 'Not configured';
-    }
-    if (genaiSource) {
-      genaiSource.textContent = nextEnv.genAiSource || 'None';
-    }
-    if (genaiPath && nextEnv.genAiEnvPath) {
-      genaiPath.textContent = nextEnv.genAiEnvPath;
+      genaiPill.textContent = summary.label;
+      genaiPill.className = `env-status-pill ${summary.ok ? 'ok' : ''}`;
     }
     if (genaiDetail) {
-      genaiDetail.textContent = nextEnv.genAiDetail || '';
+      genaiDetail.textContent = summary.detail;
+      genaiDetail.hidden = !summary.detail;
     }
     if (goPill) {
       goPill.textContent = nextEnv.goToolchain || 'Unknown';
@@ -308,15 +311,26 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
   // Fallback backdrop click dismissal for browsers without native closedby="any" support.
   if (!('closedBy' in HTMLDialogElement.prototype)) {
-    dialog.addEventListener('click', (e) => {
-      if (e.target === dialog) {
-        closeDialog();
-      }
+    dialog.addEventListener('click', (event) => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      const isDialogContent =
+        rect.top <= event.clientY &&
+        event.clientY <= rect.top + rect.height &&
+        rect.left <= event.clientX &&
+        event.clientX <= rect.left + rect.width;
+      if (isDialogContent) return;
+      closeDialog();
     });
   }
 
   dialog.querySelector('#btn-settings-close')?.addEventListener('click', closeDialog);
   dialog.querySelector('#btn-settings-done')?.addEventListener('click', closeDialog);
+
+  dialog.querySelector('#btn-configure-ai-support')?.addEventListener('click', () => {
+    closeDialog();
+    options.onOpenAuthSetup();
+  });
 
   const pkgSelect = dialog.querySelector('#settings-pkg-select') as HTMLSelectElement | null;
   pkgSelect?.addEventListener('change', async () => {
@@ -376,67 +390,6 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
         StudioNotifier.error('Failed to update theme', err?.message || String(err));
       }
     });
-  });
-
-  openEnvBtn?.addEventListener('click', async () => {
-    if (!options.onOpenEnvFile || isOpeningEnv) return;
-    isOpeningEnv = true;
-    openEnvBtn.disabled = true;
-    const labelEl = dialog.querySelector('#btn-open-env-label');
-    if (labelEl) labelEl.textContent = 'Opening...';
-    setStatus('Opening .env...');
-    try {
-      const res = await options.onOpenEnvFile();
-      if (res.openedInHost) {
-        setStatus(res.created ? 'Created & opened .env' : 'Opened .env');
-        StudioNotifier.info(
-          res.created
-            ? 'Created mode 0600 .env template and opened it in Antigravity.'
-            : 'Opened .env in Antigravity.',
-          2600
-        );
-      } else {
-        setStatus('Template ready');
-        StudioNotifier.info(
-          `Edit ${res.path} (mode 0600), then click Refresh Status.`,
-          4200
-        );
-      }
-    } catch (err: any) {
-      setStatus('Open failed');
-      StudioNotifier.error('Failed to open .env', err?.message || String(err));
-    } finally {
-      isOpeningEnv = false;
-      openEnvBtn.disabled = false;
-      if (labelEl) labelEl.textContent = 'Open .env';
-    }
-  });
-
-  reloadMcpBtn?.addEventListener('click', async () => {
-    if (!options.onReloadMcpServer || isReloadingMcp) return;
-    isReloadingMcp = true;
-    reloadMcpBtn.disabled = true;
-    const labelEl = dialog.querySelector('#btn-mcp-reload-label');
-    if (labelEl) labelEl.textContent = 'Refreshing...';
-    setStatus('Refreshing .env...');
-    try {
-      const fresh = await options.onReloadMcpServer();
-      updateEnvDom(fresh.envStatus);
-      setStatus('Status refreshed');
-      StudioNotifier.info(
-        fresh.envStatus?.genAiConfigured
-          ? `AI ready (${fresh.envStatus.genAiBackend}).`
-          : 'Refreshed Layer 1 credentials from .env.',
-        2400
-      );
-    } catch (err: any) {
-      setStatus('Refresh failed');
-      StudioNotifier.error('Failed to refresh credentials', err?.message || String(err));
-    } finally {
-      isReloadingMcp = false;
-      reloadMcpBtn.disabled = false;
-      if (labelEl) labelEl.textContent = 'Refresh Status';
-    }
   });
 
   dialog.showModal();

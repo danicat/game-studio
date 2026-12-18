@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "game-studio": {
-      "command": "env",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/bin/agy-game-studio-mcp",
+        "${PLUGIN_ROOT}/bin/launch.mjs",
         "--data-dir=${PLUGIN_DATA}"
       ],
       "tools": {

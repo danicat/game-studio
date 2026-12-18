@@ -15,10 +15,13 @@
 package playtest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -560,5 +563,56 @@ func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
 	}
 	if _, err := svc.ReloadState(); err == nil {
 		t.Fatalf("expected ReloadState to fail fast on corrupt JSON")
+	}
+}
+
+func TestSpriteImportHTTPStreamsToCanonicalCheckoutDir(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "import-data")
+	wsDir := filepath.Join(t.TempDir(), "game-checkout")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(Config{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	handler := svc.httpHandler()
+	pngStub := []byte("\x89PNG\r\n\x1a\nimport-bytes")
+	target := fmt.Sprintf("%s/playtest/sprite-import?workspace=%s&kind=image&character=paprika&filename=ref.png", svc.Origin(), url.QueryEscape(wsDir))
+
+	// Reject missing token
+	reqNoTok := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(pngStub))
+	recNoTok := httptest.NewRecorder()
+	handler.ServeHTTP(recNoTok, reqNoTok)
+	if recNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without X-Playtest-Token, got %d", recNoTok.Code)
+	}
+
+	// Stream valid PNG into <checkout>/assets/raw/paprika/paprika_reference_import.png
+	reqOK := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(pngStub))
+	reqOK.Header.Set("X-Playtest-Token", svc.Token())
+	reqOK.Header.Set("Content-Type", "image/png")
+	recOK := httptest.NewRecorder()
+	handler.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on sprite-import, got %d (%s)", recOK.Code, recOK.Body.String())
+	}
+	var out struct {
+		Path     string `json:"path"`
+		Filename string `json:"filename"`
+		URL      string `json:"url"`
+	}
+	if err := json.Unmarshal(recOK.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode sprite-import response: %v", err)
+	}
+	wantPath := filepath.Join(wsDir, "assets", "raw", "paprika", "paprika_reference_import.png")
+	if out.Path != wantPath || out.Filename != "paprika_reference_import.png" || !strings.Contains(out.URL, "/playtest/sprite-image") {
+		t.Fatalf("unexpected sprite-import output: %+v (want path %q)", out, wantPath)
+	}
+	diskBytes, err := os.ReadFile(wantPath)
+	if err != nil || !bytes.Equal(diskBytes, pngStub) {
+		t.Fatalf("imported bytes mismatch on disk: err=%v len=%d", err, len(diskBytes))
 	}
 }

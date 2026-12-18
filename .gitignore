@@ -33,7 +33,8 @@ venv/
 # Go, Node & WebAssembly build artifacts
 node_modules/
 *.wasm
-bin/
+bin/game-studio-mcp
+bin/game-studio-mcp.exe
 release-dist/
 coverage.out
 *.test

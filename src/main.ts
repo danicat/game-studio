@@ -22,13 +22,20 @@ import {
   type ConnectMcpAppHandlers,
 } from './utils/mcpApp.ts';
 import {
+  appGetSettings,
   fetchPlaytestSessionState,
   type OpenPlaytestPayload,
 } from './utils/api.ts';
 
 async function syncPlaytestSession(ui: PlaytestStudioUI): Promise<void> {
-  const state = await fetchPlaytestSessionState();
+  const [state, settings] = await Promise.all([
+    fetchPlaytestSessionState(),
+    appGetSettings().catch(() => null),
+  ]);
   ui.applyPlaytestState(state);
+  if (settings) {
+    ui.applyAppSettings(settings);
+  }
 }
 
 async function initGameStudio(): Promise<void> {
@@ -42,8 +49,9 @@ async function initGameStudio(): Promise<void> {
     const annotationBarEl = document.getElementById('annotation-bar');
     const viewportEl = document.getElementById('viewport-container');
     const bugBarEl = document.getElementById('bug-report-bar');
+    const authSetupHostEl = document.getElementById('auth-setup-host');
 
-    if (!appRootEl || !headerEl || !annotationBarEl || !viewportEl || !bugBarEl) {
+    if (!appRootEl || !headerEl || !annotationBarEl || !viewportEl || !bugBarEl || !authSetupHostEl) {
       throw new Error(
         'Required DOM containers not found for Game Studio. Missing: ' +
           [
@@ -52,6 +60,7 @@ async function initGameStudio(): Promise<void> {
             !annotationBarEl && '#annotation-bar',
             !viewportEl && '#viewport-container',
             !bugBarEl && '#bug-report-bar',
+            !authSetupHostEl && '#auth-setup-host',
           ]
             .filter(Boolean)
             .join(', ')
@@ -63,6 +72,7 @@ async function initGameStudio(): Promise<void> {
       annotationBarEl,
       viewportEl,
       bugBarEl,
+      authSetupHostEl,
     });
 
     const handlers: ConnectMcpAppHandlers = {

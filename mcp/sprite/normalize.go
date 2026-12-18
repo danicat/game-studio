@@ -22,7 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 )
 
 // NormalizeExtendedOptions extends NormalizeOptionsInput with optional core-band stabilization,

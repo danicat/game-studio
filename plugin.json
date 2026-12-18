@@ -1,12 +1,18 @@
 {
-  "name": "agy-game-studio",
+  "name": "game-studio",
   "displayName": "Game Studio",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "description": "Unified 2D game development plugin for Google Antigravity, Go, and Ebitengine bundling game-dev skills, a Go MCP server (open_playtest, image_generate with Nano Banana 3, sprite_animate with Gemini Omni 1.2 Flash, pixel_process, sprite_normalize, sprite_compile, music_generate, music_synthesize, sfx_synthesize), and the Game Studio WebAssembly Playtest and Sprite Studio MCP App.",
+  "author": {
+    "name": "Daniela Petruzalek",
+    "url": "https://danicat.dev"
+  },
+  "homepage": "https://github.com/danicat/game-studio",
+  "repository": "https://github.com/danicat/game-studio",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Set up AI credentials for Game Studio (Nano Banana 3, Gemini Omni 1.2, and Lyria)",
     "Design and build an Ebitengine 2D game in Go, then use open_playtest to run it in WebAssembly and capture a DVR MP4 video bug report",
-    "Generate Character Reference and Omni 1.2 motion sprites in Sprite Studio, or compose procedural .music/.sfx and Lyria audio for Go"
+    "Generate a Character Reference and Gemini Omni 1.2 motion sprites in Sprite Studio, then pack a Master Atlas for Go",
+    "Compose a multi-channel .music soundtrack and key-matched .sfx sound bank, or generate a studio track with Lyria 3"
   ]
 }

@@ -20,16 +20,37 @@ import {
   clearPlaytestContext,
   downloadPlaytestFile,
   getHostCapabilities,
-  openHostAuxFile,
   sendPlaytestMessage,
   type RequestOptions,
   type StudioThemePreference,
 } from './mcpApp.ts';
 
+export type AuthBackendId = 'gemini_enterprise' | 'gemini_api' | 'none';
+
+export interface AuthSettingsInfo {
+  configured: boolean;
+  backend: AuthBackendId;
+  source: string;
+  project: string;
+  location: string;
+  detail: string;
+}
+
+export interface AppSettingsOutput {
+  env_path: string;
+  env_exists: boolean;
+  auth: AuthSettingsInfo;
+  go_toolchain?: string;
+  wasm_ready?: boolean;
+}
+
 export interface EnvStatus {
   genAiMode: string;
   genAiBackend: string;
+  genAiBackendId?: AuthBackendId;
   genAiSource: string;
+  genAiProject?: string;
+  genAiLocation?: string;
   genAiEnvPath: string;
   genAiEnvExists: boolean;
   genAiConfigured: boolean;
@@ -64,6 +85,10 @@ export interface SpriteProjectListItem {
   filename: string;
   path: string;
   relPath: string;
+  style?: '2d-hd' | 'pixel-art';
+  actionCount?: number;
+  updatedAt?: string;
+  thumbnailUrl?: string;
 }
 
 export interface WorkspaceInfo {
@@ -211,15 +236,44 @@ function linkedWorktreeLine(explicitBranch?: string): string | null {
   return null;
 }
 
-export function formatConnectWorkspaceMessage(): string {
-  return [
-    '[Game Studio · Connect Workspace]',
-    'Open this conversation\'s active workspace in Game Studio by calling open_playtest with the active workspace path.',
-  ].join('\n');
+export interface PlaytestAwaitBindPayload extends OpenPlaytestPayload {
+  bound: boolean;
 }
 
-export async function requestBindWorkspaceFromAgent(): Promise<void> {
-  await sendPlaytestMessage(formatConnectWorkspaceMessage());
+export function generateBindToken(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  throw new Error('Secure Web Crypto API is unavailable for workspace bind token generation.');
+}
+
+export function formatConnectWorkspaceMessage(bindToken?: string): string {
+  const cleanToken = (bindToken || '').trim();
+  const instruction = cleanToken
+    ? `Open this conversation's active workspace in Game Studio by calling open_playtest with the active workspace path and bind_token "${cleanToken}".`
+    : "Open this conversation's active workspace in Game Studio by calling open_playtest with the active workspace path.";
+  return ['[Game Studio · Connect Workspace]', instruction].join('\n');
+}
+
+export async function requestBindWorkspaceFromAgent(bindToken?: string): Promise<void> {
+  await sendPlaytestMessage(formatConnectWorkspaceMessage(bindToken));
+}
+
+export async function awaitWorkspaceBind(
+  bindToken: string,
+  timeoutMs = 15000,
+  signal?: AbortSignal
+): Promise<PlaytestAwaitBindPayload> {
+  return await callPlaytestTool<PlaytestAwaitBindPayload>(
+    'playtest_await_bind',
+    { bind_token: bindToken, timeoutMs },
+    signal ? { signal } : undefined
+  );
 }
 
 export async function savePreferences(prefs: {
@@ -231,36 +285,28 @@ export async function savePreferences(prefs: {
   await callPlaytestTool('playtest_set_preferences', prefs);
 }
 
-export async function reloadMcpServer(): Promise<PlaytestStatePayload> {
+export async function appGetSettings(): Promise<AppSettingsOutput> {
+  return await callPlaytestTool<AppSettingsOutput>('app_get_settings', {});
+}
+
+export async function appConfigureEnterpriseAuth(params: {
+  project: string;
+  location?: string;
+}): Promise<AppSettingsOutput> {
+  return await callPlaytestTool<AppSettingsOutput>('app_configure_enterprise_auth', {
+    project: params.project.trim(),
+    location: (params.location || 'global').trim() || 'global',
+  });
+}
+
+export async function appRefreshAuth(
+  expectedBackend?: 'gemini_enterprise' | 'gemini_api'
+): Promise<AppSettingsOutput> {
   const args: Record<string, unknown> = {};
-  const ws = getWorkspacePath().trim();
-  if (ws) args.workspace = ws;
-  const state = await callPlaytestTool<PlaytestStatePayload>('playtest_reload_mcp', args);
-  if (typeof state.captureUploadUrl === 'string' && typeof state.uploadToken === 'string') {
-    setCaptureUploadConfig(state.captureUploadUrl, state.uploadToken);
+  if (expectedBackend) {
+    args.expected_backend = expectedBackend;
   }
-  return state;
-}
-
-export interface OpenEnvFileResult {
-  path: string;
-  fileUri: string;
-  created: boolean;
-  openedInHost: boolean;
-}
-
-export async function openPluginEnvFile(): Promise<OpenEnvFileResult> {
-  const res = await callPlaytestTool<{ path: string; fileUri: string; created: boolean }>(
-    'playtest_open_env',
-    {}
-  );
-  const openedInHost = res.fileUri ? await openHostAuxFile(res.fileUri) : false;
-  return {
-    path: res.path || '',
-    fileUri: res.fileUri || '',
-    created: Boolean(res.created),
-    openedInHost,
-  };
+  return await callPlaytestTool<AppSettingsOutput>('app_refresh_auth', args);
 }
 
 export async function clearAttachedChatContext(): Promise<void> {
@@ -731,6 +777,39 @@ export interface GaitQCReport {
   clipFrames: number;
   emptyFrames: number;
   issues: string[];
+}
+
+export async function uploadSpriteImportFile(params: {
+  file: File;
+  kind: 'image' | 'video';
+  workspace: string;
+  characterName: string;
+  action?: string;
+}): Promise<{ path: string; filename: string; url: string }> {
+  const cfg = await resolveCaptureUploadConfig();
+  const origin = new URL(cfg.url).origin;
+  const endpoint = new URL('/playtest/sprite-import', origin);
+  endpoint.searchParams.set('workspace', params.workspace);
+  endpoint.searchParams.set('kind', params.kind);
+  endpoint.searchParams.set('character', params.characterName || 'hero');
+  if (params.action) {
+    endpoint.searchParams.set('action', params.action);
+  }
+  endpoint.searchParams.set('filename', params.file.name || (params.kind === 'image' ? 'import.png' : 'import.mp4'));
+
+  const res = await fetch(endpoint.toString(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': params.file.type || 'application/octet-stream',
+      'X-Playtest-Token': cfg.token,
+    },
+    body: params.file,
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string })?.error || `Sprite import failed (HTTP ${res.status}).`);
+  }
+  return body as { path: string; filename: string; url: string };
 }
 
 export async function loadSpriteSheet(path: string): Promise<SpriteSheetData> {

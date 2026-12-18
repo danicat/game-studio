@@ -120,6 +120,11 @@ function formatConsoleArgs(args: unknown[]): string {
 }
 
 function bootRunner(): void {
+  // Keep runner document surface transparent so the parent Cat-Verse artboard frame
+  // sets the theme-matched backdrop and Light Mode never flashes a dark slab.
+  document.documentElement.style.background = 'transparent';
+  document.body.style.background = 'transparent';
+
   const cfgEl = document.getElementById('playtest-runner-config');
   if (!cfgEl?.textContent) {
     throw new Error('Missing #playtest-runner-config bootstrap element.');

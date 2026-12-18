@@ -29,7 +29,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 )
 
 const runnerCSPHeader = "default-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self';"
@@ -45,6 +45,7 @@ func (s *Service) httpHandler() http.Handler {
 	mux.HandleFunc("/playtest/wasm", s.handleWasmBinary)
 	mux.HandleFunc("/playtest/captures", s.handleCaptureUpload)
 	mux.HandleFunc("/playtest/sprite-image", s.handleSpriteImage)
+	mux.HandleFunc("/playtest/sprite-import", s.handleSpriteImport)
 	mux.HandleFunc("/playtest/ref-template", s.handleRefTemplate)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.isAllowedLoopbackHost(r.Host) {
@@ -166,6 +167,127 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ct)
 	http.ServeContent(w, r, filepath.Base(safePath), time.Time{}, bytes.NewReader(raw))
+}
+
+// handleSpriteImport streams an imported reference image or motion video directly from the browser
+// file picker (<input type="file"> or drag-and-drop) into <checkout>/assets/raw/<character>/ with
+// zero osascript subprocess lag.
+func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
+	setCaptureCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
+	if !s.hasValidToken(provided) {
+		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid sprite import token")
+		return
+	}
+	q := r.URL.Query()
+	rawWS := strings.TrimSpace(q.Get("workspace"))
+	if rawWS == "" {
+		writeJSONError(w, http.StatusBadRequest, "Missing workspace query parameter")
+		return
+	}
+	safeWS, err := pathjail.ValidatePath(rawWS, "")
+	if err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(q.Get("kind")))
+	rawName := strings.TrimSpace(q.Get("filename"))
+	ext := strings.ToLower(filepath.Ext(rawName))
+	var maxBytes int64
+	switch kind {
+	case "image":
+		switch ext {
+		case ".png", ".jpg", ".jpeg", ".webp":
+		default:
+			writeJSONError(w, http.StatusBadRequest, "Unsupported image extension (expected .png, .jpg, .jpeg, or .webp)")
+			return
+		}
+		maxBytes = 32 * 1024 * 1024
+	case "video":
+		switch ext {
+		case ".mp4", ".mov", ".m4v", ".webm":
+		default:
+			writeJSONError(w, http.StatusBadRequest, "Unsupported video extension (expected .mp4, .mov, .m4v, or .webm)")
+			return
+		}
+		maxBytes = 128 * 1024 * 1024
+	default:
+		writeJSONError(w, http.StatusBadRequest, "Invalid import kind (expected image or video)")
+		return
+	}
+
+	charSlug := SanitizeCharacterSlug(q.Get("character"), "hero")
+	dstDir := filepath.Join(safeWS, "assets", "raw", charSlug)
+	var dstName string
+	if kind == "image" {
+		dstName = fmt.Sprintf("%s_reference_import%s", charSlug, ext)
+	} else {
+		actionSlug := SanitizeCharacterSlug(q.Get("action"), "idle")
+		dstName = fmt.Sprintf("%s_%s_video%s", charSlug, actionSlug, ext)
+	}
+	dstPath := filepath.Join(dstDir, dstName)
+	safeDst, err := pathjail.ValidatePath(dstPath, safeWS)
+	if err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
+
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("read import payload: %v", err))
+		return
+	}
+	if int64(len(data)) > maxBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Imported file exceeds %d MiB limit", maxBytes/(1024*1024)))
+		return
+	}
+	if len(data) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "Empty import payload")
+		return
+	}
+
+	if err := os.MkdirAll(filepath.Dir(safeDst), 0o755); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create asset dir: %v", err))
+		return
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(safeDst), ".sprite-import-*.tmp")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create temp file: %v", err))
+		return
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("write temp file: %v", err))
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("close temp file: %v", err))
+		return
+	}
+	if err := os.Rename(tmpPath, safeDst); err != nil {
+		_ = os.Remove(tmpPath)
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("commit imported file: %v", err))
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"path":     safeDst,
+		"filename": filepath.Base(safeDst),
+		"url":      s.SpriteImageURL(safeDst),
+	})
 }
 
 func setCaptureCORSHeaders(w http.ResponseWriter) {

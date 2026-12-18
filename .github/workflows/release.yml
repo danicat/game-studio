@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 Daniela Petruzalek
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -50,8 +50,10 @@ jobs:
       - name: Build MCP App UI & local binary
         run: npm run build:mcp
 
-      - name: Run frontend tests
-        run: npm test
+      - name: Run frontend and launcher tests
+        run: |
+          npm test
+          node --test bin/launch.test.mjs
 
       - name: Run Go vet & tests
         run: cd mcp && go vet ./... && go test ./...

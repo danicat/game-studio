@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 Daniela Petruzalek
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@
 
 version: 2
 
-project_name: agy-game-studio
+project_name: game-studio
 dist: release-dist
 
 before:
@@ -25,7 +25,7 @@ builds:
   - id: mcp-darwin-arm64
     dir: mcp
     main: .
-    binary: bin/agy-game-studio-mcp
+    binary: bin/game-studio-mcp
     goos:
       - darwin
     goarch:
@@ -41,7 +41,7 @@ builds:
   - id: mcp-darwin-amd64
     dir: mcp
     main: .
-    binary: bin/agy-game-studio-mcp
+    binary: bin/game-studio-mcp
     goos:
       - darwin
     goarch:
@@ -57,7 +57,7 @@ builds:
   - id: mcp-other
     dir: mcp
     main: .
-    binary: bin/agy-game-studio-mcp
+    binary: bin/game-studio-mcp
     goos:
       - linux
       - windows
@@ -84,7 +84,14 @@ archives:
       - src: LICENSE
       - src: README.md
       - src: assets/logo.svg
+      - src: bin/launch.mjs
+      - src: rules/**/*
       - src: skills/**/*
+
+  - id: raw-binaries
+    formats:
+      - binary
+    name_template: "game-studio-mcp-{{ .Os }}-{{ .Arch }}"
 
 checksum:
   name_template: "checksums.txt"
@@ -100,5 +107,5 @@ changelog:
 release:
   github:
     owner: danicat
-    name: agy-game-studio
+    name: game-studio
   prerelease: auto

@@ -21,7 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 )
 
 // TrackMetadata describes a single polyphonic track in an SFX Score for the Sound Studio UI.

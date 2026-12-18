@@ -33,7 +33,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 	xdraw "golang.org/x/image/draw"
 )
 
@@ -1005,7 +1005,7 @@ func ExportPNGSheet(pngPath, jsonPath string, cs *CompiledSprite) error {
 		manifest := AsepriteSheetJSON{
 			Frames: entries,
 			Meta: AsepriteMetaJSON{
-				App:         "agy-game-studio/sprite-design",
+				App:         "game-studio/sprite-design",
 				Version:     "1.0",
 				Image:       filepath.Base(pngPath),
 				Format:      "RGBA8888",

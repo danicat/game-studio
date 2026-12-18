@@ -25,8 +25,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
-	"github.com/danicat/agy-game-studio/mcp/playtest"
+	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/playtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -587,64 +587,102 @@ var (
 	pickSaveFileFn = playtest.PickSaveFile
 )
 
-// SpriteProjectListItem describes one .spriteproj.json discovered strictly inside the active workspace.
+// SpriteProjectListItem describes one .spriteproj.json discovered strictly inside the active checkout.
 type SpriteProjectListItem struct {
 	CharacterName string `json:"characterName"`
 	Filename      string `json:"filename"`
 	Path          string `json:"path"`
 	RelPath       string `json:"relPath"`
+	Style         string `json:"style,omitempty"`
+	ActionCount   int    `json:"actionCount"`
+	UpdatedAt     string `json:"updatedAt,omitempty"`
+	ThumbnailURL  string `json:"thumbnailUrl,omitempty"`
 }
 
-// DiscoverWorkspaceSpriteProjects finds .spriteproj.json files inside workspace's root and assets/raw/<char>/ folders.
-func DiscoverWorkspaceSpriteProjects(workspace string) []SpriteProjectListItem {
+// DiscoverWorkspaceSpriteProjects lists canonical sprite projects strictly at
+// <checkout>/assets/raw/<character>/*.spriteproj.json (zero recursive tree scanning).
+func DiscoverWorkspaceSpriteProjects(svc *playtest.Service, workspace string) []SpriteProjectListItem {
 	ws := strings.TrimSpace(workspace)
 	if ws == "" {
 		return nil
 	}
-	seen := make(map[string]struct{})
-	var items []SpriteProjectListItem
-	addFile := func(fullPath string) {
-		clean := filepath.Clean(fullPath)
-		if _, dup := seen[clean]; dup || !existingFilePath(clean) {
-			return
-		}
-		seen[clean] = struct{}{}
-		raw, err := os.ReadFile(clean)
-		if err != nil {
-			return
-		}
-		var doc struct {
-			Version       int    `json:"version"`
-			CharacterName string `json:"characterName"`
-		}
-		if json.Unmarshal(raw, &doc) != nil || doc.Version <= 0 || strings.TrimSpace(doc.CharacterName) == "" {
-			return
-		}
-		rel := relativizeProjectPath(ws, clean)
-		items = append(items, SpriteProjectListItem{
-			CharacterName: playtest.SanitizeCharacterSlug(doc.CharacterName, strings.TrimSuffix(filepath.Base(clean), ".spriteproj.json")),
-			Filename:      filepath.Base(clean),
-			Path:          clean,
-			RelPath:       rel,
-		})
+	cleanWS := filepath.Clean(ws)
+	rawRoot := filepath.Join(cleanWS, "assets", "raw")
+	entries, err := os.ReadDir(rawRoot)
+	if err != nil {
+		return nil
 	}
 
-	if matches, err := filepath.Glob(filepath.Join(ws, "*.spriteproj.json")); err == nil {
-		for _, m := range matches {
-			addFile(m)
+	var items []SpriteProjectListItem
+	seen := make(map[string]struct{})
+	for _, dirEntry := range entries {
+		if !dirEntry.IsDir() || strings.HasPrefix(dirEntry.Name(), ".") {
+			continue
+		}
+		charDir := filepath.Join(rawRoot, dirEntry.Name())
+		subEntries, subErr := os.ReadDir(charDir)
+		if subErr != nil {
+			continue
+		}
+		for _, f := range subEntries {
+			if f.IsDir() || !strings.HasSuffix(strings.ToLower(f.Name()), ".spriteproj.json") {
+				continue
+			}
+			clean := filepath.Clean(filepath.Join(charDir, f.Name()))
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			raw, readErr := os.ReadFile(clean)
+			if readErr != nil {
+				continue
+			}
+			var doc SpriteProjectFile
+			if json.Unmarshal(raw, &doc) != nil || doc.Version <= 0 || strings.TrimSpace(doc.CharacterName) == "" {
+				continue
+			}
+			thumbCandidates := []string{doc.RefPath, doc.AtlasPngPath}
+			for _, a := range doc.Actions {
+				thumbCandidates = append(thumbCandidates, a.SpritePngPath, a.ChromaPngPath)
+			}
+			thumbURL := ""
+			if svc != nil {
+				for _, cand := range thumbCandidates {
+					resolved := resolveProjectAssetPath(cleanWS, charDir, doc.WorkspaceRoot, cand)
+					if existingFilePath(resolved) {
+						thumbURL = svc.SpriteImageURL(resolved)
+						break
+					}
+				}
+			}
+			updatedAt := strings.TrimSpace(doc.SavedAt)
+			if updatedAt == "" {
+				if info, statErr := f.Info(); statErr == nil {
+					updatedAt = info.ModTime().UTC().Format(time.RFC3339)
+				}
+			}
+			style := strings.TrimSpace(doc.Style)
+			if style != "pixel-art" {
+				style = "2d-hd"
+			}
+			rel := relativizeProjectPath(cleanWS, clean)
+			items = append(items, SpriteProjectListItem{
+				CharacterName: playtest.SanitizeCharacterSlug(doc.CharacterName, strings.TrimSuffix(f.Name(), ".spriteproj.json")),
+				Filename:      f.Name(),
+				Path:          clean,
+				RelPath:       rel,
+				Style:         style,
+				ActionCount:   len(doc.Actions),
+				UpdatedAt:     updatedAt,
+				ThumbnailURL:  thumbURL,
+			})
 		}
 	}
-	if matches, err := filepath.Glob(filepath.Join(ws, "assets", "raw", "*.spriteproj.json")); err == nil {
-		for _, m := range matches {
-			addFile(m)
-		}
-	}
-	if matches, err := filepath.Glob(filepath.Join(ws, "assets", "raw", "*", "*.spriteproj.json")); err == nil {
-		for _, m := range matches {
-			addFile(m)
-		}
-	}
+
 	sort.Slice(items, func(i, j int) bool {
+		if items[i].UpdatedAt != items[j].UpdatedAt {
+			return items[i].UpdatedAt > items[j].UpdatedAt
+		}
 		return items[i].RelPath < items[j].RelPath
 	})
 	return items
@@ -670,7 +708,7 @@ func makePlaytestResolveWorkspaceHandler(svc *playtest.Service) mcp.ToolHandlerF
 		}
 		return nil, PlaytestResolveWorkspaceOutput{
 			Info:           info,
-			SpriteProjects: DiscoverWorkspaceSpriteProjects(info.Workspace),
+			SpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
 		}, nil
 	}
 }

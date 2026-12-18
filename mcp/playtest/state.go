@@ -60,12 +60,15 @@ func NormalizeTheme(theme string) string {
 	}
 }
 
-// EnvStatus summarizes read-only Layer 1 credential and Go toolchain status for the Settings AI Authentication card.
+// EnvStatus summarizes read-only credential and Go toolchain status for the Settings AI Authentication card.
 // Secret values (such as API keys) are never populated or returned.
 type EnvStatus struct {
 	GenAIMode       string `json:"genAiMode"`
 	GenAIBackend    string `json:"genAiBackend"`
+	GenAIBackendID  string `json:"genAiBackendId"`
 	GenAISource     string `json:"genAiSource"`
+	GenAIProject    string `json:"genAiProject"`
+	GenAILocation   string `json:"genAiLocation"`
 	GenAIEnvPath    string `json:"genAiEnvPath"`
 	GenAIEnvExists  bool   `json:"genAiEnvExists"`
 	GenAIConfigured bool   `json:"genAiConfigured"`

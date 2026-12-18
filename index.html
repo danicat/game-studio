@@ -23,24 +23,27 @@
   <link
     rel="icon"
     type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236366f1' stroke-width='2'%3E%3Crect x='2' y='6' width='20' height='12' rx='3'/%3E%3Cpath d='M6 12h4m-2-2v4'/%3E%3Ccircle cx='15' cy='11' r='1' fill='%236366f1'/%3E%3Ccircle cx='17' cy='13' r='1' fill='%236366f1'/%3E%3C/svg%3E"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23C7D2FE' stroke='%234A355E' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.5' y='6.5' width='19' height='11' rx='4'/%3E%3Cpath d='M6.5 12h4m-2-2v4' fill='none'/%3E%3Ccircle cx='15.5' cy='11' r='1.1' fill='%23FDA4AF' stroke='none'/%3E%3Ccircle cx='17.5' cy='13' r='1.1' fill='%2386EFAC' stroke='none'/%3E%3C/svg%3E"
   />
 </head>
 <body class="studio-container">
   <div id="app">
     <div id="app-root">
-      <!-- Zone 1: Top Header Bar (40px single row) -->
+      <!-- Zone 1: Top Header Bar -->
       <header id="header-bar" class="zone-top"></header>
 
-      <!-- Zone 2: Progressive DVR & Annotation Strip (34px, hidden during live gameplay) -->
+      <!-- Zone 2: Contextual Workbench Strip -->
       <div id="annotation-bar" class="zone-strip hidden"></div>
 
-      <!-- Zone 3: Unoccluded 60 FPS Game & QA Stage -->
-      <main id="viewport-container" class="zone-stage"></main>
+      <!-- Zone 3: Playtest & Sprite Studio Stage -->
+      <main id="viewport-container" class="zone-stage studio-stage-mat"></main>
 
-      <!-- Zone 4: Unified Bottom Agent Dock -->
+      <!-- Zone 4: Bottom Agent Dock -->
       <footer id="bug-report-bar" class="zone-dock"></footer>
     </div>
+
+    <!-- Unified 2-tab Configure AI support gate -->
+    <div id="auth-setup-host" class="auth-setup-host hidden"></div>
   </div>
 
   <!-- Single-layer perpendicular floating tooltip -->

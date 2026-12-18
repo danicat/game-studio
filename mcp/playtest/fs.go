@@ -23,7 +23,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 )
 
 // WorkspaceInfo summarizes a resolved Go workspace, runnable packages, and git worktree context.

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # ==============================================================================
-# Antigravity 2D Game Studio (agy-game-studio): Environment Doctor Script
+# Antigravity 2D Game Studio (game-studio): Environment Doctor Script
 # Validates required toolchain, WASM runtime assets, and optional tooling.
 # ==============================================================================
 
@@ -74,7 +74,7 @@ record_row() {
 }
 
 echo -e "${BLUE}${BOLD}==================================================================================${NC}"
-echo -e "${BLUE}${BOLD}        Antigravity 2D Game Studio (agy-game-studio): Environment Doctor        ${NC}"
+echo -e "${BLUE}${BOLD}        Antigravity 2D Game Studio (game-studio): Environment Doctor        ${NC}"
 echo -e "${BLUE}${BOLD}==================================================================================${NC}"
 echo ""
 printf "┌────────────────────────┬────────┬──────────────────────────────────────────────┐\n"

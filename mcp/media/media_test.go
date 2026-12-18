@@ -1040,4 +1040,162 @@ func TestResolveRuntimeAuthFromPluginDataEnvFile(t *testing.T) {
 	if !resVertex.useEnterprise || resVertex.project != "envfile-gcp-proj" || resVertex.location != "us-west1" || resVertex.source != envPath {
 		t.Fatalf("expected .env Vertex AI config, got %+v", resVertex)
 	}
+	stVertex := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if stVertex.BackendID != "gemini_enterprise" || stVertex.Project != "envfile-gcp-proj" || stVertex.Location != "us-west1" {
+		t.Fatalf("expected BackendID/Project/Location populated on enterprise status, got %+v", stVertex)
+	}
+}
+
+func TestReloadDotEnvWriteEnterpriseUpsertSecretAndRedact(t *testing.T) {
+	ctx := context.Background()
+	clearAuthEnv(t)
+	envPath := EnvFilePath(t.TempDir())
+
+	// 1. Unconfigured detail and remediation message never leak old meta-commentary or removed flows.
+	stUnconf := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if stUnconf.BackendID != "none" || stUnconf.Configured {
+		t.Fatalf("expected BackendID=none when unconfigured, got %+v", stUnconf)
+	}
+	for _, forbidden := range []string{"Open .env", "setup-ai", "Layer 1", "mode 0600"} {
+		if strings.Contains(stUnconf.Detail, forbidden) {
+			t.Fatalf("unconfigured Detail must not contain %q: %q", forbidden, stUnconf.Detail)
+		}
+		if strings.Contains(authRemediationMessage, forbidden) {
+			t.Fatalf("authRemediationMessage must not contain %q: %q", forbidden, authRemediationMessage)
+		}
+	}
+
+	// 2. UpsertEnvSecret writes mode 0600 and auto-upserts GOOGLE_GENAI_USE_ENTERPRISE="false" for GEMINI_API_KEY.
+	if err := os.WriteFile(envPath, []byte("# keep comment\nCUSTOM_FLAG=\"keep\"\nGOOGLE_GENAI_USE_ENTERPRISE=\"true\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertEnvSecret(envPath, "GEMINI_API_KEY", "AIzaSyTestSecretKey123456"); err != nil {
+		t.Fatalf("UpsertEnvSecret failed: %v", err)
+	}
+	info, err := os.Stat(envPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected mode 0600 after UpsertEnvSecret, got err=%v mode=%v", err, info.Mode().Perm())
+	}
+	vals, exists, err := ParseEnvFile(envPath)
+	if err != nil || !exists {
+		t.Fatalf("ParseEnvFile failed: exists=%v err=%v", exists, err)
+	}
+	if vals["GEMINI_API_KEY"] != "AIzaSyTestSecretKey123456" || vals["GOOGLE_GENAI_USE_ENTERPRISE"] != "false" || vals["CUSTOM_FLAG"] != "keep" {
+		t.Fatalf("unexpected parsed .env after UpsertEnvSecret: %+v", vals)
+	}
+
+	// Validation errors on invalid key / blank / newline values.
+	if err := UpsertEnvSecret(envPath, "bad-key", "val"); err == nil {
+		t.Fatal("expected invalid env key to fail")
+	}
+	if err := UpsertEnvSecret(envPath, "GEMINI_API_KEY", "   "); err == nil {
+		t.Fatal("expected blank secret to fail")
+	}
+	if err := UpsertEnvSecret(envPath, "GEMINI_API_KEY", "line1\nline2"); err == nil {
+		t.Fatal("expected multiline secret to fail")
+	}
+
+	// 3. ReloadDotEnv populates process env from .env and preserves file source attribution.
+	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "true")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "stale-proj")
+	if err := ReloadDotEnv(envPath); err != nil {
+		t.Fatalf("ReloadDotEnv failed: %v", err)
+	}
+	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "" || os.Getenv("GEMINI_API_KEY") != "AIzaSyTestSecretKey123456" || os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE") != "false" {
+		t.Fatalf("ReloadDotEnv did not reset managed vars cleanly: proj=%q ent=%q", os.Getenv("GOOGLE_CLOUD_PROJECT"), os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE"))
+	}
+	stAPI := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if !stAPI.Configured || stAPI.BackendID != "gemini_api" || stAPI.Source != envPath {
+		t.Fatalf("expected gemini_api from %q after ReloadDotEnv, got %+v", envPath, stAPI)
+	}
+
+	// 4. WriteEnterpriseEnv replaces all managed auth keys, defaults location to global, and preserves unrelated vars.
+	if err := WriteEnterpriseEnv(envPath, "my-vertex-project", ""); err != nil {
+		t.Fatalf("WriteEnterpriseEnv failed: %v", err)
+	}
+	info, err = os.Stat(envPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected mode 0600 after WriteEnterpriseEnv, got err=%v mode=%v", err, info.Mode().Perm())
+	}
+	vals, _, err = ParseEnvFile(envPath)
+	if err != nil {
+		t.Fatalf("ParseEnvFile after WriteEnterpriseEnv: %v", err)
+	}
+	if vals["GOOGLE_GENAI_USE_ENTERPRISE"] != "true" ||
+		vals["GOOGLE_CLOUD_PROJECT"] != "my-vertex-project" ||
+		vals["GOOGLE_CLOUD_LOCATION"] != "global" ||
+		vals["GEMINI_API_KEY"] != "" ||
+		vals["CUSTOM_FLAG"] != "keep" {
+		t.Fatalf("unexpected parsed .env after WriteEnterpriseEnv: %+v", vals)
+	}
+	if err := WriteEnterpriseEnv(envPath, "   ", "global"); err == nil {
+		t.Fatal("expected empty project to fail WriteEnterpriseEnv")
+	}
+
+	// 5. ReloadDotEnv on missing .env leaves managed auth vars cleared and returns nil.
+	if err := ReloadDotEnv(envPath); err != nil {
+		t.Fatalf("ReloadDotEnv enterprise failed: %v", err)
+	}
+	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "my-vertex-project" || os.Getenv("GEMINI_API_KEY") != "" {
+		t.Fatalf("expected enterprise env after ReloadDotEnv")
+	}
+	if err := os.Remove(envPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReloadDotEnv(envPath); err != nil {
+		t.Fatalf("ReloadDotEnv on missing .env must return nil, got %v", err)
+	}
+	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "" || os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE") != "" {
+		t.Fatalf("ReloadDotEnv on missing .env must keep managed vars cleared")
+	}
+
+	// 6. RedactSecrets masks extraSecrets, active env keys, and AIza... tokens.
+	t.Setenv("GEMINI_API_KEY", "custom-active-env-secret")
+	redacted := RedactSecrets("err with custom-active-env-secret and extra-secret-xyz and AIzaSyAbCdEfGhIjKlMnOpQr", "extra-secret-xyz")
+	if strings.Contains(redacted, "custom-active-env-secret") || strings.Contains(redacted, "extra-secret-xyz") || strings.Contains(redacted, "AIzaSy") {
+		t.Fatalf("RedactSecrets leaked secret: %q", redacted)
+	}
+	if strings.Count(redacted, "[REDACTED]") != 3 {
+		t.Fatalf("expected 3 redactions, got %q", redacted)
+	}
+}
+
+func TestProbeAuthSuccessAndRedactedFailure(t *testing.T) {
+	ctx := context.Background()
+	clearAuthEnv(t)
+
+	// 1. Live HTTP 200 Models.List succeeds.
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash"}]}`))
+	}))
+	defer okSrv.Close()
+
+	t.Setenv("GEMINI_API_KEY", "AIzaSyProbeSuccessKey987654")
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", okSrv.URL)
+	if err := ProbeAuth(ctx, AuthOptions{}); err != nil {
+		t.Fatalf("expected ProbeAuth to succeed against mock ListModels server, got %v", err)
+	}
+
+	// 2. HTTP 401 failure redacts echoed API key from error message.
+	const leakedKey = "AIzaSyProbeFailureSecret999999"
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":401,"message":"API key invalid: ` + leakedKey + `"}}`))
+	}))
+	defer errSrv.Close()
+
+	t.Setenv("GEMINI_API_KEY", leakedKey)
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", errSrv.URL)
+	err := ProbeAuth(ctx, AuthOptions{})
+	if err == nil {
+		t.Fatal("expected ProbeAuth to fail on 401")
+	}
+	if strings.Contains(err.Error(), leakedKey) || strings.Contains(err.Error(), "AIzaSy") {
+		t.Fatalf("ProbeAuth error leaked API key: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in ProbeAuth error, got: %v", err)
+	}
 }

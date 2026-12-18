@@ -23,8 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/media"
-	"github.com/danicat/agy-game-studio/mcp/playtest"
+	"github.com/danicat/game-studio/mcp/playtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -33,31 +32,37 @@ func defaultPluginDataDir() string {
 	if err != nil || strings.TrimSpace(home) == "" {
 		return ""
 	}
-	return filepath.Join(home, ".gemini", "antigravity", "plugin_data", "agy-game-studio")
+	return filepath.Join(home, ".gemini", "antigravity", "plugin_data", "game-studio")
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "setup" {
+		if len(os.Args) >= 3 && os.Args[2] == "auth" {
+			os.Exit(runSetupAuth(os.Args[3:]))
+		}
+		if len(os.Args) == 2 || os.Args[2] == "-h" || os.Args[2] == "--help" || os.Args[2] == "help" {
+			printSetupUsage(os.Stdout)
+			os.Exit(0)
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "unknown setup subcommand %q\n\n", os.Args[2])
+		printSetupUsage(os.Stderr)
+		os.Exit(2)
+	}
+
 	dataDir := flag.String("data-dir", "", "Persistent plugin data directory for Playtest preferences, .env, WASM cache, and captures")
-	setupCheck := flag.Bool("setup-check", false, "Print secret-free Layer 1 AI credential and Go toolchain status and exit")
+	setupCheck := flag.Bool("setup-check", false, "Print secret-free AI credential and Go toolchain status and exit")
 	flag.Parse()
 
 	resolvedDataDir := strings.TrimSpace(*dataDir)
+	if resolvedDataDir == "" {
+		resolvedDataDir = strings.TrimSpace(os.Getenv("PLUGIN_DATA"))
+	}
 	if resolvedDataDir == "" {
 		resolvedDataDir = defaultPluginDataDir()
 	}
 
 	if *setupCheck {
-		st := inspectEnvStatus(context.Background(), media.EnvFilePath(resolvedDataDir))
-		fmt.Printf("AI Backend:   %s\n", st.GenAIBackend)
-		fmt.Printf("Status:       %s\n", st.GenAIMode)
-		fmt.Printf("Source:       %s\n", st.GenAISource)
-		fmt.Printf("Env File:     %s (exists: %v)\n", st.GenAIEnvPath, st.GenAIEnvExists)
-		fmt.Printf("Detail:       %s\n", st.GenAIDetail)
-		fmt.Printf("Go Compiler:  %s (wasm ready: %v)\n", st.GoToolchain, st.WasmReady)
-		if !st.GenAIConfigured {
-			os.Exit(1)
-		}
-		return
+		os.Exit(runSetupAuth([]string{"--data-dir", resolvedDataDir, "--check"}))
 	}
 
 	playtestSvc, err := playtest.NewService(playtest.Config{

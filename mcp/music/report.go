@@ -24,7 +24,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 )
 
 // TrackMetadata describes a single polyphonic track in a Score for the Sound Studio UI.

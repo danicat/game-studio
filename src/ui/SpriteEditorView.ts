@@ -5,7 +5,7 @@
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ *     https://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -26,10 +26,9 @@ import {
   loadSpriteSheet,
   maskEditSpriteFrame,
   packSpriteMasterAtlas,
-  pickNativeFile,
-  pickNativeSaveFile,
   runPixelProcess,
   saveSpriteProject,
+  uploadSpriteImportFile,
   type GaitQCReport,
   type PixelDitherMode,
   type SpriteExportFormat,
@@ -57,18 +56,18 @@ export interface SpriteStudioContextSummary {
   tags: string[];
 }
 
-type PreviewBackdrop = 'checker' | 'dark' | 'light' | 'green';
+type PreviewBackdrop = 'auto' | 'light' | 'dark' | 'checker';
+type StageView = 'ref' | 'action' | 'master';
+type ActionLayer = 'sprite' | 'chroma' | 'video';
 
 interface ActionEntry {
   name: string;
   prompt: string;
   framesCount: number;
   fps: number;
-  // Step 2a: Video reference (Omni 1.2 generated or imported from disk)
   videoPath?: string;
   videoUrl?: string;
   videoFilename?: string;
-  // Step 2b: Extracted Layer 2 chroma sheet + Layer 3 transparent animated sprite
   chromaPngPath?: string;
   chromaImageUrl?: string;
   chromaKey?: string;
@@ -194,29 +193,37 @@ export function formatGaitQCPill(
 }
 
 /**
- * Top-to-bottom 4-step Sprite Studio pipeline:
- * 1. Character Reference (template + Open Image dialog + NB3 generate)
- * 2. Actions (default empty idle + '+' to add; per-action 2a Video Reference -> 2b Extract & Preview)
- * 3. Generate Master Sheet
- * 4. Export Sprite (.aseprite, PNG + JSON, GIF)
+ * Visual-first Sprite Studio matching Playtest's four-zone Cat-Verse / Material 3 design language:
+ * - Zone 2 toolbar: Character Gallery pill, 2D HD | Pixel switch, and monochrome icon tools
+ * - Zone 3 full-bleed stage: [Ref] | [actions...] [+] | [Master] driving one live visual canvas,
+ *   horizontal filmstrip, collapsible Motion & Pixel drawers, and instant browser file import / drag-and-drop.
+ * - Canonical checkout storage: <checkout>/assets/raw/<character>/<character>.spriteproj.json
+ *   and 1-click checkout export to <checkout>/assets/sprites/<character>/.
  */
 export class SpriteEditorView {
   private readonly rootEl: HTMLElement;
+  private readonly toolbarEl: HTMLElement | null;
   private readonly onStateChange?: () => void;
 
-  // Project persistence state (.spriteproj.json)
+  // Canonical checkout project state
   private projectPath = '';
   private projectWorkspace = '';
   private projectFilename = '';
-  private lastProjectDir = '';
-  private lastMediaDir = '';
-  private lastExportDir = '';
   private workspaceSpriteProjects: SpriteProjectListItem[] = [];
+  private galleryThumbBlobs = new Map<string, string>();
+  private galleryOpen = false;
+  private hasAutoOpenedCheckoutProject = false;
   private isDirty = false;
   private isSavingProject = false;
   private isLoadingProject = false;
 
-  // Step 1: Character reference state
+  // Active stage view & collapsible drawers
+  private stageView: StageView = 'ref';
+  private actionLayer: ActionLayer = 'sprite';
+  private motionPanelOpen = true;
+  private pixelPanelOpen = false;
+
+  // Character reference state
   private characterName = 'hero';
   private style: SpriteStylePreset = '2d-hd';
   private refPrompt = '';
@@ -226,25 +233,24 @@ export class SpriteEditorView {
   private refBlobUrl: string | null = null;
   private templateBlobUrl: string | null = null;
 
-  // Step 2: Actions state (starts with a single empty 'idle' action)
+  // Actions state
   private actions: ActionEntry[] = [this.createActionEntry('idle')];
   private activeActionName = 'idle';
 
-  // Step 3: Master Sheet state
+  // Master Sheet state
   private atlasPngPath = '';
   private atlasJsonPath = '';
   private atlasSprite: SpriteSheetData | null = null;
   private atlasGaitQc: GaitQCReport | null = null;
   private atlasActiveTag: string | null = null;
-  private viewingAtlas = false;
 
-  // Pixel Art toolkit state (visible when style === 'pixel-art')
+  // Pixel Art toolkit state
   private pixelRgb333 = false;
   private pixelDither: PixelDitherMode = 'none';
   private pixelStabilize = true;
   private isProcessingPixel = false;
 
-  // Active media blobs
+  // Media blob caches
   private loadedVideoBlobUrl: string | null = null;
   private loadedVideoKey = '';
   private loadedImg: HTMLImageElement | null = null;
@@ -255,8 +261,7 @@ export class SpriteEditorView {
   private loadedChromaKey = '';
 
   // Preview controls
-  private previewLayer: 'sprite' | 'chroma' = 'sprite';
-  private previewBackdrop: PreviewBackdrop = 'checker';
+  private previewBackdrop: PreviewBackdrop = 'auto';
   private lastChromaSheetRect = { dx: 0, dy: 0, drawW: 1, drawH: 1, cols: 1, rows: 1 };
   private isPlaying = true;
   private seqIndex = 0;
@@ -273,28 +278,35 @@ export class SpriteEditorView {
   private maskCanvas: HTMLCanvasElement;
   private lastDrawRect = { dx: 0, dy: 0, drawW: 1, drawH: 1, frameW: 1, frameH: 1 };
 
-  // Async flags
+  // Async & AI auth flags
   private isGeneratingRef = false;
   private isImportingRef = false;
   private isImportingVideo = false;
   private isPackingAtlas = false;
   private isApplyingMask = false;
   private exportingFormat: SpriteExportFormat | null = null;
-  private aiAuthConfigured = true;
-  private aiAuthHint = '';
 
   private rafId: number | null = null;
   private lastTickMs = 0;
   private elapsedInFrameMs = 0;
 
-  constructor(rootEl: HTMLElement, options?: { onStateChange?: () => void }) {
+  constructor(
+    rootEl: HTMLElement,
+    options?: {
+      toolbarEl?: HTMLElement | null;
+      onStateChange?: () => void;
+    }
+  ) {
     this.rootEl = rootEl;
+    this.toolbarEl = options?.toolbarEl ?? null;
     this.onStateChange = options?.onStateChange;
     this.maskCanvas = document.createElement('canvas');
     this.maskCanvas.width = 256;
     this.maskCanvas.height = 256;
+    this.renderToolbar();
     this.renderShell();
     this.bindEvents();
+    this.syncUI();
   }
 
   private createActionEntry(name: string): ActionEntry {
@@ -310,17 +322,18 @@ export class SpriteEditorView {
     };
   }
 
-  public setAiAuthStatus(configured: boolean, detail?: string): void {
-    this.aiAuthConfigured = Boolean(configured);
-    this.aiAuthHint =
-      (detail || '').trim() ||
-      'Configure Layer 1 credentials in Settings -> Open .env or run setup-ai.';
-    this.syncReferenceControls();
-    this.syncUI();
-  }
-
   public async activate(): Promise<void> {
     this.startLoop();
+    if (
+      !this.hasAutoOpenedCheckoutProject &&
+      !this.projectPath &&
+      !this.refPath &&
+      this.workspaceSpriteProjects.length > 0
+    ) {
+      this.hasAutoOpenedCheckoutProject = true;
+      await this.openProjectAtPath(this.workspaceSpriteProjects[0].path);
+      return;
+    }
     this.syncUI();
   }
 
@@ -328,55 +341,88 @@ export class SpriteEditorView {
     this.stopLoop();
   }
 
+  public setWorkspaceSpriteProjects(projects: SpriteProjectListItem[] | undefined): void {
+    this.workspaceSpriteProjects = Array.isArray(projects) ? [...projects] : [];
+    if (this.galleryOpen) {
+      void this.renderGalleryDrawer();
+    }
+  }
+
+  public resetForWorkspace(workspace: string, projects?: SpriteProjectListItem[]): void {
+    this.projectWorkspace = (workspace || '').trim();
+    this.workspaceSpriteProjects = Array.isArray(projects) ? [...projects] : [];
+    this.hasAutoOpenedCheckoutProject = false;
+    this.galleryOpen = false;
+    this.revokeGalleryThumbs();
+    this.resetProjectState(true);
+  }
+
+  public async onWorkspaceChanged(): Promise<void> {
+    const ws = getWorkspacePath().trim();
+    if (ws !== this.projectWorkspace) {
+      this.resetForWorkspace(ws, []);
+    } else {
+      this.syncUI();
+    }
+  }
+
   public destroy(): void {
     this.stopLoop();
-    this.revokePreviewBlob();
-    this.revokeChromaBlob();
     this.revokeRefBlob();
     this.revokeVideoBlob();
+    this.revokeChromaBlob();
+    this.revokePreviewBlob();
+    this.revokeGalleryThumbs();
     if (this.templateBlobUrl) {
       URL.revokeObjectURL(this.templateBlobUrl);
       this.templateBlobUrl = null;
     }
   }
 
-  public async onWorkspaceChanged(): Promise<void> {
-    if (!this.projectPath) {
-      this.projectWorkspace = '';
-    }
-    if (this.rootEl.classList.contains('hidden')) return;
-    this.syncUI();
-  }
-
-  public setWorkspaceSpriteProjects(projects: SpriteProjectListItem[]): void {
-    this.workspaceSpriteProjects = Array.isArray(projects) ? [...projects] : [];
-    this.renderWorkspaceProjectsBar();
-  }
-
-  public resetForWorkspace(_workspace: string, spriteProjects: SpriteProjectListItem[] = []): void {
-    this.workspaceSpriteProjects = Array.isArray(spriteProjects) ? [...spriteProjects] : [];
-    this.lastProjectDir = '';
-    this.lastMediaDir = '';
-    this.lastExportDir = '';
-    this.resetProjectState(true);
-    this.renderWorkspaceProjectsBar();
-  }
-
   public getContextSummary(): SpriteStudioContextSummary {
-    const readyActions = this.actions.filter((a) => Boolean(a.sprite)).map((a) => a.name);
     const active = this.getActiveAction();
     return {
-      characterName: this.characterName,
+      characterName: this.characterName || 'hero',
       style: this.style,
       refPath: this.refPath || undefined,
       atlasPngPath: this.atlasPngPath || undefined,
       atlasJsonPath: this.atlasJsonPath || undefined,
-      activeAction: this.viewingAtlas ? this.atlasActiveTag || 'master' : active?.name,
-      activePngPath: this.viewingAtlas
-        ? this.atlasPngPath || undefined
-        : active?.sprite?.pngPath || undefined,
-      tags: this.atlasSprite?.tags?.map((t) => t.name) || readyActions,
+      activeAction: this.stageView === 'master' ? 'master' : active?.name || 'idle',
+      activePngPath:
+        this.stageView === 'master'
+          ? this.atlasPngPath || undefined
+          : active?.sprite?.pngPath || undefined,
+      tags: this.actions.filter((a) => Boolean(a.sprite)).map((a) => a.name),
     };
+  }
+
+  public async openProjectAtPath(projectPath: string): Promise<void> {
+    if (this.isLoadingProject || !projectPath.trim()) return;
+    this.isLoadingProject = true;
+    this.galleryOpen = false;
+    this.syncToolbarUI();
+    try {
+      await this.loadProjectAtPath(projectPath);
+    } catch (err: any) {
+      StudioNotifier.error('Failed to open sprite project', err?.message || String(err));
+    } finally {
+      this.isLoadingProject = false;
+      this.syncUI();
+    }
+  }
+
+  private revokeGalleryThumbs(): void {
+    for (const url of this.galleryThumbBlobs.values()) {
+      URL.revokeObjectURL(url);
+    }
+    this.galleryThumbBlobs.clear();
+  }
+
+  private revokeRefBlob(): void {
+    if (this.refBlobUrl) {
+      URL.revokeObjectURL(this.refBlobUrl);
+      this.refBlobUrl = null;
+    }
   }
 
   private revokePreviewBlob(): void {
@@ -392,15 +438,8 @@ export class SpriteEditorView {
       URL.revokeObjectURL(this.loadedChromaBlobUrl);
       this.loadedChromaBlobUrl = null;
     }
-    this.loadedChromaImg = null;
     this.loadedChromaKey = '';
-  }
-
-  private revokeRefBlob(): void {
-    if (this.refBlobUrl) {
-      URL.revokeObjectURL(this.refBlobUrl);
-      this.refBlobUrl = null;
-    }
+    this.loadedChromaImg = null;
   }
 
   private revokeVideoBlob(): void {
@@ -419,370 +458,330 @@ export class SpriteEditorView {
       .replace(/"/g, '&quot;');
   }
 
+  private escapeAttr(str: string): string {
+    return this.escapeHtml(str).replace(/'/g, '&#39;');
+  }
+
   private getActiveAction(): ActionEntry {
     return this.actions.find((a) => a.name === this.activeActionName) || this.actions[0];
   }
 
   private getCurrentSpriteData(): SpriteSheetData | null {
-    if (this.viewingAtlas && this.atlasSprite) {
+    if (this.stageView === 'master') {
       return this.atlasSprite;
     }
     return this.getActiveAction()?.sprite || null;
   }
 
-  private renderShell(): void {
-    this.rootEl.innerHTML = `
-      <div class="sprite-studio-scroll">
-        <!-- Project Session Bar (Open / Save / Save As / New) -->
-        <div class="sprite-project-bar" aria-label="Sprite project">
-          <div class="sprite-project-meta">
-            <span id="sprite-project-dot" class="sprite-pill-dot"></span>
-            <span id="sprite-project-name" class="sprite-project-name mono">hero.spriteproj.json</span>
-            <span id="sprite-project-state" class="sprite-sub-hint">New</span>
-          </div>
-          <div class="sprite-project-actions">
-            <button type="button" id="btn-project-new" class="btn btn-xs btn-ghost" data-tip="Start a new empty sprite project" data-axis="bottom">New</button>
-            <button type="button" id="btn-project-open" class="btn btn-xs btn-outline" data-tip="Open a .spriteproj.json project from disk" data-axis="bottom">
-              ${ICONS.folder}<span>Open...</span>
-            </button>
-            <button type="button" id="btn-project-save" class="btn btn-xs btn-primary" data-tip="Save sprite project (Cmd/Ctrl+S)" data-axis="bottom">
-              ${ICONS.save}<span>Save</span>
-            </button>
-            <button type="button" id="btn-project-save-as" class="btn btn-xs btn-outline" data-tip="Save sprite project to a chosen folder..." data-axis="bottom">
-              ${ICONS.download}<span>Save As...</span>
-            </button>
-          </div>
-        </div>
+  private hasPersistedAssets(): boolean {
+    return Boolean(
+      this.projectPath ||
+        this.refPath ||
+        this.sourceRefPath ||
+        this.atlasPngPath ||
+        this.actions.some((a) => Boolean(a.videoPath || a.sprite || a.chromaPngPath))
+    );
+  }
 
-        <!-- Workspace-Scoped Sprite Projects Strip (1-click open strictly for active workspace) -->
-        <div id="sprite-workspace-projects" class="sprite-workspace-projects hidden" aria-label="Sprite projects in active workspace"></div>
+  private getSpriteWorkspace(): string {
+    return this.projectWorkspace || getWorkspacePath().trim();
+  }
 
-        <!-- Step 1: Character Reference -->
-        <section class="sprite-card sprite-ref-card" aria-label="1. Character Reference">
-          <div class="sprite-card-head">
-            <span class="sprite-step-label">1. Character Reference</span>
-            <div class="seg-control" role="group" aria-label="Art style preset">
-              <button type="button" class="seg-btn" data-sprite-style="2d-hd" aria-pressed="true">2D HD</button>
-              <button type="button" class="seg-btn" data-sprite-style="pixel-art" aria-pressed="false">Pixel Art</button>
-            </div>
-          </div>
-
-          <div class="sprite-ref-body">
-            <button type="button" class="sprite-ref-thumb-box" id="sprite-ref-thumb-box" data-tip="Click to import character reference image" data-axis="bottom" aria-label="Character reference preview">
-              <img id="sprite-ref-thumb" class="sprite-ref-thumb hidden" alt="Character reference" />
-              <span id="sprite-ref-placeholder" class="sprite-ref-placeholder">${ICONS.sprites}</span>
-            </button>
-
-            <div class="sprite-ref-controls">
-              <div class="sprite-ref-top-row">
-                <input
-                  type="text"
-                  id="input-char-name"
-                  class="settings-text-input sprite-char-input mono"
-                  value="hero"
-                  placeholder="hero"
-                  aria-label="Character name"
-                  spellcheck="false"
-                />
-                <button type="button" id="btn-view-ref" class="btn btn-sm btn-outline" disabled data-tip="Inspect full Character Reference sheet" data-axis="bottom">
-                  <span>View</span>
-                </button>
-                <button type="button" id="btn-import-ref" class="btn btn-sm btn-outline" data-tip="Open an existing character sheet or image from disk" data-axis="bottom">
-                  ${ICONS.folder}<span>Import...</span>
-                </button>
-                <button type="button" id="btn-open-template" class="btn btn-sm btn-ghost" data-tip="View or download the 1920x1080 character turnaround template" data-axis="bottom">
-                  ${ICONS.grid}<span>Template</span>
-                </button>
-              </div>
-
-              <div class="sprite-ref-prompt-row">
-                <input
-                  type="text"
-                  id="input-ref-prompt"
-                  class="settings-text-input"
-                  placeholder="Describe character to generate with Nano Banana 3..."
-                  aria-label="Character description prompt"
-                />
-                <button type="button" id="btn-gen-ref" class="btn btn-sm btn-primary">
-                  <span>Generate</span>
-                </button>
-              </div>
-              <span id="sprite-ref-status" class="sprite-sub-hint">Import an image or generate a 4-view turnaround sheet from the built-in template.</span>
-            </div>
-          </div>
-        </section>
-
-        <!-- Step 2: Actions -->
-        <section class="sprite-card sprite-anim-card" aria-label="2. Actions">
-          <div class="sprite-card-head">
-            <span class="sprite-step-label">2. Actions</span>
-            <span id="sprite-action-badge" class="sprite-sub-hint mono">idle</span>
-          </div>
-
-          <!-- Action Tabs Bar (starts with idle + '+' button) -->
-          <div id="sprite-action-pills" class="sprite-action-pills" role="tablist" aria-label="Character actions"></div>
-
-          <!-- Inline '+' Add Action Bar -->
-          <div id="custom-action-bar" class="sprite-custom-action-bar hidden">
-            <div class="sprite-quick-presets">
-              <button type="button" class="btn btn-xs btn-tonal" data-quick-action="run">+ run</button>
-              <button type="button" class="btn btn-xs btn-tonal" data-quick-action="jump">+ jump</button>
-              <button type="button" class="btn btn-xs btn-tonal" data-quick-action="attack">+ attack</button>
-              <button type="button" class="btn btn-xs btn-tonal" data-quick-action="hit">+ hit</button>
-              <button type="button" class="btn btn-xs btn-tonal" data-quick-action="death">+ death</button>
-            </div>
-            <div class="sprite-tweak-row">
-              <input type="text" id="input-custom-action-name" class="settings-text-input mono" placeholder="Or custom action (e.g. dash, cast)" aria-label="New action name" />
-              <button type="button" id="btn-confirm-custom-action" class="btn btn-sm btn-primary">Add</button>
-              <button type="button" id="btn-cancel-custom-action" class="icon-btn" aria-label="Cancel">${ICONS.close}</button>
-            </div>
-          </div>
-
-          <!-- Per-Action Pipeline Body (hidden when inspecting Master Sheet) -->
-          <div id="sprite-action-pipeline" class="sprite-action-pipeline">
-            <!-- Step 2a: Video Reference -->
-            <div class="sprite-substep" id="sprite-video-substep">
-              <div class="sprite-substep-head">
-                <span class="sprite-substep-title">a. Video Reference</span>
-                <span id="sprite-video-filename" class="sprite-sub-hint mono">No video yet</span>
-              </div>
-              <div class="sprite-tweak-row">
-                <input
-                  type="text"
-                  id="input-video-prompt"
-                  class="settings-text-input"
-                  placeholder="Describe the motion for Gemini Omni 1.2..."
-                  aria-label="Action motion prompt"
-                />
-              </div>
-              <div class="sprite-video-actions">
-                <button type="button" id="btn-gen-video" class="btn btn-sm btn-primary">
-                  ${ICONS.dvrClip}<span>Generate with Omni</span>
-                </button>
-                <button type="button" id="btn-import-video" class="btn btn-sm btn-outline" data-tip="Open an MP4, MOV, or WebM video from disk" data-axis="bottom">
-                  ${ICONS.folder}<span>Open Video...</span>
-                </button>
-                <span id="sprite-video-status" class="sprite-sub-hint"></span>
-              </div>
-              <div id="sprite-video-preview-wrap" class="sprite-video-preview-wrap hidden">
-                <video id="sprite-video-player" class="sprite-video-player" controls loop muted autoplay playsinline></video>
-              </div>
-            </div>
-
-            <!-- Step 2b: Extract & Preview Action -->
-            <div class="sprite-substep" id="sprite-extract-substep">
-              <div class="sprite-substep-head">
-                <span class="sprite-substep-title">b. Extract Action</span>
-                <div class="sprite-extract-controls">
-                  <label class="sprite-inline-field">
-                    <span>Frames</span>
-                    <select id="select-action-frames" class="select-compact sprite-frames-select" aria-label="Number of frames to extract">
-                      <option value="4">4</option>
-                      <option value="6" selected>6</option>
-                      <option value="8">8</option>
-                      <option value="10">10</option>
-                      <option value="12">12</option>
-                    </select>
-                  </label>
-                  <button type="button" id="btn-extract-action" class="btn btn-sm btn-primary" disabled>
-                    <span>Extract Frames</span>
-                  </button>
-                </div>
-              </div>
-              <p id="sprite-extract-hint" class="sprite-sub-hint">Generate or open a video reference above, then extract frames into an editable sprite.</p>
-            </div>
-
-            <!-- Pixel Art Toolkit (shown strictly when Style === 'pixel-art') -->
-            <div class="sprite-substep sprite-pixel-toolkit hidden" id="sprite-pixel-toolkit">
-              <div class="sprite-substep-head">
-                <span class="sprite-substep-title">c. Pixel Art Tools (Native Pitch &amp; Palette)</span>
-              </div>
-              <div class="sprite-pixel-row sprite-pixel-process-row">
-                <label class="sprite-inline-check" data-tip="Snap palette channels to retro Mega Drive 3-bit RGB333 steps" data-axis="bottom">
-                  <input type="checkbox" id="chk-pixel-rgb333" />
-                  <span>RGB333</span>
-                </label>
-                <label class="sprite-inline-field">
-                  <span>Dither</span>
-                  <select id="select-pixel-dither" class="select-compact sprite-pixel-dither" aria-label="Ordered Bayer dithering mode">
-                    <option value="none" selected>none</option>
-                    <option value="bayer2">bayer2</option>
-                    <option value="bayer4">bayer4</option>
-                  </select>
-                </label>
-                <label class="sprite-inline-check" data-tip="Align frames with 2D core-band stabilization after pixel extraction" data-axis="bottom">
-                  <input type="checkbox" id="chk-pixel-stabilize" checked />
-                  <span>Stabilize</span>
-                </label>
-                <button type="button" id="btn-pixel-process" class="btn btn-sm btn-primary" disabled data-tip="Extract native 1x virtual-pixel pitch and quantize active action strip" data-axis="bottom">
-                  <span>Pixel Process</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Live Sprite Preview Stage (shown for active extracted action OR packed Master Sheet) -->
-          <div id="sprite-live-stage" class="sprite-live-stage hidden">
-            <div class="sprite-stage-bar">
-              <div class="sprite-stage-left">
-                <div class="seg-control sprite-layer-switch" id="sprite-layer-switch" role="group" aria-label="Pipeline layer view">
-                  <button type="button" class="seg-btn" data-preview-layer="sprite" aria-pressed="true" data-tip="Transparent animation" data-axis="bottom">Sprite</button>
-                  <button type="button" class="seg-btn" data-preview-layer="chroma" aria-pressed="false" data-tip="Editable chroma sheet" data-axis="bottom">Chroma</button>
-                </div>
-                <span id="sprite-stage-readout" class="sprite-stage-readout mono">idle · 1/6 · 8 fps</span>
-                <span id="sprite-gait-qc-pill" class="sprite-qc-pill hidden mono" data-axis="bottom"></span>
-              </div>
-              <div class="sprite-stage-tools">
-                <button type="button" id="btn-sprite-compare" class="btn btn-sm btn-outline" aria-pressed="false" disabled data-tip="Compare side-by-side against Character Reference" data-axis="bottom">
-                  <span>Compare Ref</span>
-                </button>
-                <button type="button" id="btn-sprite-mask" class="btn btn-sm btn-outline" aria-pressed="false" data-tip="Paint over a flawed part on the Chroma layer to fix with AI" data-axis="bottom">
-                  ${ICONS.pen}<span>Fix Frame</span>
-                </button>
-                <button type="button" id="btn-sprite-guides" class="icon-btn" aria-pressed="true" data-tip="Foot &amp; Center Guides" data-axis="bottom" aria-label="Toggle alignment guides">${ICONS.grid}</button>
-                <button type="button" id="btn-sprite-onion" class="icon-btn" aria-pressed="false" data-tip="Onion Skin" data-axis="bottom" aria-label="Toggle onion skin">${ICONS.onion}</button>
-                <button type="button" id="btn-sprite-flipx" class="icon-btn" aria-pressed="false" data-tip="Flip Horizontal" data-axis="bottom" aria-label="Flip horizontal">${ICONS.flipX}</button>
-              </div>
-            </div>
-
-            <div class="sprite-canvas-wrap" id="sprite-canvas-wrap">
-              <div id="sprite-compare-pane" class="sprite-compare-pane hidden">
-                <img id="sprite-compare-img" class="sprite-compare-img" alt="Character reference comparison" />
-                <span class="sprite-compare-badge">Reference</span>
-              </div>
-              <canvas id="sprite-preview-canvas" class="sprite-preview-canvas"></canvas>
-            </div>
-
-            <!-- Inline Binary Mask Fix Bar (shown only when Fix Frame is toggled) -->
-            <div id="sprite-mask-bar" class="sprite-mask-bar hidden">
-              <span id="sprite-mask-hint" class="sprite-mask-hint">Editing Chroma Layer: paint over what to fix, then Apply AI Fix to cascade.</span>
-              <div class="sprite-tweak-row">
-                <input type="text" id="input-mask-prompt" class="settings-text-input" placeholder="e.g. match wings to reference, fix sword angle" aria-label="Mask edit prompt" />
-                <button type="button" id="btn-mask-clear" class="btn btn-sm btn-ghost">Clear</button>
-                <button type="button" id="btn-mask-apply" class="btn btn-sm btn-primary">Apply AI Fix</button>
-              </div>
-            </div>
-
-            <!-- Playback + FPS + Backdrop Row -->
-            <div class="sprite-playback-row">
-              <div class="sprite-playback-btns">
-                <button type="button" id="btn-sprite-prev" class="icon-btn" data-tip="Previous Frame" data-axis="top" aria-label="Previous frame">${ICONS.stepBack}</button>
-                <button type="button" id="btn-sprite-play" class="icon-btn icon-btn-primary" data-tip="Pause" data-axis="top" aria-label="Play or pause">${ICONS.pause}</button>
-                <button type="button" id="btn-sprite-next" class="icon-btn" data-tip="Next Frame" data-axis="top" aria-label="Next frame">${ICONS.stepFwd}</button>
-              </div>
-
-              <label class="sprite-fps-control">
-                <span class="sprite-fps-label">FPS</span>
-                <input type="range" id="slider-sprite-fps" class="sprite-fps-slider" min="4" max="24" step="1" value="8" aria-label="Preview frames per second" />
-                <span id="sprite-fps-value" class="sprite-fps-val mono">8 fps</span>
-              </label>
-
-              <div class="seg-control sprite-bg-switch" role="group" aria-label="Preview background">
-                <button type="button" class="seg-btn" data-preview-bg="checker" aria-pressed="true">Check</button>
-                <button type="button" class="seg-btn" data-preview-bg="dark" aria-pressed="false">Dark</button>
-                <button type="button" class="seg-btn" data-preview-bg="light" aria-pressed="false">Light</button>
-                <button type="button" class="seg-btn" data-preview-bg="green" aria-pressed="false">Green</button>
-              </div>
-            </div>
-
-            <!-- Atlas Tag Filter Pills (only shown when previewing Master Sheet) -->
-            <div id="sprite-atlas-tags" class="sprite-atlas-tags hidden" role="group" aria-label="Master sheet animations"></div>
-
-            <!-- Filmstrip (click to inspect, click X to drop/restore a bad frame) -->
-            <div id="sprite-filmstrip" class="sprite-filmstrip" role="listbox" aria-label="Animation frames"></div>
-          </div>
-        </section>
-
-        <!-- Step 3: Generate Master Sheet -->
-        <section class="sprite-card sprite-master-card" aria-label="3. Generate Master Sheet">
-          <div class="sprite-export-row">
-            <div class="sprite-export-info">
-              <span class="sprite-step-label">3. Generate Master Sheet</span>
-              <span id="sprite-master-summary" class="sprite-export-summary">Extract at least one action above to pack a uniform-scale master sheet.</span>
-            </div>
-            <div class="sprite-head-actions">
-              <button type="button" id="btn-preview-master" class="btn btn-sm btn-outline hidden">
-                <span>Preview</span>
-              </button>
-              <button type="button" id="btn-pack-atlas" class="btn btn-sm btn-primary" disabled>
-                ${ICONS.save}<span>Generate Master Sheet</span>
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <!-- Step 4: Export Sprite -->
-        <section class="sprite-card sprite-export-card" aria-label="4. Export Sprite">
-          <div class="sprite-card-head">
-            <span class="sprite-step-label">4. Export Sprite</span>
-            <span id="sprite-export-target" class="sprite-sub-hint mono">No sheet ready</span>
-          </div>
-          <div class="sprite-export-actions">
-            <button type="button" id="btn-export-aseprite" class="btn btn-sm btn-primary" disabled>
-              ${ICONS.download}<span>Export .aseprite</span>
-            </button>
-            <button type="button" id="btn-export-png-json" class="btn btn-sm btn-outline" disabled>
-              ${ICONS.download}<span>PNG + JSON</span>
-            </button>
-            <button type="button" id="btn-export-gif" class="btn btn-sm btn-outline" disabled>
-              ${ICONS.download}<span>Animated GIF</span>
-            </button>
-          </div>
-        </section>
-
-        <!-- Character Reference Full-Size Inline Drawer (Zone 3, never a popup dialog) -->
-        <section id="drawer-ref-preview" class="sprite-card sprite-inline-drawer hidden" aria-labelledby="ref-preview-title">
-          <div class="sprite-card-head">
-            <span id="ref-preview-title" class="sprite-step-label">Character Reference</span>
-            <div class="sprite-inline-drawer-actions">
-              <button type="button" id="btn-replace-ref-from-preview" class="btn btn-xs btn-outline">
-                ${ICONS.folder}<span>Replace Image...</span>
-              </button>
-              <button type="button" id="btn-download-ref-preview" class="btn btn-xs btn-primary">
-                ${ICONS.download}<span>Download PNG</span>
-              </button>
-              <button type="button" id="btn-close-ref-preview" class="icon-btn" aria-label="Close">${ICONS.close}</button>
-            </div>
-          </div>
-          <div class="sprite-template-body">
-            <img id="img-ref-preview-full" class="sprite-template-img" alt="Full character reference sheet" />
-          </div>
-        </section>
-
-        <!-- Character Reference Template Inline Drawer (Zone 3, never a popup dialog) -->
-        <section id="drawer-ref-template" class="sprite-card sprite-inline-drawer hidden" aria-labelledby="template-dialog-title">
-          <div class="sprite-card-head">
-            <span id="template-dialog-title" class="sprite-step-label">Character Reference Template (1920x1080)</span>
-            <div class="sprite-inline-drawer-actions">
-              <button type="button" id="btn-download-template" class="btn btn-xs btn-primary">
-                ${ICONS.download}<span>Download Template PNG</span>
-              </button>
-              <button type="button" id="btn-close-template" class="icon-btn" aria-label="Close">${ICONS.close}</button>
-            </div>
-          </div>
-          <div class="sprite-template-body">
-            <p class="sprite-sub-hint">Draw your character inside the 4 aligned views and color swatches, then import it in Step 1. Generating with Nano Banana 3 uses this template automatically.</p>
-            <img id="img-ref-template" class="sprite-template-img" alt="Character reference turnaround template" />
-          </div>
-        </section>
+  private renderSurfaceSwitchMarkup(id: string): string {
+    return `
+      <div id="${id}" class="seg-control sprite-surface-switch" role="group" aria-label="Preview surface">
+        <button type="button" class="seg-btn" data-preview-bg="auto" aria-pressed="true" data-tip="Auto surface" data-axis="bottom" aria-label="Auto preview surface">${ICONS.autoSurface}</button>
+        <button type="button" class="seg-btn" data-preview-bg="light" aria-pressed="false" data-tip="Light surface" data-axis="bottom" aria-label="Light preview surface">${ICONS.sun}</button>
+        <button type="button" class="seg-btn" data-preview-bg="dark" aria-pressed="false" data-tip="Dark surface" data-axis="bottom" aria-label="Dark preview surface">${ICONS.moon}</button>
+        <button type="button" class="seg-btn" data-preview-bg="checker" aria-pressed="false" data-tip="Checkerboard" data-axis="bottom" aria-label="Checkerboard preview surface">${ICONS.checker}</button>
       </div>
     `;
   }
 
+  private renderToolbar(): void {
+    if (!this.toolbarEl) return;
+    this.toolbarEl.innerHTML = `
+      <div class="zone2-primary-row">
+        <div class="zone2-row-left">
+          <button
+            type="button"
+            id="btn-sprite-gallery"
+            class="project-pill sprite-char-pill"
+            data-tip="Characters"
+            data-axis="bottom"
+            aria-expanded="false"
+          >
+            <span id="sprite-project-dot" class="sprite-pill-dot"></span>
+            <span id="sprite-toolbar-char" class="project-pill-text">hero</span>
+            ${ICONS.chevronDown}
+          </button>
+
+          <div class="seg-control" role="group" aria-label="Art style">
+            <button type="button" class="seg-btn" data-sprite-style="2d-hd" aria-pressed="true">2D HD</button>
+            <button type="button" class="seg-btn" data-sprite-style="pixel-art" aria-pressed="false">Pixel</button>
+          </div>
+        </div>
+
+        <div class="zone2-row-right">
+          <div class="palette-group" role="toolbar" focusgroup="toolbar wrap" aria-label="Sprite canvas tools">
+            <button type="button" id="btn-project-save" class="icon-btn" data-tip="Save Project" data-kbd="⌘S" data-axis="bottom" aria-label="Save Sprite Project">${ICONS.save}</button>
+            <button type="button" id="btn-sprite-compare" class="icon-btn" aria-pressed="false" disabled data-tip="Compare Reference" data-axis="bottom" aria-label="Compare against Character Reference">${ICONS.compare}</button>
+            <button type="button" id="btn-sprite-mask" class="icon-btn" aria-pressed="false" disabled data-tip="Mask Fix" data-axis="bottom" aria-label="Paint mask on chroma layer">${ICONS.pen}</button>
+            <button type="button" id="btn-sprite-guides" class="icon-btn" aria-pressed="true" data-tip="Alignment Guides" data-axis="bottom" aria-label="Toggle foot and center guides">${ICONS.grid}</button>
+            <button type="button" id="btn-sprite-onion" class="icon-btn" aria-pressed="false" data-tip="Onion Skin" data-axis="bottom" aria-label="Toggle onion skin">${ICONS.onion}</button>
+            <button type="button" id="btn-sprite-flipx" class="icon-btn" aria-pressed="false" data-tip="Flip Horizontal" data-axis="bottom" aria-label="Flip horizontal">${ICONS.flipX}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderShell(): void {
+    this.rootEl.innerHTML = `
+      <div class="sprite-workbench">
+        <!-- Hidden instant native browser file inputs (zero osascript lag) -->
+        <input type="file" id="input-import-ref-file" class="hidden" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" />
+        <input type="file" id="input-import-video-file" class="hidden" accept=".mp4,.mov,.m4v,.webm,video/mp4,video/quicktime,video/webm" />
+
+        <!-- Inline Checkout Character Gallery Drawer (same opaque drawer style as Playtest) -->
+        <div id="sprite-gallery-drawer" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Characters in this checkout"></div>
+
+        <!-- Inline Character Reference Template Drawer -->
+        <div id="drawer-ref-template" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Turnaround template">
+          <div class="checkout-drawer-head">
+            <div class="checkout-drawer-title">${ICONS.grid}<span>Turnaround Template</span></div>
+            <div class="sprite-inline-drawer-actions">
+              <button type="button" id="btn-download-template" class="btn btn-xs btn-primary">${ICONS.download}<span>Download</span></button>
+              <button type="button" id="btn-close-template" class="icon-btn" aria-label="Close template">${ICONS.close}</button>
+            </div>
+          </div>
+          <img id="img-ref-template" class="sprite-template-img" alt="Character turnaround template" />
+        </div>
+
+        <!-- Unified Visual Tab Bar: [Ref] | [idle] [run] [+] | [Master] -->
+        <div class="sprite-tab-strip stage-tab-strip" role="tablist" aria-label="Sprite studio views">
+          <button type="button" role="tab" id="btn-tab-ref" class="sprite-action-pill" aria-selected="true">
+            ${ICONS.image}<span>Ref</span>
+          </button>
+          <div class="strip-divider" role="separator" aria-orientation="vertical"></div>
+          <div id="sprite-action-pills" class="sprite-action-pills"></div>
+          <div class="strip-divider" role="separator" aria-orientation="vertical"></div>
+          <button type="button" role="tab" id="btn-tab-master" class="sprite-action-pill is-atlas" aria-selected="false">
+            ${ICONS.layers}<span>Master</span>
+          </button>
+        </div>
+
+        <!-- Inline '+' Add Action Bar (only visible when '+' is clicked) -->
+        <div id="custom-action-bar" class="sprite-inline-popbar hidden">
+          <div class="sprite-quick-presets">
+            <button type="button" class="btn btn-xs btn-tonal" data-quick-action="run">+ run</button>
+            <button type="button" class="btn btn-xs btn-tonal" data-quick-action="jump">+ jump</button>
+            <button type="button" class="btn btn-xs btn-tonal" data-quick-action="attack">+ attack</button>
+            <button type="button" class="btn btn-xs btn-tonal" data-quick-action="hit">+ hit</button>
+            <button type="button" class="btn btn-xs btn-tonal" data-quick-action="death">+ death</button>
+          </div>
+          <div class="sprite-inline-row">
+            <input type="text" id="input-custom-action-name" class="settings-text-input mono" placeholder="Custom action (e.g. dash)" aria-label="New action name" />
+            <button type="button" id="btn-confirm-custom-action" class="btn btn-xs btn-primary">Add</button>
+            <button type="button" id="btn-cancel-custom-action" class="icon-btn" aria-label="Cancel">${ICONS.close}</button>
+          </div>
+        </div>
+
+        <!-- PRIMARY STUDIO STAGE (matches Playtest Cat-Verse studio mat + elevated artboard bezel) -->
+        <div class="sprite-stage-area" id="sprite-stage-area">
+
+          <!-- VIEW A: Character Reference Stage -->
+          <div id="sprite-view-ref" class="sprite-stage-view">
+            <div id="sprite-ref-dropzone" class="sprite-stage-canvas-host studio-stage-mat sprite-ref-stage">
+              <div id="sprite-ref-frame" class="sprite-preview-surface studio-stage-frame" data-surface="auto">
+                <div id="sprite-ref-floating-top" class="sprite-stage-floating-top hidden">
+                  ${this.renderSurfaceSwitchMarkup('sprite-ref-surface-switch')}
+                </div>
+                <img id="sprite-ref-stage-img" class="sprite-ref-stage-img hidden" alt="Character turnaround reference" />
+                <div id="sprite-ref-empty" class="sprite-stage-empty">
+                  <div class="sprite-empty-icon">${ICONS.image}</div>
+                  <div class="sprite-empty-title">Character Reference</div>
+                  <p class="sprite-empty-hint">Drop an image here or describe a character below.</p>
+                  <div class="sprite-empty-actions">
+                    <button type="button" id="btn-import-ref-empty" class="btn btn-sm btn-primary">${ICONS.upload}<span>Import Image</span></button>
+                    <button type="button" id="btn-open-template-empty" class="btn btn-sm btn-outline">${ICONS.grid}<span>Template</span></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="sprite-stage-dock stage-dock">
+              <div class="sprite-inline-row">
+                <input type="text" id="input-char-name" class="settings-text-input sprite-char-input mono" value="hero" placeholder="hero" aria-label="Character name" spellcheck="false" />
+                <input type="text" id="input-ref-prompt" class="settings-text-input" placeholder="Describe character..." aria-label="Character prompt" />
+                <button type="button" id="btn-gen-ref" class="btn btn-sm btn-primary" data-tip="Generate reference" data-axis="top">${ICONS.wand}<span id="btn-gen-ref-label">Generate</span></button>
+                <button type="button" id="btn-import-ref" class="icon-btn" data-tip="Import image" data-axis="top" aria-label="Import image">${ICONS.upload}</button>
+                <button type="button" id="btn-open-template" class="icon-btn" data-tip="Turnaround template" data-axis="top" aria-label="View turnaround template">${ICONS.grid}</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- VIEW B & C: Action & Master Live Stage -->
+          <div id="sprite-view-canvas" class="sprite-stage-view hidden">
+            <div class="sprite-stage-canvas-host studio-stage-mat" id="sprite-canvas-wrap">
+              <!-- Side-by-side Reference Comparison Pane -->
+              <div id="sprite-compare-pane" class="sprite-compare-pane hidden">
+                <img id="sprite-compare-img" class="sprite-compare-img" alt="Character reference" />
+              </div>
+
+              <!-- Elevated Sprite Artboard Frame (matches Playtest .studio-stage-frame) -->
+              <div id="sprite-preview-surface" class="sprite-preview-surface studio-stage-frame" data-surface="auto">
+                <!-- Floating Top HUD Bar inside artboard -->
+                <div class="sprite-stage-floating-top">
+                  <div class="seg-control sprite-layer-switch" id="sprite-layer-switch" role="group" aria-label="Layer view">
+                    <button type="button" class="seg-btn" data-preview-layer="sprite" aria-pressed="true">Sprite</button>
+                    <button type="button" class="seg-btn" data-preview-layer="chroma" aria-pressed="false">Chroma</button>
+                    <button type="button" class="seg-btn" data-preview-layer="video" aria-pressed="false">Video</button>
+                  </div>
+                  <span id="sprite-stage-readout" class="sprite-stage-pill mono"></span>
+                  <span id="sprite-gait-qc-pill" class="sprite-qc-pill hidden mono" data-axis="bottom"></span>
+                  ${this.renderSurfaceSwitchMarkup('sprite-surface-switch')}
+                </div>
+
+                <!-- Animated Sprite / Chroma Canvas -->
+                <canvas id="sprite-preview-canvas" class="sprite-preview-canvas hidden"></canvas>
+
+                <!-- Motion Video Preview -->
+                <div id="sprite-video-preview-wrap" class="sprite-video-stage hidden">
+                  <video id="sprite-video-player" class="sprite-video-stage-player" controls loop muted autoplay playsinline></video>
+                </div>
+
+                <!-- Empty Action / Empty Master Centered Prompt -->
+                <div id="sprite-action-empty" class="sprite-stage-empty hidden">
+                  <div class="sprite-empty-icon">${ICONS.sprites}</div>
+                  <div id="sprite-empty-title" class="sprite-empty-title">No Motion Yet</div>
+                  <p id="sprite-empty-hint" class="sprite-empty-hint">Generate a motion clip or drop a video here.</p>
+                  <div id="sprite-empty-actions-row" class="sprite-empty-actions">
+                    <button type="button" id="btn-empty-gen-video" class="btn btn-sm btn-primary">${ICONS.dvrClip}<span>Generate Motion</span></button>
+                    <button type="button" id="btn-empty-import-video" class="btn btn-sm btn-outline">${ICONS.upload}<span>Import Video</span></button>
+                  </div>
+                  <div id="sprite-empty-master-row" class="sprite-empty-actions hidden">
+                    <button type="button" id="btn-empty-pack-master" class="btn btn-sm btn-primary">${ICONS.layers}<span>Pack Master Sheet</span></button>
+                  </div>
+                </div>
+
+                <!-- Floating Mask Fix Bar (only visible when Mask Fix tool is active) -->
+                <div id="sprite-mask-bar" class="sprite-mask-bar hidden">
+                  <input type="text" id="input-mask-prompt" class="settings-text-input" placeholder="Paint mask, then describe fix (e.g. match wings to ref)..." aria-label="Mask edit prompt" />
+                  <button type="button" id="btn-mask-clear" class="icon-btn" data-tip="Clear mask" data-axis="top" aria-label="Clear mask">${ICONS.clear}</button>
+                  <button type="button" id="btn-mask-apply" class="btn btn-xs btn-primary">${ICONS.wand}<span>Apply</span></button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Flush Bottom Workbench Dock (matches Playtest .studio-playback-dock) -->
+            <div class="sprite-stage-dock stage-dock">
+              <!-- Master Atlas Tag Pills (only in Master view) -->
+              <div id="sprite-atlas-tags" class="sprite-atlas-tags hidden" role="group" aria-label="Animations"></div>
+
+              <!-- Playback + Drawer Toggles Row -->
+              <div id="sprite-playback-row" class="sprite-playback-row hidden">
+                <div class="palette-group" role="group" aria-label="Frame playback">
+                  <button type="button" id="btn-sprite-prev" class="icon-btn" data-tip="Previous frame" data-axis="top" aria-label="Previous frame">${ICONS.stepBack}</button>
+                  <button type="button" id="btn-sprite-play" class="icon-btn icon-btn-primary" data-tip="Pause" data-axis="top" aria-label="Pause">${ICONS.pause}</button>
+                  <button type="button" id="btn-sprite-next" class="icon-btn" data-tip="Next frame" data-axis="top" aria-label="Next frame">${ICONS.stepFwd}</button>
+                </div>
+
+                <label class="sprite-fps-control">
+                  <input type="range" id="slider-sprite-fps" class="sprite-fps-slider playback-slider" min="4" max="24" step="1" value="8" aria-label="Frames per second" />
+                  <span id="sprite-fps-value" class="sprite-fps-val mono">8 fps</span>
+                </label>
+
+                <div class="sprite-dock-right">
+                  <button type="button" id="btn-toggle-motion-panel" class="icon-btn" aria-pressed="false" data-tip="Motion" data-axis="top" aria-label="Toggle motion tools">${ICONS.scissors}</button>
+                  <button type="button" id="btn-toggle-pixel-panel" class="icon-btn hidden" aria-pressed="false" data-tip="Pixel Art Controls" data-axis="top" aria-label="Toggle pixel art tools">${ICONS.sliders}</button>
+                </div>
+              </div>
+
+              <!-- Horizontal Visual Filmstrip -->
+              <div id="sprite-filmstrip" class="sprite-filmstrip hidden" role="listbox" aria-label="Frames"></div>
+
+              <!-- Collapsible Action Motion & Extract Bar (auto-collapses once frames exist) -->
+              <div id="sprite-motion-panel" class="sprite-tool-drawer stage-tool-drawer hidden">
+                <div class="sprite-inline-row">
+                  <input type="text" id="input-video-prompt" class="settings-text-input" placeholder="Describe motion for this action..." aria-label="Motion prompt" />
+                  <button type="button" id="btn-gen-video" class="btn btn-xs btn-primary" data-tip="Generate motion clip" data-axis="top">${ICONS.dvrClip}<span>Generate</span></button>
+                  <button type="button" id="btn-import-video" class="icon-btn" data-tip="Import video" data-axis="top" aria-label="Import video">${ICONS.upload}</button>
+                  <select id="select-action-frames" class="select-compact sprite-frames-select" aria-label="Frame count" data-tip="Frames to extract" data-axis="top">
+                    <option value="4">4f</option>
+                    <option value="6" selected>6f</option>
+                    <option value="8">8f</option>
+                    <option value="10">10f</option>
+                    <option value="12">12f</option>
+                  </select>
+                  <button type="button" id="btn-extract-action" class="btn btn-xs btn-tonal" disabled data-tip="Extract frames from video" data-axis="top">${ICONS.scissors}<span>Extract</span></button>
+                </div>
+              </div>
+
+              <!-- Collapsible Pixel Art Bar (only in Pixel Art style) -->
+              <div id="sprite-pixel-panel" class="sprite-tool-drawer stage-tool-drawer hidden">
+                <div class="sprite-inline-row sprite-pixel-row">
+                  <label class="sprite-inline-check" data-tip="Snap palette to Mega Drive RGB333" data-axis="top">
+                    <input type="checkbox" id="chk-pixel-rgb333" />
+                    <span>RGB333</span>
+                  </label>
+                  <select id="select-pixel-dither" class="select-compact sprite-pixel-dither" aria-label="Dither">
+                    <option value="none" selected>No dither</option>
+                    <option value="bayer2">Bayer 2x2</option>
+                    <option value="bayer4">Bayer 4x4</option>
+                  </select>
+                  <label class="sprite-inline-check" data-tip="Stabilize head and torso between frames" data-axis="top">
+                    <input type="checkbox" id="chk-pixel-stabilize" checked />
+                    <span>Stabilize</span>
+                  </label>
+                  <button type="button" id="btn-pixel-process" class="btn btn-xs btn-primary" disabled>Process</button>
+                </div>
+              </div>
+
+              <!-- Master Pack & Direct Checkout Export Bar (only in Master view) -->
+              <div id="sprite-master-bar" class="sprite-tool-drawer stage-tool-drawer hidden">
+                <div class="sprite-inline-row sprite-master-row">
+                  <button type="button" id="btn-pack-atlas" class="btn btn-xs btn-primary" disabled>${ICONS.layers}<span>Pack Master</span></button>
+                  <div class="strip-divider"></div>
+                  <button type="button" id="btn-export-aseprite" class="btn btn-xs btn-outline" disabled data-tip="Export to assets/sprites/<character>/" data-axis="top">${ICONS.download}<span>.aseprite</span></button>
+                  <button type="button" id="btn-export-png-json" class="btn btn-xs btn-outline" disabled data-tip="Export PNG and JSON to assets/sprites/<character>/" data-axis="top">${ICONS.download}<span>Sprite Sheet</span></button>
+                  <button type="button" id="btn-export-gif" class="btn btn-xs btn-outline" disabled data-tip="Export GIF to assets/sprites/<character>/" data-axis="top">${ICONS.download}<span>GIF</span></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private q<T extends Element = HTMLElement>(selector: string): T | null {
+    return (this.toolbarEl?.querySelector(selector) as T | null) || (this.rootEl.querySelector(selector) as T | null);
+  }
+
   private bindEvents(): void {
-    // Project bar: New / Open... / Save / Save As...
-    this.rootEl.querySelector('#btn-project-new')?.addEventListener('click', () => {
-      this.handleNewProject();
+    // Zone 2 toolbar events
+    this.q('#btn-sprite-gallery')?.addEventListener('click', () => {
+      this.galleryOpen = !this.galleryOpen;
+      void this.renderGalleryDrawer();
+      this.syncToolbarUI();
     });
-    this.rootEl.querySelector('#btn-project-open')?.addEventListener('click', () => {
-      void this.handleOpenProjectDialog();
+
+    this.toolbarEl?.querySelectorAll<HTMLButtonElement>('[data-sprite-style]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.style = btn.dataset.spriteStyle === 'pixel-art' ? 'pixel-art' : '2d-hd';
+        this.anchorPosePath = '';
+        if (this.style !== 'pixel-art') this.pixelPanelOpen = false;
+        this.markDirty();
+        this.syncUI();
+        this.onStateChange?.();
+      });
     });
-    this.rootEl.querySelector('#btn-project-save')?.addEventListener('click', () => {
+
+    this.q('#btn-project-save')?.addEventListener('click', () => {
       void this.handleSaveProject(false);
     });
-    this.rootEl.querySelector('#btn-project-save-as')?.addEventListener('click', () => {
-      void this.handleSaveProject(true);
-    });
+
     this.rootEl.addEventListener('keydown', (e) => {
       const ke = e as KeyboardEvent;
       if ((ke.metaKey || ke.ctrlKey) && ke.key.toLowerCase() === 's') {
@@ -791,21 +790,43 @@ export class SpriteEditorView {
       }
     });
 
-    // Step 1: Style preset toggle
-    this.rootEl.querySelectorAll<HTMLButtonElement>('[data-sprite-style]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.style = btn.dataset.spriteStyle === 'pixel-art' ? 'pixel-art' : '2d-hd';
-        this.anchorPosePath = '';
-        this.markDirty();
-        this.rootEl.querySelectorAll<HTMLButtonElement>('[data-sprite-style]').forEach((b) =>
-          b.setAttribute('aria-pressed', String(b.dataset.spriteStyle === this.style))
-        );
-        this.syncPixelToolkitUI();
-        this.onStateChange?.();
-      });
+    // Stage tabs: Ref / Master + Arrow-key tab navigation
+    const tabStrip = this.q('.sprite-tab-strip');
+    tabStrip?.addEventListener('keydown', (e) => {
+      const ke = e as KeyboardEvent;
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ke.key)) return;
+      const tabs = Array.from(tabStrip.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      const currentIdx = tabs.indexOf(document.activeElement as HTMLButtonElement);
+      if (currentIdx < 0 || tabs.length === 0) return;
+      ke.preventDefault();
+      let nextIdx = currentIdx;
+      if (ke.key === 'ArrowRight') nextIdx = (currentIdx + 1) % tabs.length;
+      else if (ke.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+      else if (ke.key === 'Home') nextIdx = 0;
+      else if (ke.key === 'End') nextIdx = tabs.length - 1;
+      const nextTab = tabs[nextIdx];
+      nextTab.focus();
+      nextTab.click();
     });
 
-    const charNameInput = this.rootEl.querySelector('#input-char-name') as HTMLInputElement | null;
+    this.q('#btn-tab-ref')?.addEventListener('click', () => {
+      this.stageView = 'ref';
+      this.setMaskMode(false);
+      this.syncUI();
+      this.q('#btn-tab-ref')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    this.q('#btn-tab-master')?.addEventListener('click', () => {
+      this.stageView = 'master';
+      this.setMaskMode(false);
+      this.syncUI();
+      this.q('#btn-tab-master')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (this.atlasSprite) {
+        void this.ensurePreviewLoaded(this.atlasSprite, false);
+      }
+    });
+
+    // Character name & ref prompt
+    const charNameInput = this.q<HTMLInputElement>('#input-char-name');
     charNameInput?.addEventListener('input', () => {
       const next = charNameInput.value.trim() || 'hero';
       if (next !== this.characterName) {
@@ -815,83 +836,101 @@ export class SpriteEditorView {
       }
       this.characterName = next;
       this.markDirty();
-      this.updateMasterAndExportCards();
+      this.syncToolbarUI();
       this.onStateChange?.();
     });
 
-    const refPromptInput = this.rootEl.querySelector('#input-ref-prompt') as HTMLInputElement | null;
+    const refPromptInput = this.q<HTMLInputElement>('#input-ref-prompt');
     refPromptInput?.addEventListener('input', () => {
       this.refPrompt = refPromptInput.value;
       this.markDirty();
     });
-
-    // True native OS Open File Dialog for Reference Image + Full-Size Reference Viewer
-    const openRefPicker = () => {
-      void this.handleImportRefDialog();
-    };
-    const openRefPreview = () => {
-      if (!this.refBlobUrl) {
-        openRefPicker();
-        return;
-      }
-      const drawer = this.rootEl.querySelector('#drawer-ref-preview') as HTMLElement | null;
-      const imgEl = this.rootEl.querySelector('#img-ref-preview-full') as HTMLImageElement | null;
-      const titleEl = this.rootEl.querySelector('#ref-preview-title');
-      if (imgEl) imgEl.src = this.refBlobUrl;
-      if (titleEl) {
-        const base = this.refPath.split('/').pop() || `${this.characterName}_reference.png`;
-        titleEl.textContent = `Character Reference · ${base}`;
-      }
-      drawer?.classList.remove('hidden');
-      drawer?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    };
-    this.rootEl.querySelector('#btn-import-ref')?.addEventListener('click', openRefPicker);
-    this.rootEl.querySelector('#btn-view-ref')?.addEventListener('click', openRefPreview);
-    this.rootEl.querySelector('#sprite-ref-thumb-box')?.addEventListener('click', openRefPreview);
-    this.rootEl.querySelector('#btn-close-ref-preview')?.addEventListener('click', () => {
-      this.rootEl.querySelector('#drawer-ref-preview')?.classList.add('hidden');
-    });
-    this.rootEl.querySelector('#btn-replace-ref-from-preview')?.addEventListener('click', () => {
-      this.rootEl.querySelector('#drawer-ref-preview')?.classList.add('hidden');
-      openRefPicker();
-    });
-    this.rootEl.querySelector('#btn-download-ref-preview')?.addEventListener('click', () => {
-      if (!this.refBlobUrl) return;
-      const a = document.createElement('a');
-      a.href = this.refBlobUrl;
-      a.download = this.refPath.split('/').pop() || `${this.characterName}_reference.png`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    });
-
-    // Character Reference Template inline drawer & download
-    this.rootEl.querySelector('#btn-open-template')?.addEventListener('click', () => {
-      void this.handleOpenTemplateDialog();
-    });
-    this.rootEl.querySelector('#btn-close-template')?.addEventListener('click', () => {
-      this.rootEl.querySelector('#drawer-ref-template')?.classList.add('hidden');
-    });
-    this.rootEl.querySelector('#btn-download-template')?.addEventListener('click', () => {
-      void this.handleDownloadTemplate();
-    });
-
-    // Generate Reference with Nano Banana 3
-    this.rootEl.querySelector('#btn-gen-ref')?.addEventListener('click', () => {
-      void this.handleGenerateRef();
-    });
-    this.rootEl.querySelector('#input-ref-prompt')?.addEventListener('keydown', (e) => {
+    refPromptInput?.addEventListener('keydown', (e) => {
       if ((e as KeyboardEvent).key === 'Enter') {
         e.preventDefault();
         void this.handleGenerateRef();
       }
     });
 
-    // Step 2: '+' Add Action bar
-    const customBar = this.rootEl.querySelector('#custom-action-bar') as HTMLElement | null;
-    const customNameInput = this.rootEl.querySelector('#input-custom-action-name') as HTMLInputElement | null;
-    this.rootEl.querySelector('#btn-cancel-custom-action')?.addEventListener('click', () => {
+    // Instant native <input type="file"> pickers (zero osascript lag)
+    const refFileInput = this.q<HTMLInputElement>('#input-import-ref-file');
+    const videoFileInput = this.q<HTMLInputElement>('#input-import-video-file');
+    const triggerRefPick = () => {
+      if (!this.getSpriteWorkspace()) {
+        StudioNotifier.info('Connect a workspace first before importing reference art.', 2400);
+        return;
+      }
+      if (refFileInput) {
+        refFileInput.value = '';
+        refFileInput.click();
+      }
+    };
+    const triggerVideoPick = () => {
+      if (!this.getSpriteWorkspace()) {
+        StudioNotifier.info('Connect a workspace first before importing a video.', 2400);
+        return;
+      }
+      if (videoFileInput) {
+        videoFileInput.value = '';
+        videoFileInput.click();
+      }
+    };
+
+    refFileInput?.addEventListener('change', () => {
+      const file = refFileInput.files?.[0];
+      if (file) void this.handleImportRefFile(file);
+    });
+    videoFileInput?.addEventListener('change', () => {
+      const file = videoFileInput.files?.[0];
+      if (file) void this.handleImportVideoFile(this.getActiveAction(), file);
+    });
+
+    this.q('#btn-import-ref')?.addEventListener('click', triggerRefPick);
+    this.q('#btn-import-ref-empty')?.addEventListener('click', triggerRefPick);
+    this.q('#btn-import-video')?.addEventListener('click', triggerVideoPick);
+    this.q('#btn-empty-import-video')?.addEventListener('click', triggerVideoPick);
+
+    // Drag & Drop image/video directly onto the stage
+    const stageArea = this.q('#sprite-stage-area');
+    stageArea?.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      stageArea.classList.add('is-drag-over');
+    });
+    stageArea?.addEventListener('dragleave', () => {
+      stageArea.classList.remove('is-drag-over');
+    });
+    stageArea?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      stageArea.classList.remove('is-drag-over');
+      const file = (e as DragEvent).dataTransfer?.files?.[0];
+      if (!file) return;
+      const lower = (file.name || '').toLowerCase();
+      if (/\.(png|jpe?g|webp)$/.test(lower) || file.type.startsWith('image/')) {
+        this.stageView = 'ref';
+        void this.handleImportRefFile(file);
+      } else if (/\.(mp4|mov|m4v|webm)$/.test(lower) || file.type.startsWith('video/')) {
+        if (this.stageView !== 'action') this.stageView = 'action';
+        void this.handleImportVideoFile(this.getActiveAction(), file);
+      }
+    });
+
+    // Template drawer
+    this.q('#btn-open-template')?.addEventListener('click', () => void this.handleOpenTemplateDrawer());
+    this.q('#btn-open-template-empty')?.addEventListener('click', () => void this.handleOpenTemplateDrawer());
+    this.q('#btn-close-template')?.addEventListener('click', () => {
+      this.q('#drawer-ref-template')?.classList.add('hidden');
+    });
+    this.q('#btn-download-template')?.addEventListener('click', () => void this.handleDownloadTemplate());
+
+    // Generate Reference (NB3)
+    this.q('#btn-gen-ref')?.addEventListener('click', () => void this.handleGenerateRef());
+
+    // Add Action inline bar
+    const customBar = this.q('#custom-action-bar');
+    const customNameInput = this.q<HTMLInputElement>('#input-custom-action-name');
+    this.q('#btn-cancel-custom-action')?.addEventListener('click', () => {
       customBar?.classList.add('hidden');
+      this.q('#btn-add-action-plus')?.setAttribute('aria-expanded', 'false');
     });
     const addActionByName = (rawName: string) => {
       const clean = rawName.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
@@ -899,21 +938,19 @@ export class SpriteEditorView {
       if (!this.actions.some((a) => a.name === clean)) {
         this.actions.push(this.createActionEntry(clean));
       }
-      this.viewingAtlas = false;
+      this.stageView = 'action';
       this.activeActionName = clean;
+      this.motionPanelOpen = true;
       if (customNameInput) customNameInput.value = '';
       customBar?.classList.add('hidden');
+      this.q('#btn-add-action-plus')?.setAttribute('aria-expanded', 'false');
       this.markDirty();
       this.syncUI();
     };
     this.rootEl.querySelectorAll<HTMLButtonElement>('[data-quick-action]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        addActionByName(btn.dataset.quickAction || '');
-      });
+      btn.addEventListener('click', () => addActionByName(btn.dataset.quickAction || ''));
     });
-    this.rootEl.querySelector('#btn-confirm-custom-action')?.addEventListener('click', () => {
-      addActionByName(customNameInput?.value || '');
-    });
+    this.q('#btn-confirm-custom-action')?.addEventListener('click', () => addActionByName(customNameInput?.value || ''));
     customNameInput?.addEventListener('keydown', (e) => {
       if ((e as KeyboardEvent).key === 'Enter') {
         e.preventDefault();
@@ -921,8 +958,8 @@ export class SpriteEditorView {
       }
     });
 
-    // Step 2a: Video Reference prompt, Generate with Omni, and True Open Video Dialog
-    const videoPromptInput = this.rootEl.querySelector('#input-video-prompt') as HTMLInputElement | null;
+    // Motion & Extract controls
+    const videoPromptInput = this.q<HTMLInputElement>('#input-video-prompt');
     videoPromptInput?.addEventListener('input', () => {
       const active = this.getActiveAction();
       if (active) {
@@ -936,16 +973,10 @@ export class SpriteEditorView {
         void this.handleGenerateVideo(this.getActiveAction());
       }
     });
-    this.rootEl.querySelector('#btn-gen-video')?.addEventListener('click', () => {
-      void this.handleGenerateVideo(this.getActiveAction());
-    });
+    this.q('#btn-gen-video')?.addEventListener('click', () => void this.handleGenerateVideo(this.getActiveAction()));
+    this.q('#btn-empty-gen-video')?.addEventListener('click', () => void this.handleGenerateVideo(this.getActiveAction()));
 
-    this.rootEl.querySelector('#btn-import-video')?.addEventListener('click', () => {
-      void this.handleImportVideoDialog(this.getActiveAction());
-    });
-
-    // Step 2b: Frame count selector & Extract Frames
-    const framesSelect = this.rootEl.querySelector('#select-action-frames') as HTMLSelectElement | null;
+    const framesSelect = this.q<HTMLSelectElement>('#select-action-frames');
     framesSelect?.addEventListener('change', () => {
       const active = this.getActiveAction();
       if (active) {
@@ -953,318 +984,235 @@ export class SpriteEditorView {
         this.markDirty();
       }
     });
-    this.rootEl.querySelector('#btn-extract-action')?.addEventListener('click', () => {
-      void this.handleExtractAction(this.getActiveAction());
+    this.q('#btn-extract-action')?.addEventListener('click', () => void this.handleExtractAction(this.getActiveAction()));
+
+    // Drawer toggles in playback row
+    this.q('#btn-toggle-motion-panel')?.addEventListener('click', () => {
+      this.motionPanelOpen = !this.motionPanelOpen;
+      this.syncCanvasView();
+    });
+    this.q('#btn-toggle-pixel-panel')?.addEventListener('click', () => {
+      this.pixelPanelOpen = !this.pixelPanelOpen;
+      this.syncCanvasView();
     });
 
-    // Step 2c: Pixel Art Toolkit (Native-Pitch Pixel Process)
-    const rgb333Chk = this.rootEl.querySelector('#chk-pixel-rgb333') as HTMLInputElement | null;
-    rgb333Chk?.addEventListener('change', () => {
-      this.pixelRgb333 = Boolean(rgb333Chk.checked);
+    // Pixel Art controls
+    this.q<HTMLInputElement>('#chk-pixel-rgb333')?.addEventListener('change', (e) => {
+      this.pixelRgb333 = Boolean((e.target as HTMLInputElement).checked);
     });
-    const ditherSelect = this.rootEl.querySelector('#select-pixel-dither') as HTMLSelectElement | null;
-    ditherSelect?.addEventListener('change', () => {
-      this.pixelDither = (ditherSelect.value as PixelDitherMode) || 'none';
+    this.q<HTMLSelectElement>('#select-pixel-dither')?.addEventListener('change', (e) => {
+      this.pixelDither = ((e.target as HTMLSelectElement).value as PixelDitherMode) || 'none';
     });
-    const stabChk = this.rootEl.querySelector('#chk-pixel-stabilize') as HTMLInputElement | null;
-    stabChk?.addEventListener('change', () => {
-      this.pixelStabilize = Boolean(stabChk.checked);
+    this.q<HTMLInputElement>('#chk-pixel-stabilize')?.addEventListener('change', (e) => {
+      this.pixelStabilize = Boolean((e.target as HTMLInputElement).checked);
     });
-    this.rootEl.querySelector('#btn-pixel-process')?.addEventListener('click', () => {
-      void this.handleRunPixelProcess(this.getActiveAction());
-    });
+    this.q('#btn-pixel-process')?.addEventListener('click', () => void this.handleRunPixelProcess(this.getActiveAction()));
 
-    // Playback, FPS, Backdrop, and visual toggles
-    this.rootEl.querySelector('#btn-sprite-play')?.addEventListener('click', () => {
-      this.isPlaying = !this.isPlaying;
-      this.elapsedInFrameMs = 0;
-      this.syncPlaybackButton();
-    });
-    this.rootEl.querySelector('#btn-sprite-prev')?.addEventListener('click', () => this.stepFrame(-1));
-    this.rootEl.querySelector('#btn-sprite-next')?.addEventListener('click', () => this.stepFrame(1));
-
-    const fpsSlider = this.rootEl.querySelector('#slider-sprite-fps') as HTMLInputElement | null;
-    fpsSlider?.addEventListener('input', () => {
-      const fps = Math.max(4, Math.min(24, Number.parseInt(fpsSlider.value || '10', 10) || 10));
-      const active = this.getActiveAction();
-      if (active && !this.viewingAtlas) {
-        active.fps = fps;
-        this.markDirty();
-      }
-      const valEl = this.rootEl.querySelector('#sprite-fps-value');
-      if (valEl) valEl.textContent = `${fps} fps`;
-      this.updateReadout();
-    });
-
-    this.rootEl.querySelectorAll<HTMLButtonElement>('[data-preview-bg]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const bg = btn.dataset.previewBg as PreviewBackdrop;
-        this.previewBackdrop = bg || 'checker';
-        this.rootEl.querySelectorAll<HTMLButtonElement>('[data-preview-bg]').forEach((b) =>
-          b.setAttribute('aria-pressed', String(b.dataset.previewBg === this.previewBackdrop))
-        );
-        this.drawPreview();
-      });
-    });
-
-    this.rootEl.querySelector('#btn-sprite-compare')?.addEventListener('click', () => {
-      if (!this.refBlobUrl) return;
-      this.compareRef = !this.compareRef;
-      this.syncCompareRefUI();
-      requestAnimationFrame(() => this.drawPreview());
-    });
-    this.rootEl.querySelector('#btn-sprite-guides')?.addEventListener('click', (e) => {
-      this.showGuides = !this.showGuides;
-      (e.currentTarget as HTMLElement).setAttribute('aria-pressed', String(this.showGuides));
-      this.drawPreview();
-    });
-    this.rootEl.querySelector('#btn-sprite-onion')?.addEventListener('click', (e) => {
-      this.onionSkin = !this.onionSkin;
-      (e.currentTarget as HTMLElement).setAttribute('aria-pressed', String(this.onionSkin));
-      this.drawPreview();
-    });
-    this.rootEl.querySelector('#btn-sprite-flipx')?.addEventListener('click', (e) => {
-      this.flipX = !this.flipX;
-      (e.currentTarget as HTMLElement).setAttribute('aria-pressed', String(this.flipX));
-      this.drawPreview();
-    });
-
-    // Layer view toggle: Sprite | Chroma
+    // Layer switch (Sprite | Chroma | Video)
     this.rootEl.querySelectorAll<HTMLButtonElement>('[data-preview-layer]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const nextLayer = btn.dataset.previewLayer === 'chroma' ? 'chroma' : 'sprite';
-        if (nextLayer === 'chroma' && !this.getActiveAction()?.chromaPngPath) return;
-        this.previewLayer = nextLayer;
-        this.syncLayerSwitchUI();
-        if (nextLayer === 'chroma') {
-          const act = this.getActiveAction();
-          if (act?.chromaImageUrl) {
-            void this.ensureChromaLoaded(act, false).then(() => this.drawPreview());
-          }
+        const next = (btn.dataset.previewLayer as ActionLayer) || 'sprite';
+        this.actionLayer = next;
+        if (next !== 'chroma') this.setMaskMode(false);
+        this.syncCanvasView();
+        const active = this.getActiveAction();
+        if (next === 'chroma' && active?.chromaImageUrl) {
+          void this.ensureChromaLoaded(active, false).then(() => this.drawPreview());
+        } else if (next === 'video' && active?.videoUrl) {
+          void this.ensureVideoLoaded(active, false);
         } else {
           this.drawPreview();
         }
       });
     });
 
-    // Mask-Fix brush mode on Layer 2 Chroma Sheet
-    this.rootEl.querySelector('#btn-sprite-mask')?.addEventListener('click', () => {
+    // Zone 2 visual tool toggles
+    this.q('#btn-sprite-compare')?.addEventListener('click', () => {
+      if (!this.refBlobUrl) return;
+      this.compareRef = !this.compareRef;
+      this.syncToolbarUI();
+      this.syncCanvasView();
+      requestAnimationFrame(() => this.drawPreview());
+    });
+    this.q('#btn-sprite-mask')?.addEventListener('click', () => {
       this.setMaskMode(!this.maskMode);
     });
-    this.rootEl.querySelector('#btn-mask-clear')?.addEventListener('click', () => {
+    this.q('#btn-sprite-guides')?.addEventListener('click', () => {
+      this.showGuides = !this.showGuides;
+      this.syncToolbarUI();
+      this.drawPreview();
+    });
+    this.q('#btn-sprite-onion')?.addEventListener('click', () => {
+      this.onionSkin = !this.onionSkin;
+      this.syncToolbarUI();
+      this.drawPreview();
+    });
+    this.q('#btn-sprite-flipx')?.addEventListener('click', () => {
+      this.flipX = !this.flipX;
+      this.syncToolbarUI();
+      this.drawPreview();
+    });
+
+    // Playback controls
+    this.q('#btn-sprite-play')?.addEventListener('click', () => {
+      this.isPlaying = !this.isPlaying;
+      this.elapsedInFrameMs = 0;
+      this.syncPlaybackButton();
+    });
+    this.q('#btn-sprite-prev')?.addEventListener('click', () => this.stepFrame(-1));
+    this.q('#btn-sprite-next')?.addEventListener('click', () => this.stepFrame(1));
+
+    const fpsSlider = this.q<HTMLInputElement>('#slider-sprite-fps');
+    fpsSlider?.addEventListener('input', () => {
+      const fps = Math.max(4, Math.min(24, Number.parseInt(fpsSlider.value || '8', 10) || 8));
+      const valEl = this.q('#sprite-fps-value');
+      if (valEl) valEl.textContent = `${fps} fps`;
+      if (this.stageView === 'action') {
+        const active = this.getActiveAction();
+        if (active) {
+          active.fps = fps;
+          this.markDirty();
+        }
+      }
+      this.updateReadout();
+    });
+
+    this.rootEl.querySelectorAll<HTMLButtonElement>('[data-preview-bg]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = (btn.dataset.previewBg as PreviewBackdrop) || 'auto';
+        this.previewBackdrop = next;
+        this.syncSurfaceUI();
+        this.drawPreview();
+      });
+    });
+
+    // Mask Fix actions
+    this.q('#btn-mask-clear')?.addEventListener('click', () => {
       this.clearMask();
       this.drawPreview();
     });
-    this.rootEl.querySelector('#btn-mask-apply')?.addEventListener('click', () => {
-      void this.handleApplyMaskEdit();
-    });
-    this.rootEl.querySelector('#input-mask-prompt')?.addEventListener('keydown', (e) => {
+    this.q('#btn-mask-apply')?.addEventListener('click', () => void this.handleApplyMaskEdit());
+    this.q<HTMLInputElement>('#input-mask-prompt')?.addEventListener('keydown', (e) => {
       if ((e as KeyboardEvent).key === 'Enter') {
         e.preventDefault();
         void this.handleApplyMaskEdit();
       }
     });
 
-    const previewCanvas = this.rootEl.querySelector('#sprite-preview-canvas') as HTMLCanvasElement | null;
-    if (previewCanvas) {
-      previewCanvas.addEventListener('pointerdown', (e) => {
-        if (this.maskMode) {
-          this.isPaintingMask = true;
-          previewCanvas.setPointerCapture(e.pointerId);
-          this.paintMaskAtEvent(e, previewCanvas);
+    // Canvas pointer interaction (Mask painting & Chroma cell selection)
+    const canvas = this.q<HTMLCanvasElement>('#sprite-preview-canvas');
+    if (canvas) {
+      canvas.addEventListener('pointerdown', (e) => {
+        if (!this.maskMode) {
+          if (this.actionLayer === 'chroma' && this.stageView === 'action') {
+            this.selectChromaCellAtEvent(e, canvas);
+          }
           return;
         }
-        if (this.previewLayer === 'chroma' && !this.viewingAtlas) {
-          this.selectChromaCellAtEvent(e, previewCanvas);
-        }
+        e.preventDefault();
+        canvas.setPointerCapture(e.pointerId);
+        this.isPaintingMask = true;
+        this.paintMaskAtEvent(e, canvas);
       });
-      previewCanvas.addEventListener('pointermove', (e) => {
+      canvas.addEventListener('pointermove', (e) => {
         if (!this.maskMode || !this.isPaintingMask) return;
-        this.paintMaskAtEvent(e, previewCanvas);
+        e.preventDefault();
+        this.paintMaskAtEvent(e, canvas);
       });
       const endPaint = () => {
         this.isPaintingMask = false;
       };
-      previewCanvas.addEventListener('pointerup', endPaint);
-      previewCanvas.addEventListener('pointercancel', endPaint);
+      canvas.addEventListener('pointerup', endPaint);
+      canvas.addEventListener('pointercancel', endPaint);
     }
 
-    // Step 3: Generate & Preview Master Sheet
-    this.rootEl.querySelector('#btn-pack-atlas')?.addEventListener('click', () => {
-      void this.handlePackAtlas(false);
-    });
-    this.rootEl.querySelector('#btn-preview-master')?.addEventListener('click', () => {
-      if (!this.atlasSprite) return;
-      this.viewingAtlas = !this.viewingAtlas;
-      this.setMaskMode(false);
-      this.syncUI();
-      if (this.viewingAtlas) {
-        void this.ensurePreviewLoaded(this.atlasSprite, false);
-      } else {
-        const act = this.getActiveAction();
-        if (act?.sprite) void this.ensurePreviewLoaded(act.sprite, false);
-      }
-    });
-
-    // Step 4: Export Sprite (.aseprite, PNG + JSON, Animated GIF)
-    this.rootEl.querySelector('#btn-export-aseprite')?.addEventListener('click', () => {
-      void this.handleExport('aseprite');
-    });
-    this.rootEl.querySelector('#btn-export-png-json')?.addEventListener('click', () => {
-      void this.handleExport('png-json');
-    });
-    this.rootEl.querySelector('#btn-export-gif')?.addEventListener('click', () => {
-      void this.handleExport('gif');
-    });
+    // Master Pack & Direct Checkout Export
+    this.q('#btn-pack-atlas')?.addEventListener('click', () => void this.handlePackAtlas(false));
+    this.q('#btn-empty-pack-master')?.addEventListener('click', () => void this.handlePackAtlas(false));
+    this.q('#btn-export-aseprite')?.addEventListener('click', () => void this.handleExport('aseprite'));
+    this.q('#btn-export-png-json')?.addEventListener('click', () => void this.handleExport('png-json'));
+    this.q('#btn-export-gif')?.addEventListener('click', () => void this.handleExport('gif'));
   }
 
   private markDirty(): void {
     this.isDirty = true;
-    this.updateProjectBar();
+    this.syncToolbarUI();
   }
 
-  private async maybeAutoSave(): Promise<void> {
+  /**
+   * Eagerly persists to <checkout>/assets/raw/<character>/<character>.spriteproj.json ONLY after
+   * real asset mutations so Antigravity iframe teardown never loses generated/imported work.
+   */
+  private async maybePersistOnAssetMutation(): Promise<void> {
     this.markDirty();
-    if (this.projectPath && !this.isSavingProject) {
-      await this.handleSaveProject(false, true);
-    }
-  }
-
-  private dirnameOfPath(p: string): string {
-    const trimmed = p.trim();
-    if (!trimmed) return '';
-    const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-    return idx > 0 ? trimmed.slice(0, idx) : '';
-  }
-
-  private getProjectDir(): string {
-    return this.dirnameOfPath(this.projectPath) || this.lastProjectDir;
-  }
-
-  private getSpriteWorkspace(): string {
-    return this.projectWorkspace || getWorkspacePath();
-  }
-
-  private updateProjectBar(): void {
-    const dot = this.rootEl.querySelector('#sprite-project-dot');
-    const nameEl = this.rootEl.querySelector('#sprite-project-name');
-    const stateEl = this.rootEl.querySelector('#sprite-project-state');
-    const saveBtn = this.rootEl.querySelector('#btn-project-save') as HTMLButtonElement | null;
-    const saveAsBtn = this.rootEl.querySelector('#btn-project-save-as') as HTMLButtonElement | null;
-
-    const displayName = this.projectFilename || `${this.characterName || 'hero'}.spriteproj.json`;
-    if (nameEl) {
-      nameEl.textContent = displayName;
-      if (this.projectPath) {
-        nameEl.setAttribute('data-tip', this.projectPath);
-        nameEl.setAttribute('data-axis', 'bottom');
-        nameEl.setAttribute('title', this.projectPath);
-      } else {
-        nameEl.removeAttribute('data-tip');
-        nameEl.removeAttribute('title');
-      }
-    }
-    if (dot) {
-      dot.className = this.isDirty
-        ? 'sprite-pill-dot dirty'
-        : this.projectPath
-          ? 'sprite-pill-dot ready'
-          : 'sprite-pill-dot';
-    }
-    if (stateEl) {
-      stateEl.textContent = this.isSavingProject
-        ? 'Saving...'
-        : this.isLoadingProject
-          ? 'Opening...'
-          : this.isDirty
-            ? 'Unsaved'
-            : this.projectPath
-              ? 'Saved'
-              : 'New';
-    }
-    if (saveBtn) saveBtn.disabled = this.isSavingProject || this.isLoadingProject;
-    if (saveAsBtn) saveAsBtn.disabled = this.isSavingProject || this.isLoadingProject;
-  }
-
-  private renderWorkspaceProjectsBar(): void {
-    const bar = this.rootEl.querySelector('#sprite-workspace-projects') as HTMLElement | null;
-    if (!bar) return;
-    const list = this.workspaceSpriteProjects;
-    if (!list || list.length === 0) {
-      bar.classList.add('hidden');
-      bar.innerHTML = '';
+    if (!this.getSpriteWorkspace() || !this.hasPersistedAssets() || this.isSavingProject) {
       return;
     }
-    bar.classList.remove('hidden');
-    bar.innerHTML = '<span class="sprite-sub-hint">In workspace:</span>';
-    for (const item of list) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      const isActive = this.projectPath !== '' && this.projectPath === item.path;
-      btn.className = `btn btn-xs ${isActive ? 'btn-tonal' : 'btn-outline'} sprite-ws-proj-chip`;
-      btn.textContent = item.filename;
-      btn.setAttribute('data-tip', `Open ${item.relPath}`);
-      btn.setAttribute('data-axis', 'bottom');
-      btn.addEventListener('click', () => {
-        void this.handleOpenProjectPath(item.path);
+    await this.handleSaveProject(true);
+  }
+
+  private async handleSaveProject(silent = false): Promise<void> {
+    if (this.isSavingProject) return;
+    const ws = this.getSpriteWorkspace();
+    if (!ws) {
+      if (!silent) StudioNotifier.info('Connect a workspace first to save sprite projects.', 2400);
+      return;
+    }
+    this.isSavingProject = true;
+    this.syncToolbarUI();
+    try {
+      const refPromptInput = this.q<HTMLInputElement>('#input-ref-prompt');
+      if (refPromptInput) this.refPrompt = refPromptInput.value;
+
+      const res = await saveSpriteProject({
+        workspace: ws,
+        projectPath: this.projectPath || undefined,
+        characterName: this.characterName,
+        style: this.style,
+        refPrompt: this.refPrompt,
+        sourceRefPath: this.sourceRefPath || undefined,
+        refPath: this.refPath || undefined,
+        anchorPosePath: this.anchorPosePath || undefined,
+        atlasPngPath: this.atlasPngPath || undefined,
+        atlasJsonPath: this.atlasJsonPath || undefined,
+        activeAction: this.activeActionName,
+        actions: this.serializeProjectActions(),
       });
-      bar.appendChild(btn);
+      this.projectPath = res.projectPath;
+      this.projectFilename = res.filename;
+      this.isDirty = false;
+      this.upsertCheckoutProjectListItem(res.projectPath, res.filename);
+      if (!silent) {
+        StudioNotifier.success(`Saved assets/raw/${this.characterName}/${res.filename}`, 2400);
+      }
+    } catch (err: any) {
+      if (!silent) {
+        StudioNotifier.error('Failed to save sprite project', err?.message || String(err));
+      }
+    } finally {
+      this.isSavingProject = false;
+      this.syncToolbarUI();
     }
   }
 
-  private handleNewProject(): void {
-    this.resetProjectState(false);
-  }
-
-  private resetProjectState(silent: boolean): void {
-    this.projectPath = '';
-    this.projectWorkspace = '';
-    this.projectFilename = '';
-    this.isDirty = false;
-    this.characterName = 'hero';
-    this.style = '2d-hd';
-    this.refPrompt = '';
-    this.sourceRefPath = '';
-    this.refPath = '';
-    this.anchorPosePath = '';
-    this.atlasPngPath = '';
-    this.atlasJsonPath = '';
-    this.atlasSprite = null;
-    this.atlasGaitQc = null;
-    this.atlasActiveTag = null;
-    this.viewingAtlas = false;
-    this.actions = [this.createActionEntry('idle')];
-    this.activeActionName = 'idle';
-    this.revokeRefBlob();
-    this.revokeVideoBlob();
-    this.revokeChromaBlob();
-    this.revokePreviewBlob();
-    this.loadedImg = null;
-
-    const nameInput = this.rootEl.querySelector('#input-char-name') as HTMLInputElement | null;
-    if (nameInput) nameInput.value = 'hero';
-    const refPromptInput = this.rootEl.querySelector('#input-ref-prompt') as HTMLInputElement | null;
-    if (refPromptInput) refPromptInput.value = '';
-    const imgEl = this.rootEl.querySelector('#sprite-ref-thumb') as HTMLImageElement | null;
-    const phEl = this.rootEl.querySelector('#sprite-ref-placeholder') as HTMLElement | null;
-    const viewBtn = this.rootEl.querySelector('#btn-view-ref') as HTMLButtonElement | null;
-    const statusEl = this.rootEl.querySelector('#sprite-ref-status');
-    imgEl?.classList.add('hidden');
-    phEl?.classList.remove('hidden');
-    if (viewBtn) viewBtn.disabled = true;
-    if (statusEl) {
-      statusEl.textContent = 'Import an image or generate a 4-view turnaround sheet from the built-in template.';
-    }
-    this.rootEl.querySelectorAll<HTMLButtonElement>('[data-sprite-style]').forEach((b) =>
-      b.setAttribute('aria-pressed', String(b.dataset.spriteStyle === '2d-hd'))
-    );
-    this.setMaskMode(false);
-    this.renderWorkspaceProjectsBar();
-    this.syncUI();
-    this.onStateChange?.();
-    if (!silent) {
-      StudioNotifier.info('Started new sprite project', 1800);
-    }
+  private upsertCheckoutProjectListItem(projectPath: string, filename: string): void {
+    const clean = projectPath.trim();
+    if (!clean) return;
+    const existing = this.workspaceSpriteProjects.find((p) => p.path === clean);
+    const updated: SpriteProjectListItem = {
+      characterName: this.characterName,
+      filename,
+      path: clean,
+      relPath: existing?.relPath || `assets/raw/${this.characterName}/${filename}`,
+      style: this.style,
+      actionCount: this.actions.length,
+      updatedAt: new Date().toISOString(),
+      thumbnailUrl: existing?.thumbnailUrl,
+    };
+    this.workspaceSpriteProjects = [
+      updated,
+      ...this.workspaceSpriteProjects.filter((p) => p.path !== clean),
+    ];
   }
 
   private serializeProjectActions(): SpriteProjectActionSpec[] {
@@ -1280,115 +1228,130 @@ export class SpriteEditorView {
       chromaCols: a.chromaCols || undefined,
       chromaRows: a.chromaRows || undefined,
       spritePngPath: a.sprite?.pngPath || undefined,
-      excludedFrames: a.excludedFrames.size > 0 ? Array.from(a.excludedFrames).sort((x, y) => x - y) : undefined,
+      excludedFrames:
+        a.excludedFrames.size > 0
+          ? Array.from(a.excludedFrames).sort((x, y) => x - y)
+          : undefined,
     }));
   }
 
-  private async handleSaveProject(promptLocation: boolean, silent = false): Promise<void> {
-    if (this.isSavingProject) return;
-    this.isSavingProject = true;
-    this.updateProjectBar();
-    try {
-      const refPromptInput = this.rootEl.querySelector('#input-ref-prompt') as HTMLInputElement | null;
-      if (refPromptInput) this.refPrompt = refPromptInput.value;
+  private resetProjectState(silent: boolean): void {
+    this.projectPath = '';
+    this.projectFilename = '';
+    this.isDirty = false;
+    this.characterName = 'hero';
+    this.style = '2d-hd';
+    this.refPrompt = '';
+    this.sourceRefPath = '';
+    this.refPath = '';
+    this.anchorPosePath = '';
+    this.atlasPngPath = '';
+    this.atlasJsonPath = '';
+    this.atlasSprite = null;
+    this.atlasGaitQc = null;
+    this.atlasActiveTag = null;
+    this.stageView = 'ref';
+    this.actionLayer = 'sprite';
+    this.motionPanelOpen = true;
+    this.pixelPanelOpen = false;
+    this.actions = [this.createActionEntry('idle')];
+    this.activeActionName = 'idle';
+    this.revokeRefBlob();
+    this.revokeVideoBlob();
+    this.revokeChromaBlob();
+    this.revokePreviewBlob();
+    this.loadedImg = null;
 
-      let targetPath = this.projectPath;
-      if ((promptLocation || !targetPath) && !silent) {
-        const picked = await pickNativeSaveFile({
-          kind: 'project',
-          workspace: this.getSpriteWorkspace() || undefined,
-          characterName: this.characterName,
-          defaultDir: this.getProjectDir() || undefined,
-          defaultName: this.projectFilename || `${this.characterName || 'hero'}.spriteproj.json`,
+    const nameInput = this.q<HTMLInputElement>('#input-char-name');
+    if (nameInput) nameInput.value = 'hero';
+    const refPromptInput = this.q<HTMLInputElement>('#input-ref-prompt');
+    if (refPromptInput) refPromptInput.value = '';
+    this.setMaskMode(false);
+    this.syncUI();
+    this.onStateChange?.();
+    if (!silent) {
+      StudioNotifier.info('New character ready', 1600);
+    }
+  }
+
+  private async renderGalleryDrawer(): Promise<void> {
+    const drawer = this.q('#sprite-gallery-drawer');
+    if (!drawer) return;
+    if (!this.galleryOpen) {
+      drawer.classList.add('hidden');
+      drawer.innerHTML = '';
+      return;
+    }
+
+    drawer.classList.remove('hidden');
+    const items = this.workspaceSpriteProjects;
+    const cardsHtml = items
+      .map((item) => {
+        const isActive = Boolean(this.projectPath && this.projectPath === item.path);
+        const blobUrl = this.galleryThumbBlobs.get(item.path) || '';
+        const thumbMarkup = blobUrl
+          ? `<img class="sprite-gallery-img" src="${this.escapeAttr(blobUrl)}" alt="${this.escapeAttr(item.characterName)}" />`
+          : `<span class="sprite-gallery-ph">${ICONS.sprites}</span>`;
+        const actCount = item.actionCount ?? 0;
+        const meta = `${item.style === 'pixel-art' ? 'Pixel' : '2D HD'} · ${actCount} ${actCount === 1 ? 'action' : 'actions'}`;
+        return `
+          <button type="button" class="sprite-gallery-card${isActive ? ' is-active' : ''}" data-gallery-open="${this.escapeAttr(item.path)}" data-tip="${this.escapeAttr(item.relPath)}" data-axis="bottom">
+            <div class="sprite-gallery-thumb" data-gallery-thumb="${this.escapeAttr(item.path)}">${thumbMarkup}</div>
+            <span class="sprite-gallery-name mono">${this.escapeHtml(item.characterName)}</span>
+            <span class="sprite-gallery-meta">${this.escapeHtml(meta)}</span>
+          </button>
+        `;
+      })
+      .join('');
+
+    drawer.innerHTML = `
+      <div class="checkout-drawer-head">
+        <div class="checkout-drawer-title">${ICONS.sprites}<span>Characters in Checkout</span></div>
+        <button type="button" id="btn-close-sprite-gallery" class="icon-btn" aria-label="Close character gallery">${ICONS.close}</button>
+      </div>
+      <div class="sprite-gallery-grid">
+        ${cardsHtml}
+        <button type="button" id="btn-gallery-new" class="sprite-gallery-card sprite-gallery-new">
+          <div class="sprite-gallery-thumb">${ICONS.plus}</div>
+          <span class="sprite-gallery-name">New Character</span>
+          <span class="sprite-gallery-meta">assets/raw/</span>
+        </button>
+      </div>
+    `;
+
+    drawer.querySelector('#btn-close-sprite-gallery')?.addEventListener('click', () => {
+      this.galleryOpen = false;
+      void this.renderGalleryDrawer();
+      this.syncToolbarUI();
+    });
+    drawer.querySelector('#btn-gallery-new')?.addEventListener('click', () => {
+      this.galleryOpen = false;
+      this.resetProjectState(false);
+      void this.renderGalleryDrawer();
+    });
+    drawer.querySelectorAll<HTMLButtonElement>('[data-gallery-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = (btn.dataset.galleryOpen || '').trim();
+        if (p) void this.openProjectAtPath(p);
+      });
+    });
+
+    // Hydrate authenticated loopback thumbnails asynchronously
+    for (const item of items) {
+      if (!item.thumbnailUrl || this.galleryThumbBlobs.has(item.path)) continue;
+      void fetchSpriteImageBlobUrl(item.thumbnailUrl)
+        .then((blobUrl) => {
+          this.galleryThumbBlobs.set(item.path, blobUrl);
+          const slot = drawer.querySelector(
+            `[data-gallery-thumb="${CSS.escape(item.path)}"]`
+          ) as HTMLElement | null;
+          if (slot && this.galleryOpen) {
+            slot.innerHTML = `<img class="sprite-gallery-img" src="${this.escapeAttr(blobUrl)}" alt="${this.escapeAttr(item.characterName)}" />`;
+          }
+        })
+        .catch(() => {
+          // Keep placeholder icon on decode failure
         });
-        if (picked.cancelled || !picked.path) {
-          return;
-        }
-        targetPath = picked.path;
-        if (picked.dir) {
-          this.lastProjectDir = picked.dir;
-        }
-      }
-
-      const res = await saveSpriteProject({
-        workspace: this.getSpriteWorkspace() || undefined,
-        projectPath: targetPath || undefined,
-        characterName: this.characterName,
-        style: this.style,
-        refPrompt: this.refPrompt,
-        sourceRefPath: this.sourceRefPath || undefined,
-        refPath: this.refPath || undefined,
-        anchorPosePath: this.anchorPosePath || undefined,
-        atlasPngPath: this.atlasPngPath || undefined,
-        atlasJsonPath: this.atlasJsonPath || undefined,
-        activeAction: this.activeActionName,
-        actions: this.serializeProjectActions(),
-      });
-      this.projectPath = res.projectPath;
-      this.projectFilename = res.filename;
-      this.lastProjectDir = res.dir || this.dirnameOfPath(res.projectPath) || this.lastProjectDir;
-      this.isDirty = false;
-      if (!silent) {
-        StudioNotifier.success(`Saved ${res.filename} (${res.projectPath})`, 3200);
-      }
-    } catch (err: any) {
-      if (!silent) {
-        StudioNotifier.error('Failed to save sprite project', err?.message || String(err));
-      }
-    } finally {
-      this.isSavingProject = false;
-      this.updateProjectBar();
-    }
-  }
-
-  private async handleOpenProjectDialog(): Promise<void> {
-    if (this.isLoadingProject) return;
-    this.isLoadingProject = true;
-    this.updateProjectBar();
-    try {
-      const picked = await pickNativeFile({
-        kind: 'project',
-        workspace: this.getSpriteWorkspace() || undefined,
-        characterName: this.characterName,
-        defaultDir: this.getProjectDir() || undefined,
-      });
-      if (picked.cancelled || !picked.path) {
-        return;
-      }
-      await this.loadProjectAtPath(picked.path);
-    } catch (err: any) {
-      StudioNotifier.error('Failed to open sprite project', err?.message || String(err));
-    } finally {
-      this.isLoadingProject = false;
-      this.updateProjectBar();
-    }
-  }
-
-  private async handleOpenProjectPath(projectPath: string): Promise<void> {
-    if (this.isLoadingProject || !projectPath.trim()) return;
-    this.isLoadingProject = true;
-    this.updateProjectBar();
-    try {
-      await this.loadProjectAtPath(projectPath);
-    } catch (err: any) {
-      StudioNotifier.error('Failed to open sprite project', err?.message || String(err));
-    } finally {
-      this.isLoadingProject = false;
-      this.updateProjectBar();
-    }
-  }
-
-  public async openProjectAtPath(projectPath: string): Promise<void> {
-    if (this.isLoadingProject) return;
-    this.isLoadingProject = true;
-    this.updateProjectBar();
-    try {
-      await this.loadProjectAtPath(projectPath);
-    } catch (err: any) {
-      StudioNotifier.error('Failed to open sprite project', err?.message || String(err));
-    } finally {
-      this.isLoadingProject = false;
-      this.updateProjectBar();
     }
   }
 
@@ -1398,7 +1361,6 @@ export class SpriteEditorView {
       projectPath,
     });
     const loadErrors = await this.hydrateLoadedProject(loaded);
-    this.renderWorkspaceProjectsBar();
     const problems: string[] = [];
     if (loaded.missingAssets && loaded.missingAssets.length > 0) {
       problems.push(`Missing assets: ${loaded.missingAssets.join(', ')}`);
@@ -1407,9 +1369,7 @@ export class SpriteEditorView {
       problems.push(loadErrors.join('; '));
     }
     if (problems.length > 0) {
-      StudioNotifier.error(`Opened ${loaded.filename} with asset issues`, problems.join(' | '));
-    } else {
-      StudioNotifier.success(`Opened ${loaded.filename}`, 2800);
+      StudioNotifier.error(`Opened ${loaded.characterName} with missing assets`, problems.join(' | '));
     }
   }
 
@@ -1421,9 +1381,8 @@ export class SpriteEditorView {
     this.loadedImg = null;
 
     this.projectPath = loaded.projectPath || '';
-    this.projectWorkspace = loaded.projectWorkspace || '';
+    this.projectWorkspace = loaded.projectWorkspace || this.getSpriteWorkspace();
     this.projectFilename = loaded.filename || `${loaded.characterName}.spriteproj.json`;
-    this.lastProjectDir = loaded.dir || this.dirnameOfPath(this.projectPath) || this.lastProjectDir;
     this.isDirty = false;
     this.characterName = loaded.characterName || 'hero';
     this.style = loaded.style === 'pixel-art' ? 'pixel-art' : '2d-hd';
@@ -1435,15 +1394,11 @@ export class SpriteEditorView {
     this.atlasJsonPath = loaded.atlasJsonPath || '';
     this.atlasSprite = loaded.atlasSprite || null;
     this.atlasActiveTag = loaded.atlasSprite?.tags?.[0]?.name ?? null;
-    this.viewingAtlas = false;
 
-    const nameInput = this.rootEl.querySelector('#input-char-name') as HTMLInputElement | null;
+    const nameInput = this.q<HTMLInputElement>('#input-char-name');
     if (nameInput) nameInput.value = this.characterName;
-    const refPromptInput = this.rootEl.querySelector('#input-ref-prompt') as HTMLInputElement | null;
+    const refPromptInput = this.q<HTMLInputElement>('#input-ref-prompt');
     if (refPromptInput) refPromptInput.value = this.refPrompt;
-    this.rootEl.querySelectorAll<HTMLButtonElement>('[data-sprite-style]').forEach((b) =>
-      b.setAttribute('aria-pressed', String(b.dataset.spriteStyle === this.style))
-    );
 
     this.actions =
       loaded.actions && loaded.actions.length > 0
@@ -1471,8 +1426,20 @@ export class SpriteEditorView {
       ? loaded.activeAction
       : this.actions[0].name;
 
-    // Populate all text fields, action tabs, and visible stage containers immediately
-    // before awaiting media blob downloads.
+    const active = this.getActiveAction();
+    if (active.sprite) {
+      this.stageView = 'action';
+      this.actionLayer = 'sprite';
+      this.motionPanelOpen = false;
+    } else if (active.videoPath) {
+      this.stageView = 'action';
+      this.actionLayer = 'video';
+      this.motionPanelOpen = true;
+    } else {
+      this.stageView = 'ref';
+      this.motionPanelOpen = true;
+    }
+
     this.setMaskMode(false);
     this.syncUI();
 
@@ -1481,35 +1448,23 @@ export class SpriteEditorView {
       try {
         await this.setReferenceImage(loaded.refPath, loaded.refImageUrl);
       } catch (err: any) {
-        loadErrors.push(`reference image: ${err?.message || String(err)}`);
+        loadErrors.push(`reference: ${err?.message || String(err)}`);
       }
-    } else {
-      this.refPath = '';
-      this.rootEl.querySelector('#sprite-ref-thumb')?.classList.add('hidden');
-      this.rootEl.querySelector('#sprite-ref-placeholder')?.classList.remove('hidden');
-      const viewBtn = this.rootEl.querySelector('#btn-view-ref') as HTMLButtonElement | null;
-      if (viewBtn) viewBtn.disabled = true;
     }
-
-    const active = this.getActiveAction();
     if (active.videoPath && active.videoUrl) {
       try {
         await this.ensureVideoLoaded(active, true);
       } catch (err: any) {
         loadErrors.push(`${active.name} video: ${err?.message || String(err)}`);
       }
-    } else {
-      this.rootEl.querySelector('#sprite-video-preview-wrap')?.classList.add('hidden');
     }
-
     if (active.chromaImageUrl) {
       try {
         await this.ensureChromaLoaded(active, true);
       } catch (err: any) {
-        loadErrors.push(`${active.name} chroma sheet: ${err?.message || String(err)}`);
+        loadErrors.push(`${active.name} chroma: ${err?.message || String(err)}`);
       }
     }
-
     if (active.sprite) {
       try {
         await this.ensurePreviewLoaded(active.sprite, true);
@@ -1523,9 +1478,9 @@ export class SpriteEditorView {
     return loadErrors;
   }
 
-  private async handleOpenTemplateDialog(): Promise<void> {
-    const drawer = this.rootEl.querySelector('#drawer-ref-template') as HTMLElement | null;
-    const imgEl = this.rootEl.querySelector('#img-ref-template') as HTMLImageElement | null;
+  private async handleOpenTemplateDrawer(): Promise<void> {
+    const drawer = this.q('#drawer-ref-template');
+    const imgEl = this.q<HTMLImageElement>('#img-ref-template');
     if (!drawer) return;
     try {
       if (!this.templateBlobUrl) {
@@ -1533,7 +1488,6 @@ export class SpriteEditorView {
       }
       if (imgEl) imgEl.src = this.templateBlobUrl;
       drawer.classList.remove('hidden');
-      drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (err: any) {
       StudioNotifier.error('Failed to load template', err?.message || String(err));
     }
@@ -1550,50 +1504,35 @@ export class SpriteEditorView {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      StudioNotifier.success('Downloaded character_reference_template.png', 2000);
     } catch (err: any) {
       StudioNotifier.error('Failed to download template', err?.message || String(err));
     }
   }
 
-  private async handleImportRefDialog(): Promise<void> {
+  private async handleImportRefFile(file: File): Promise<void> {
     if (this.isImportingRef) return;
-    this.isImportingRef = true;
-    const btn = this.rootEl.querySelector('#btn-import-ref') as HTMLButtonElement | null;
-    if (btn) {
-      btn.disabled = true;
-      btn.innerHTML = `${ICONS.spinner}<span>Importing...</span>`;
+    const ws = this.getSpriteWorkspace();
+    if (!ws) {
+      StudioNotifier.info('Connect a workspace first.', 2200);
+      return;
     }
+    this.isImportingRef = true;
     try {
-      const picked = await pickNativeFile({
+      const imported = await uploadSpriteImportFile({
+        file,
         kind: 'image',
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: ws,
         characterName: this.characterName,
-        defaultDir: this.lastMediaDir || this.getProjectDir() || undefined,
       });
-      if (picked.cancelled || !picked.path) {
-        return;
-      }
-      if (picked.dir) {
-        this.lastMediaDir = picked.dir;
-      }
-      this.sourceRefPath = picked.path;
-      await this.setReferenceImage(picked.path, picked.url);
-      await this.maybeAutoSave();
+      this.sourceRefPath = imported.path;
+      await this.setReferenceImage(imported.path, imported.url);
+      await this.maybePersistOnAssetMutation();
       this.syncUI();
-      const label = picked.filename || picked.path.split('/').pop() || 'reference image';
-      StudioNotifier.success(
-        `Imported ${label}. Use directly or enter instructions and click Normalize (NB3).`,
-        3200
-      );
+      StudioNotifier.success(`Imported ${imported.filename}`, 2200);
     } catch (err: any) {
       StudioNotifier.error('Failed to import reference image', err?.message || String(err));
     } finally {
       this.isImportingRef = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.innerHTML = `${ICONS.folder}<span>Import...</span>`;
-      }
     }
   }
 
@@ -1613,85 +1552,25 @@ export class SpriteEditorView {
     this.revokeRefBlob();
     this.refBlobUrl = blobUrl;
 
-    const imgEl = this.rootEl.querySelector('#sprite-ref-thumb') as HTMLImageElement | null;
-    const phEl = this.rootEl.querySelector('#sprite-ref-placeholder') as HTMLElement | null;
-    const thumbBox = this.rootEl.querySelector('#sprite-ref-thumb-box') as HTMLButtonElement | null;
-    const viewBtn = this.rootEl.querySelector('#btn-view-ref') as HTMLButtonElement | null;
-    const compareImg = this.rootEl.querySelector('#sprite-compare-img') as HTMLImageElement | null;
-    const statusEl = this.rootEl.querySelector('#sprite-ref-status');
-    if (imgEl) {
-      imgEl.src = blobUrl;
-      imgEl.classList.remove('hidden');
-    }
+    const stageImg = this.q<HTMLImageElement>('#sprite-ref-stage-img');
+    const compareImg = this.q<HTMLImageElement>('#sprite-compare-img');
+    if (stageImg) stageImg.src = blobUrl;
     if (compareImg) compareImg.src = blobUrl;
-    if (phEl) phEl.classList.add('hidden');
-    if (thumbBox) thumbBox.setAttribute('data-tip', 'Click to view full Character Reference sheet');
-    if (viewBtn) viewBtn.disabled = false;
-    if (statusEl) {
-      const base = this.refPath.split('/').pop() || this.refPath;
-      statusEl.textContent = `Active reference: ${base}`;
-    }
-    this.syncCompareRefUI();
     this.onStateChange?.();
-  }
-
-  private syncReferenceControls(): void {
-    const promptInput = this.rootEl.querySelector('#input-ref-prompt') as HTMLInputElement | null;
-    const genBtn = this.rootEl.querySelector('#btn-gen-ref') as HTMLButtonElement | null;
-    const statusEl = this.rootEl.querySelector('#sprite-ref-status');
-    const hasSource = Boolean(this.sourceRefPath);
-    const isNormalized = hasSource && Boolean(this.refPath) && this.refPath !== this.sourceRefPath;
-
-    if (promptInput) {
-      promptInput.placeholder = hasSource
-        ? 'Normalize imported image (e.g. paprika in chibi form)...'
-        : 'Describe character to generate with Nano Banana 3...';
-    }
-    if (genBtn && !this.isGeneratingRef) {
-      genBtn.disabled = !this.aiAuthConfigured;
-      genBtn.innerHTML = hasSource ? '<span>Normalize (NB3)</span>' : '<span>Generate</span>';
-      genBtn.setAttribute(
-        'data-tip',
-        !this.aiAuthConfigured
-          ? this.aiAuthHint
-          : hasSource
-            ? 'Convert the imported image into the standardized 4-view right-facing template with Nano Banana 3'
-            : 'Generate a 4-view turnaround sheet from text with Nano Banana 3'
-      );
-    }
-    if (statusEl) {
-      if (isNormalized) {
-        const srcName = this.sourceRefPath.split('/').pop() || 'source';
-        statusEl.textContent = `Normalized to 4-view template from ${srcName}. Edit prompt to re-normalize anytime.`;
-      } else if (hasSource) {
-        const srcName = this.sourceRefPath.split('/').pop() || 'source';
-        statusEl.textContent = `Imported ${srcName}. Add instructions (e.g. "chibi form") and click Normalize (NB3), or use directly.`;
-      } else if (this.refPath) {
-        const base = this.refPath.split('/').pop() || this.refPath;
-        statusEl.textContent = `Active reference: ${base}`;
-      } else {
-        statusEl.textContent = 'Import any image to convert with NB3, or describe a character to generate from scratch.';
-      }
-    }
   }
 
   private async handleGenerateRef(): Promise<void> {
     if (this.isGeneratingRef) return;
-    const promptInput = this.rootEl.querySelector('#input-ref-prompt') as HTMLInputElement | null;
+    const promptInput = this.q<HTMLInputElement>('#input-ref-prompt');
     const prompt = (promptInput?.value || '').trim();
     const hasSource = Boolean(this.sourceRefPath);
     if (!prompt && !hasSource) {
-      StudioNotifier.info('Describe your character first, or click Import... to load a reference image.', 2500);
+      StudioNotifier.info('Describe a character or import an image first.', 2200);
       promptInput?.focus();
       return;
     }
-
     this.isGeneratingRef = true;
-    const btn = this.rootEl.querySelector('#btn-gen-ref') as HTMLButtonElement | null;
-    if (btn) {
-      btn.disabled = true;
-      btn.innerHTML = `${ICONS.spinner}<span>${hasSource ? 'Normalizing...' : 'Generating...'}</span>`;
-    }
+    this.syncRefView();
     try {
       const res = await generateSpriteReference({
         workspace: this.getSpriteWorkspace() || undefined,
@@ -1701,134 +1580,106 @@ export class SpriteEditorView {
         style: this.style,
       });
       this.characterName = res.characterName;
-      const nameInput = this.rootEl.querySelector('#input-char-name') as HTMLInputElement | null;
+      const nameInput = this.q<HTMLInputElement>('#input-char-name');
       if (nameInput) nameInput.value = res.characterName;
       await this.setReferenceImage(res.refPath, res.imageUrl);
-      await this.maybeAutoSave();
+      await this.maybePersistOnAssetMutation();
       this.syncUI();
-      StudioNotifier.success(
-        hasSource
-          ? `Normalized ${res.characterName} into 4-view turnaround template`
-          : `Generated Character Reference for ${res.characterName}`,
-        2600
-      );
+      StudioNotifier.success(`Reference ready (${res.width}x${res.height})`, 2200);
     } catch (err: any) {
-      StudioNotifier.error(
-        hasSource ? 'Reference normalization failed' : 'Character reference generation failed',
-        err?.message || String(err)
-      );
+      StudioNotifier.error('Reference generation failed', err?.message || String(err));
     } finally {
       this.isGeneratingRef = false;
-      if (btn) {
-        btn.disabled = false;
-      }
-      this.syncReferenceControls();
+      this.syncRefView();
     }
   }
 
   private async handleGenerateVideo(action: ActionEntry): Promise<void> {
-    if (action.generatingVideo) return;
+    if (!action || action.generatingVideo) return;
     if (!this.refPath) {
-      StudioNotifier.info('Import or generate a Character Reference in Step 1 first.', 2800);
+      StudioNotifier.info('Add a Character Reference on the Ref tab first.', 2400);
+      this.stageView = 'ref';
+      this.syncUI();
       return;
     }
 
     action.generatingVideo = true;
-    action.statusMessage = 'Preparing chroma anchor + Omni 1.2 video...';
-    this.viewingAtlas = false;
+    action.statusMessage = 'Generating video...';
+    this.stageView = 'action';
     this.syncUI();
 
     try {
+      const promptInput = this.q<HTMLInputElement>('#input-video-prompt');
+      if (promptInput && this.activeActionName === action.name) {
+        action.prompt = promptInput.value.trim() || defaultMetaForAction(action.name).defaultPrompt;
+      }
       const res = await generateSpriteVideo({
         workspace: this.getSpriteWorkspace() || undefined,
         characterName: this.characterName,
+        action: action.name,
         refPath: this.refPath,
         anchorPosePath: this.anchorPosePath || undefined,
-        action: action.name,
         prompt: action.prompt,
         style: this.style,
-        chromaKey: action.chromaKey,
-        onProgress: (p) => {
-          if (p.message) {
-            action.statusMessage = p.message;
-            if (this.activeActionName === action.name) {
-              const st = this.rootEl.querySelector('#sprite-video-status');
-              if (st) st.textContent = p.message;
-            }
-          }
-        },
       });
-      this.anchorPosePath = res.anchorPosePath;
+      if (res.anchorPosePath) this.anchorPosePath = res.anchorPosePath;
       action.videoPath = res.videoPath;
       action.videoUrl = res.videoUrl;
-      action.videoFilename = res.videoPath.split('/').pop() || `${action.name}_omni.mp4`;
+      action.videoFilename = res.videoPath.split('/').pop() || `${action.name}.mp4`;
       action.chromaKey = res.chromaKey;
       action.statusMessage = '';
-      if (this.activeActionName === action.name) {
-        await this.ensureVideoLoaded(action, true);
-      }
-      await this.maybeAutoSave();
-      StudioNotifier.success(`Generated ${action.name} motion video (${res.durationSec}s Omni 1.2)`, 2400);
+      this.actionLayer = 'video';
+      this.motionPanelOpen = true;
+      await this.ensureVideoLoaded(action, true);
+      await this.maybePersistOnAssetMutation();
+      StudioNotifier.success(`Video ready for ${action.name} (${res.durationSec}s)`, 2200);
     } catch (err: any) {
       action.statusMessage = '';
-      StudioNotifier.error(`Omni 1.2 video failed for ${action.name}`, err?.message || String(err));
+      StudioNotifier.error(`Video generation failed (${action.name})`, err?.message || String(err));
     } finally {
       action.generatingVideo = false;
       this.syncUI();
     }
   }
 
-  private async handleImportVideoDialog(action: ActionEntry): Promise<void> {
-    if (this.isImportingVideo) return;
-    this.isImportingVideo = true;
-    const btn = this.rootEl.querySelector('#btn-import-video') as HTMLButtonElement | null;
-    if (btn) {
-      btn.disabled = true;
-      btn.innerHTML = `${ICONS.spinner}<span>Opening...</span>`;
+  private async handleImportVideoFile(action: ActionEntry, file: File): Promise<void> {
+    if (!action || this.isImportingVideo) return;
+    const ws = this.getSpriteWorkspace();
+    if (!ws) {
+      StudioNotifier.info('Connect a workspace first.', 2200);
+      return;
     }
+    this.isImportingVideo = true;
     try {
-      const picked = await pickNativeFile({
+      const imported = await uploadSpriteImportFile({
+        file,
         kind: 'video',
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: ws,
         characterName: this.characterName,
         action: action.name,
-        defaultDir: this.lastMediaDir || this.getProjectDir() || undefined,
       });
-      if (picked.cancelled || !picked.path) {
-        return;
-      }
-      if (picked.dir) {
-        this.lastMediaDir = picked.dir;
-      }
-      action.videoPath = picked.path;
-      action.videoUrl = picked.url;
-      action.videoFilename = picked.filename || picked.path.split('/').pop() || `${action.name}_video.mp4`;
-      action.chromaKey = undefined; // Auto-detect from imported video corners
+      action.videoPath = imported.path;
+      action.videoUrl = imported.url;
+      action.videoFilename = imported.filename;
+      action.chromaKey = undefined;
+      this.actionLayer = 'video';
+      this.motionPanelOpen = true;
       await this.ensureVideoLoaded(action, true);
-      await this.maybeAutoSave();
+      await this.maybePersistOnAssetMutation();
       this.syncUI();
-      StudioNotifier.success(`Loaded video reference (${action.videoFilename}) for ${action.name}`, 2400);
+      StudioNotifier.success(`Imported ${imported.filename}`, 2200);
     } catch (err: any) {
-      StudioNotifier.error('Failed to open video file', err?.message || String(err));
+      StudioNotifier.error('Failed to import video', err?.message || String(err));
     } finally {
       this.isImportingVideo = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.innerHTML = `${ICONS.folder}<span>Open Video...</span>`;
-      }
     }
   }
 
   private async ensureVideoLoaded(action: ActionEntry, forceReload = false): Promise<void> {
-    const player = this.rootEl.querySelector('#sprite-video-player') as HTMLVideoElement | null;
-    const wrap = this.rootEl.querySelector('#sprite-video-preview-wrap') as HTMLElement | null;
-    if (!action.videoPath || !action.videoUrl || !player || !wrap) {
-      wrap?.classList.add('hidden');
-      return;
-    }
+    const player = this.q<HTMLVideoElement>('#sprite-video-player');
+    if (!action.videoPath || !action.videoUrl || !player) return;
     const key = `${action.name}::${action.videoPath}`;
     if (!forceReload && this.loadedVideoKey === key && this.loadedVideoBlobUrl) {
-      wrap.classList.remove('hidden');
       return;
     }
     const blobUrl = await fetchSpriteImageBlobUrl(action.videoUrl);
@@ -1836,19 +1687,18 @@ export class SpriteEditorView {
     this.loadedVideoBlobUrl = blobUrl;
     this.loadedVideoKey = key;
     player.src = blobUrl;
-    wrap.classList.remove('hidden');
     void player.play().catch(() => {});
   }
 
   private async handleExtractAction(action: ActionEntry): Promise<void> {
-    if (action.extracting) return;
+    if (!action || action.extracting) return;
     if (!action.videoPath) {
-      StudioNotifier.info('Generate or open a video reference in Step 2a first.', 2400);
+      StudioNotifier.info('Generate or import a motion video first.', 2200);
       return;
     }
 
     action.extracting = true;
-    this.viewingAtlas = false;
+    this.stageView = 'action';
     this.syncUI();
 
     try {
@@ -1871,23 +1721,21 @@ export class SpriteEditorView {
       action.sprite = res.sprite;
       action.gaitQc = res.gait_qc;
       action.excludedFrames.clear();
-      this.previewLayer = 'sprite';
+      this.actionLayer = 'sprite';
+      this.motionPanelOpen = false; // Auto-collapse to maximize live canvas
 
-      if (this.activeActionName === action.name && !this.viewingAtlas) {
+      if (this.activeActionName === action.name && this.stageView === 'action') {
         await this.ensureChromaLoaded(action, true);
         await this.ensurePreviewLoaded(res.sprite, true);
       }
       this.onStateChange?.();
-      StudioNotifier.success(
-        `Extracted ${res.sprite.frames.length} transparent frames for ${action.name} (${res.cols}x${res.rows})`,
-        2400
-      );
+      StudioNotifier.success(`Extracted ${res.sprite.frames.length}f for ${action.name}`, 2200);
       if (this.atlasPngPath) {
         await this.handlePackAtlas(true);
       }
-      await this.maybeAutoSave();
+      await this.maybePersistOnAssetMutation();
     } catch (err: any) {
-      StudioNotifier.error(`Failed to extract frames for ${action.name}`, err?.message || String(err));
+      StudioNotifier.error(`Extraction failed (${action.name})`, err?.message || String(err));
     } finally {
       action.extracting = false;
       this.syncUI();
@@ -1897,21 +1745,21 @@ export class SpriteEditorView {
   private async handleApplyMaskEdit(): Promise<void> {
     if (this.isApplyingMask) return;
     const active = this.getActiveAction();
-    if (!active || !active.chromaPngPath || !active.sprite) return;
+    if (!active?.chromaPngPath || !active.sprite) return;
     if (!this.hasMaskStrokes) {
-      StudioNotifier.info('Paint over the part of the Chroma frame you want AI to fix first.', 2400);
+      StudioNotifier.info('Paint over the region to fix first.', 2000);
       return;
     }
-    const promptInput = this.rootEl.querySelector('#input-mask-prompt') as HTMLInputElement | null;
+    const promptInput = this.q<HTMLInputElement>('#input-mask-prompt');
     const prompt = (promptInput?.value || '').trim();
     if (!prompt) {
-      StudioNotifier.info('Describe what to fix inside the painted region.', 2400);
+      StudioNotifier.info('Describe what to fix in the painted area.', 2000);
       promptInput?.focus();
       return;
     }
 
     this.isApplyingMask = true;
-    const applyBtn = this.rootEl.querySelector('#btn-mask-apply') as HTMLButtonElement | null;
+    const applyBtn = this.q<HTMLButtonElement>('#btn-mask-apply');
     if (applyBtn) {
       applyBtn.disabled = true;
       applyBtn.innerHTML = `${ICONS.spinner}<span>Fixing...</span>`;
@@ -1938,183 +1786,236 @@ export class SpriteEditorView {
       active.chromaKey = updated.chromaKey;
       active.sprite = updated.sprite;
       active.gaitQc = updated.gait_qc;
+      this.clearMask();
+      this.setMaskMode(false);
       await this.ensureChromaLoaded(active, true);
       await this.ensurePreviewLoaded(updated.sprite, true);
-      this.setMaskMode(false);
-      if (promptInput) promptInput.value = '';
-      this.syncUI();
-      StudioNotifier.success(`Updated Frame #${this.selectedFrameIndex + 1} and cascaded to Sprite`, 2400);
       if (this.atlasPngPath) {
         await this.handlePackAtlas(true);
       }
-      await this.maybeAutoSave();
+      await this.maybePersistOnAssetMutation();
+      StudioNotifier.success(`Updated frame #${this.selectedFrameIndex + 1}`, 2200);
     } catch (err: any) {
-      StudioNotifier.error('AI mask edit failed', err?.message || String(err));
+      StudioNotifier.error('Mask AI fix failed', err?.message || String(err));
     } finally {
       this.isApplyingMask = false;
       if (applyBtn) {
         applyBtn.disabled = false;
-        applyBtn.textContent = 'Apply AI Fix';
+        applyBtn.innerHTML = `${ICONS.wand}<span>Apply</span>`;
       }
     }
   }
 
-  private async handlePackAtlas(silentCascade = false): Promise<void> {
+  private async handleRunPixelProcess(action: ActionEntry): Promise<void> {
+    if (!action || this.isProcessingPixel) return;
+    const srcPath = action.chromaPngPath || action.sprite?.pngPath || '';
+    if (!srcPath) return;
+
+    this.isProcessingPixel = true;
+    this.syncCanvasView();
+    try {
+      const slotCols = action.chromaCols || action.sprite?.cols || action.framesCount || 1;
+      const slotRows = action.chromaRows || action.sprite?.rows || 1;
+      const res = await runPixelProcess({
+        workspace: this.getSpriteWorkspace() || undefined,
+        characterName: this.characterName,
+        action: action.name,
+        filePath: srcPath,
+        outPngPath: action.sprite?.pngPath || undefined,
+        slotCols,
+        slotRows,
+        targetCellW: action.sprite?.frameWidth || 64,
+        targetCellH: action.sprite?.frameHeight || 64,
+        chromaKey: action.chromaPngPath ? action.chromaKey || 'auto' : 'none',
+        rgb333: this.pixelRgb333,
+        dither: this.pixelDither,
+        durationMs: Math.round(1000 / Math.max(4, action.fps)),
+        stabilize: this.pixelStabilize,
+      });
+      action.sprite = res.sprite;
+      action.gaitQc = res.gait_qc;
+      this.actionLayer = 'sprite';
+      if (this.activeActionName === action.name && this.stageView === 'action') {
+        await this.ensurePreviewLoaded(res.sprite, true);
+      }
+      this.syncUI();
+      this.onStateChange?.();
+      await this.maybePersistOnAssetMutation();
+      StudioNotifier.success(
+        `Processed ${action.name} (${res.result.width}x${res.result.height}, ${res.result.qa.uniqueColors} colors)`,
+        2600
+      );
+    } catch (err: any) {
+      StudioNotifier.error(`Pixel process failed (${action.name})`, err?.message || String(err));
+    } finally {
+      this.isProcessingPixel = false;
+      this.syncCanvasView();
+    }
+  }
+
+  private async handlePackAtlas(silent: boolean): Promise<void> {
     if (this.isPackingAtlas) return;
     const ready = this.actions.filter((a) => Boolean(a.sprite && a.chromaPngPath));
     if (ready.length === 0) {
-      if (!silentCascade) StudioNotifier.info('Extract at least one action first.', 2400);
+      if (!silent) StudioNotifier.info('Extract at least one action first.', 2200);
       return;
     }
 
     this.isPackingAtlas = true;
-    const btn = this.rootEl.querySelector('#btn-pack-atlas') as HTMLButtonElement | null;
-    if (btn) {
-      btn.disabled = true;
-      btn.innerHTML = `${ICONS.spinner}<span>Packing...</span>`;
-    }
+    this.syncCanvasView();
     try {
       const specs: SpritePackActionSpec[] = ready.map((a) => ({
         path: a.chromaPngPath!,
         cols: a.chromaCols || a.sprite!.cols || a.framesCount,
         rows: a.chromaRows || 1,
-        chromaKey: a.chromaKey,
+        chromaKey: a.chromaKey || '#FF00FF',
         tag: a.name,
         durationMs: Math.round(1000 / Math.max(4, a.fps)),
         loop: 'forward',
-        excludedFrames: a.excludedFrames.size > 0 ? Array.from(a.excludedFrames).sort((x, y) => x - y) : undefined,
+        excludedFrames: a.excludedFrames.size > 0 ? Array.from(a.excludedFrames) : undefined,
       }));
-      const res = await packSpriteMasterAtlas({
+      const packed = await packSpriteMasterAtlas({
         workspace: this.getSpriteWorkspace() || undefined,
         characterName: this.characterName,
         style: this.style,
-        chromaKey: ready[0].chromaKey,
         actions: specs,
       });
-      this.atlasPngPath = res.atlasPngPath;
-      this.atlasJsonPath = res.atlasJsonPath;
-      this.atlasSprite = res.sprite;
-      this.atlasGaitQc = res.gait_qc || null;
-      this.atlasActiveTag = res.sprite.tags?.[0]?.name ?? null;
-      if (!silentCascade) {
-        this.viewingAtlas = true;
-        await this.ensurePreviewLoaded(res.sprite, true);
+      this.atlasPngPath = packed.atlasPngPath;
+      this.atlasJsonPath = packed.atlasJsonPath;
+      this.atlasSprite = packed.sprite;
+      this.atlasGaitQc = packed.gait_qc || null;
+      this.atlasActiveTag = packed.sprite.tags[0]?.name ?? null;
+      if (!silent) {
+        this.stageView = 'master';
+        await this.ensurePreviewLoaded(packed.sprite, true);
+        StudioNotifier.success(`Packed master sheet (${packed.sprite.frames.length}f)`, 2400);
       }
-      this.syncUI();
+      await this.maybePersistOnAssetMutation();
       this.onStateChange?.();
-      if (!silentCascade) {
-        StudioNotifier.success(
-          `Generated Master Sheet (${res.report.totalFrames} frames) at internal/assets/${this.characterName}.png`,
-          3000
-        );
-      }
-      await this.maybeAutoSave();
     } catch (err: any) {
-      StudioNotifier.error('Failed to generate Master Sheet', err?.message || String(err));
+      if (!silent) StudioNotifier.error('Master pack failed', err?.message || String(err));
     } finally {
       this.isPackingAtlas = false;
-      if (btn) {
-        btn.innerHTML = `${ICONS.save}<span>Generate Master Sheet</span>`;
-        this.updateMasterAndExportCards();
-      }
+      this.syncUI();
     }
   }
 
+  /**
+   * 1-click checkout export directly into <checkout>/assets/sprites/<character>/ (zero osascript lag).
+   */
   private async handleExport(format: SpriteExportFormat): Promise<void> {
     if (this.exportingFormat) return;
+    const ws = this.getSpriteWorkspace();
+    if (!ws) {
+      StudioNotifier.info('Connect a workspace first.', 2200);
+      return;
+    }
     const targetPng = this.atlasPngPath || this.getActiveAction()?.sprite?.pngPath || '';
     if (!targetPng) {
-      StudioNotifier.info('Generate a Master Sheet (Step 3) or extract an action first.', 2400);
+      StudioNotifier.info('Pack a master sheet or extract an action first.', 2200);
       return;
     }
 
-    this.exportingFormat = format;
-    this.updateMasterAndExportCards();
-    try {
-      const saveKind = format === 'png-json' ? 'png' : format;
-      const ext = format === 'png-json' ? 'png' : format;
-      const picked = await pickNativeSaveFile({
-        kind: saveKind,
-        workspace: this.getSpriteWorkspace() || undefined,
-        characterName: this.characterName,
-        defaultDir: this.lastExportDir || undefined,
-        defaultName: `${this.characterName || 'hero'}.${ext}`,
-      });
-      if (picked.cancelled || !picked.path) {
-        return;
-      }
-      if (picked.dir) {
-        this.lastExportDir = picked.dir;
-      }
+    const ext = format === 'png-json' ? 'png' : format;
+    const slug = (this.characterName || 'hero').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'hero';
+    const outPath = `${ws.replace(/\/+$/, '')}/assets/sprites/${slug}/${slug}.${ext}`;
 
+    this.exportingFormat = format;
+    this.syncCanvasView();
+    try {
       const res = await exportSpriteFile({
-        workspace: this.getSpriteWorkspace() || undefined,
-        characterName: this.characterName,
+        workspace: ws,
+        characterName: slug,
         spritePngPath: targetPng,
         format,
-        outPath: picked.path,
+        outPath,
       });
-      const extra = format === 'png-json' && res.jsonPath ? ' + JSON manifest' : '';
-      StudioNotifier.success(`Exported ${res.filename}${extra} (${res.filePath})`, 3400);
+      const extra = format === 'png-json' && res.jsonPath ? ' + JSON' : '';
+      StudioNotifier.success(`Exported assets/sprites/${slug}/${res.filename}${extra}`, 2800);
     } catch (err: any) {
-      StudioNotifier.error(`Failed to export ${format}`, err?.message || String(err));
+      StudioNotifier.error(`Export ${format} failed`, err?.message || String(err));
     } finally {
       this.exportingFormat = null;
-      this.updateMasterAndExportCards();
+      this.syncCanvasView();
     }
   }
 
-  private syncLayerSwitchUI(): void {
-    const active = this.getActiveAction();
-    const hasChroma = !this.viewingAtlas && Boolean(active?.chromaPngPath);
-    if (!hasChroma && this.previewLayer === 'chroma') {
-      this.previewLayer = 'sprite';
-    }
-    const switchEl = this.rootEl.querySelector('#sprite-layer-switch') as HTMLElement | null;
-    if (switchEl) {
-      switchEl.classList.toggle('hidden', !hasChroma);
-      switchEl.querySelectorAll<HTMLButtonElement>('[data-preview-layer]').forEach((b) => {
-        b.setAttribute('aria-pressed', String(b.dataset.previewLayer === this.previewLayer));
-      });
-    }
-    const maskBtn = this.rootEl.querySelector('#btn-sprite-mask') as HTMLButtonElement | null;
-    if (maskBtn) {
-      maskBtn.disabled = !hasChroma;
-    }
+  private exportBinaryMaskBase64(): string {
+    const whiteMask = document.createElement('canvas');
+    whiteMask.width = this.maskCanvas.width;
+    whiteMask.height = this.maskCanvas.height;
+    const wctx = whiteMask.getContext('2d');
+    if (!wctx) return '';
+    wctx.drawImage(this.maskCanvas, 0, 0);
+    wctx.globalCompositeOperation = 'source-in';
+    wctx.fillStyle = '#ffffff';
+    wctx.fillRect(0, 0, whiteMask.width, whiteMask.height);
+
+    const out = document.createElement('canvas');
+    out.width = this.maskCanvas.width;
+    out.height = this.maskCanvas.height;
+    const ctx = out.getContext('2d');
+    if (!ctx) return '';
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.drawImage(whiteMask, 0, 0);
+    return out.toDataURL('image/png');
   }
 
-  private syncCompareRefUI(): void {
-    const hasRef = Boolean(this.refBlobUrl);
-    if (!hasRef) this.compareRef = false;
-    const btn = this.rootEl.querySelector('#btn-sprite-compare') as HTMLButtonElement | null;
-    const pane = this.rootEl.querySelector('#sprite-compare-pane') as HTMLElement | null;
-    const wrap = this.rootEl.querySelector('#sprite-canvas-wrap') as HTMLElement | null;
-    if (btn) {
-      btn.disabled = !hasRef;
-      btn.setAttribute('aria-pressed', String(this.compareRef));
-    }
-    if (pane) pane.classList.toggle('hidden', !this.compareRef);
-    if (wrap) wrap.classList.toggle('is-comparing', this.compareRef);
+  private async ensureChromaLoaded(action: ActionEntry, forceReload = false): Promise<void> {
+    if (!action.chromaPngPath || !action.chromaImageUrl) return;
+    const key = `${action.chromaPngPath}::${action.chromaCols}x${action.chromaRows}`;
+    if (!forceReload && this.loadedChromaKey === key && this.loadedChromaImg) return;
+    const blobUrl = await fetchSpriteImageBlobUrl(action.chromaImageUrl);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Failed to decode chroma sheet ${action.name}`));
+      el.src = blobUrl;
+    });
+    this.revokeChromaBlob();
+    this.loadedChromaBlobUrl = blobUrl;
+    this.loadedChromaImg = img;
+    this.loadedChromaKey = key;
+  }
+
+  private async ensurePreviewLoaded(sprite: SpriteSheetData, forceReload = false): Promise<void> {
+    const key = `${sprite.pngPath}::${sprite.sheetWidth}x${sprite.sheetHeight}`;
+    if (!forceReload && this.loadedPngKey === key && this.loadedImg) return;
+    const blobUrl = await fetchSpriteImageBlobUrl(sprite.imageUrl);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Failed to decode ${sprite.name}`));
+      el.src = blobUrl;
+    });
+    this.revokePreviewBlob();
+    this.loadedBlobUrl = blobUrl;
+    this.loadedImg = img;
+    this.loadedPngKey = key;
+
+    this.seqIndex = 0;
+    const seq = this.getActiveSequence();
+    this.selectedFrameIndex = seq[0] ?? 0;
+    this.elapsedInFrameMs = 0;
+    this.renderFilmstrip();
+    this.drawPreview();
   }
 
   private setMaskMode(enabled: boolean): void {
     const active = this.getActiveAction();
-    if (enabled && (this.viewingAtlas || !active?.chromaPngPath)) {
-      StudioNotifier.info('Extract an action first to edit frames on the Chroma layer.', 2500);
+    if (enabled && (this.stageView !== 'action' || !active?.chromaPngPath)) {
       return;
     }
     this.maskMode = enabled;
-    const btn = this.rootEl.querySelector('#btn-sprite-mask') as HTMLButtonElement | null;
-    const bar = this.rootEl.querySelector('#sprite-mask-bar') as HTMLElement | null;
-    const hint = this.rootEl.querySelector('#sprite-mask-hint') as HTMLElement | null;
-    const canvas = this.rootEl.querySelector('#sprite-preview-canvas') as HTMLCanvasElement | null;
-    if (btn) btn.setAttribute('aria-pressed', String(enabled));
-    if (bar) bar.classList.toggle('hidden', !enabled);
-    if (hint && enabled) {
-      hint.textContent = `Editing Chroma Layer (Frame #${this.selectedFrameIndex + 1}): paint over what to fix, then Apply AI Fix.`;
-    }
-    if (canvas) canvas.classList.toggle('mask-brush-cursor', enabled);
+    const bar = this.q('#sprite-mask-bar');
+    const canvas = this.q<HTMLCanvasElement>('#sprite-preview-canvas');
+    const surface = this.q('#sprite-preview-surface');
+    bar?.classList.toggle('hidden', !enabled);
+    canvas?.classList.toggle('mask-brush-cursor', enabled);
+    surface?.classList.toggle('is-annotating', enabled);
     if (enabled) {
+      this.actionLayer = 'chroma';
       this.isPlaying = false;
       this.syncPlaybackButton();
       this.clearMask();
@@ -2122,6 +2023,7 @@ export class SpriteEditorView {
         void this.ensureChromaLoaded(active, false).then(() => this.drawPreview());
       }
     }
+    this.syncToolbarUI();
     this.drawPreview();
   }
 
@@ -2172,7 +2074,7 @@ export class SpriteEditorView {
       this.maskCanvas.height = Math.max(32, frameH);
     }
 
-    const mx = (this.maskMode ? u : this.flipX ? 1 - u : u) * this.maskCanvas.width;
+    const mx = u * this.maskCanvas.width;
     const my = v * this.maskCanvas.height;
     const radius = Math.max(8, Math.round(Math.min(this.maskCanvas.width, this.maskCanvas.height) * 0.08));
 
@@ -2186,76 +2088,10 @@ export class SpriteEditorView {
     this.drawPreview();
   }
 
-  private exportBinaryMaskBase64(): string {
-    const whiteMask = document.createElement('canvas');
-    whiteMask.width = this.maskCanvas.width;
-    whiteMask.height = this.maskCanvas.height;
-    const wctx = whiteMask.getContext('2d');
-    if (!wctx) return '';
-    wctx.drawImage(this.maskCanvas, 0, 0);
-    wctx.globalCompositeOperation = 'source-in';
-    wctx.fillStyle = '#ffffff';
-    wctx.fillRect(0, 0, whiteMask.width, whiteMask.height);
-
-    const out = document.createElement('canvas');
-    out.width = this.maskCanvas.width;
-    out.height = this.maskCanvas.height;
-    const ctx = out.getContext('2d');
-    if (!ctx) return '';
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, out.width, out.height);
-    ctx.drawImage(whiteMask, 0, 0);
-    return out.toDataURL('image/png');
-  }
-
-  private async ensureChromaLoaded(action: ActionEntry, forceReload = false): Promise<void> {
-    if (!action.chromaPngPath || !action.chromaImageUrl) return;
-    const key = `${action.chromaPngPath}::${action.chromaCols}x${action.chromaRows}`;
-    if (!forceReload && this.loadedChromaKey === key && this.loadedChromaImg) {
-      return;
-    }
-    const blobUrl = await fetchSpriteImageBlobUrl(action.chromaImageUrl);
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error(`Failed to decode chroma sheet ${action.name}`));
-      el.src = blobUrl;
-    });
-    this.revokeChromaBlob();
-    this.loadedChromaBlobUrl = blobUrl;
-    this.loadedChromaImg = img;
-    this.loadedChromaKey = key;
-  }
-
-  private async ensurePreviewLoaded(sprite: SpriteSheetData, forceReload = false): Promise<void> {
-    const key = `${sprite.pngPath}::${sprite.sheetWidth}x${sprite.sheetHeight}`;
-    if (!forceReload && this.loadedPngKey === key && this.loadedImg) {
-      return;
-    }
-    const blobUrl = await fetchSpriteImageBlobUrl(sprite.imageUrl);
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error(`Failed to decode ${sprite.name}`));
-      el.src = blobUrl;
-    });
-    this.revokePreviewBlob();
-    this.loadedBlobUrl = blobUrl;
-    this.loadedImg = img;
-    this.loadedPngKey = key;
-
-    this.seqIndex = 0;
-    const seq = this.getActiveSequence();
-    this.selectedFrameIndex = seq[0] ?? 0;
-    this.elapsedInFrameMs = 0;
-    this.renderFilmstrip();
-    this.drawPreview();
-  }
-
   private getActiveTagSpec(): SpriteTagSpec | null {
     const sprite = this.getCurrentSpriteData();
     if (!sprite) return null;
-    if (this.viewingAtlas && this.atlasActiveTag) {
+    if (this.stageView === 'master' && this.atlasActiveTag) {
       return sprite.tags.find((t) => t.name === this.atlasActiveTag) || null;
     }
     return null;
@@ -2264,14 +2100,14 @@ export class SpriteEditorView {
   private getActiveSequence(): number[] {
     const sprite = this.getCurrentSpriteData();
     if (!sprite) return [];
-    const excluded = this.viewingAtlas ? undefined : this.getActiveAction()?.excludedFrames;
+    const excluded = this.stageView === 'master' ? undefined : this.getActiveAction()?.excludedFrames;
     return buildPlaybackSequence(sprite.frames.length, this.getActiveTagSpec(), excluded);
   }
 
   private getEffectiveFrameDurationMs(frameIdx: number): number {
     const sprite = this.getCurrentSpriteData();
     if (!sprite) return 100;
-    if (!this.viewingAtlas) {
+    if (this.stageView === 'action') {
       const active = this.getActiveAction();
       if (active) return Math.max(16, Math.round(1000 / Math.max(4, active.fps)));
     }
@@ -2292,114 +2128,79 @@ export class SpriteEditorView {
   }
 
   private syncUI(): void {
-    this.updateProjectBar();
-    this.syncReferenceControls();
+    this.syncToolbarUI();
     this.renderActionPills();
-    this.syncActionPanel();
-    this.syncPixelToolkitUI();
-    this.syncGaitQCPill();
-    this.syncLayerSwitchUI();
-    this.syncCompareRefUI();
-    this.updateMasterAndExportCards();
+    this.syncSurfaceUI();
+    this.syncRefView();
+    this.syncCanvasView();
     this.syncPlaybackButton();
     this.updateReadout();
   }
 
-  private renderGaitQCPillEl(el: HTMLElement | null, qc: GaitQCReport | null | undefined): void {
-    if (!el) return;
-    const formatted = formatGaitQCPill(qc);
-    if (!formatted) {
-      el.classList.add('hidden');
-      el.textContent = '';
-      el.removeAttribute('data-tip');
-      el.classList.remove('is-pass', 'is-fail');
-      return;
-    }
-    el.classList.remove('hidden');
-    el.classList.toggle('is-pass', formatted.passed);
-    el.classList.toggle('is-fail', !formatted.passed);
-    el.textContent = formatted.label;
-    el.setAttribute('data-tip', formatted.tip);
+  private syncSurfaceUI(): void {
+    this.q('#sprite-preview-surface')?.setAttribute('data-surface', this.previewBackdrop);
+    this.q('#sprite-ref-frame')?.setAttribute('data-surface', this.previewBackdrop);
+    this.rootEl.querySelectorAll<HTMLButtonElement>('[data-preview-bg]').forEach((b) =>
+      b.setAttribute('aria-pressed', String(b.dataset.previewBg === this.previewBackdrop))
+    );
   }
 
-  private syncGaitQCPill(): void {
-    const stagePill = this.rootEl.querySelector('#sprite-gait-qc-pill') as HTMLElement | null;
-    const qc = this.viewingAtlas ? this.atlasGaitQc : this.getActiveAction()?.gaitQc;
-    this.renderGaitQCPillEl(stagePill, qc);
-  }
+  private syncToolbarUI(): void {
+    const charEl = this.q('#sprite-toolbar-char');
+    const dot = this.q('#sprite-project-dot');
+    const galleryBtn = this.q<HTMLButtonElement>('#btn-sprite-gallery');
+    const saveBtn = this.q<HTMLButtonElement>('#btn-project-save');
+    const compareBtn = this.q<HTMLButtonElement>('#btn-sprite-compare');
+    const maskBtn = this.q<HTMLButtonElement>('#btn-sprite-mask');
+    const guidesBtn = this.q<HTMLButtonElement>('#btn-sprite-guides');
+    const onionBtn = this.q<HTMLButtonElement>('#btn-sprite-onion');
+    const flipBtn = this.q<HTMLButtonElement>('#btn-sprite-flipx');
 
-  private syncPixelToolkitUI(): void {
-    const panel = this.rootEl.querySelector('#sprite-pixel-toolkit') as HTMLElement | null;
-    const isPixel = this.style === 'pixel-art';
-    if (panel) {
-      panel.classList.toggle('hidden', !isPixel);
+    if (charEl) charEl.textContent = this.characterName || 'hero';
+    if (dot) {
+      dot.className = this.isDirty
+        ? 'sprite-pill-dot dirty'
+        : this.projectPath
+          ? 'sprite-pill-dot ready'
+          : 'sprite-pill-dot';
     }
-    if (!isPixel) return;
+    galleryBtn?.setAttribute('aria-expanded', String(this.galleryOpen));
+    this.toolbarEl?.querySelectorAll<HTMLButtonElement>('[data-sprite-style]').forEach((b) =>
+      b.setAttribute('aria-pressed', String(b.dataset.spriteStyle === this.style))
+    );
 
+    const onCanvas = this.stageView !== 'ref' && Boolean(this.getCurrentSpriteData());
     const active = this.getActiveAction();
-    const hasStrip = Boolean(active?.chromaPngPath || active?.sprite?.pngPath);
-    const pxBtn = this.rootEl.querySelector('#btn-pixel-process') as HTMLButtonElement | null;
-    if (pxBtn) {
-      pxBtn.disabled = this.isProcessingPixel || !hasStrip;
-      pxBtn.innerHTML = this.isProcessingPixel
-        ? `${ICONS.spinner}<span>Processing...</span>`
-        : '<span>Pixel Process</span>';
-    }
-  }
+    const hasChroma = this.stageView === 'action' && Boolean(active?.chromaPngPath);
 
-  private async handleRunPixelProcess(action: ActionEntry): Promise<void> {
-    if (this.isProcessingPixel) return;
-    const srcPath = action.chromaPngPath || action.sprite?.pngPath || '';
-    if (!srcPath) {
-      StudioNotifier.info('Extract an action strip first before running Pixel Process.', 2400);
-      return;
+    if (saveBtn) saveBtn.disabled = this.isSavingProject || this.isLoadingProject || !this.getSpriteWorkspace();
+    if (compareBtn) {
+      compareBtn.disabled = !onCanvas || !this.refBlobUrl;
+      compareBtn.setAttribute('aria-pressed', String(this.compareRef && Boolean(this.refBlobUrl)));
     }
-    this.isProcessingPixel = true;
-    this.syncPixelToolkitUI();
-    try {
-      const slotCols = action.chromaCols || action.sprite?.cols || action.framesCount || 1;
-      const slotRows = action.chromaRows || action.sprite?.rows || 1;
-      const res = await runPixelProcess({
-        workspace: this.getSpriteWorkspace() || undefined,
-        characterName: this.characterName,
-        action: action.name,
-        filePath: srcPath,
-        outPngPath: action.sprite?.pngPath || undefined,
-        slotCols,
-        slotRows,
-        targetCellW: action.sprite?.frameWidth || 64,
-        targetCellH: action.sprite?.frameHeight || 64,
-        chromaKey: action.chromaPngPath ? action.chromaKey || 'auto' : 'none',
-        rgb333: this.pixelRgb333,
-        dither: this.pixelDither,
-        durationMs: Math.round(1000 / Math.max(4, action.fps)),
-        stabilize: this.pixelStabilize,
-      });
-      action.sprite = res.sprite;
-      action.gaitQc = res.gait_qc;
-      this.previewLayer = 'sprite';
-      if (this.activeActionName === action.name && !this.viewingAtlas) {
-        await this.ensurePreviewLoaded(res.sprite, true);
-      }
-      this.syncUI();
-      this.onStateChange?.();
-      const rgbNote = this.pixelRgb333 ? ', RGB333' : '';
-      const ditherNote = this.pixelDither !== 'none' ? `, ${this.pixelDither}` : '';
-      StudioNotifier.success(
-        `Pixel processed ${action.name} (${res.result.width}x${res.result.height}, ${res.result.qa.uniqueColors} colors${rgbNote}${ditherNote})`,
-        3000
-      );
-      await this.maybeAutoSave();
-    } catch (err: any) {
-      StudioNotifier.error(`Pixel process failed for ${action.name}`, err?.message || String(err));
-    } finally {
-      this.isProcessingPixel = false;
-      this.syncPixelToolkitUI();
+    if (maskBtn) {
+      maskBtn.disabled = !hasChroma;
+      maskBtn.setAttribute('aria-pressed', String(this.maskMode));
+    }
+    if (guidesBtn) {
+      guidesBtn.disabled = !onCanvas;
+      guidesBtn.setAttribute('aria-pressed', String(this.showGuides));
+    }
+    if (onionBtn) {
+      onionBtn.disabled = !onCanvas;
+      onionBtn.setAttribute('aria-pressed', String(this.onionSkin));
+    }
+    if (flipBtn) {
+      flipBtn.disabled = !onCanvas;
+      flipBtn.setAttribute('aria-pressed', String(this.flipX));
     }
   }
 
   private renderActionPills(): void {
-    const container = this.rootEl.querySelector('#sprite-action-pills');
+    this.q('#btn-tab-ref')?.setAttribute('aria-selected', String(this.stageView === 'ref'));
+    this.q('#btn-tab-master')?.setAttribute('aria-selected', String(this.stageView === 'master'));
+
+    const container = this.q('#sprite-action-pills');
     if (!container) return;
     container.innerHTML = '';
 
@@ -2407,180 +2208,264 @@ export class SpriteEditorView {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.role = 'tab';
-      const isSelected = !this.viewingAtlas && act.name === this.activeActionName;
+      const isSelected = this.stageView === 'action' && act.name === this.activeActionName;
       btn.className = 'sprite-action-pill';
       btn.setAttribute('aria-selected', String(isSelected));
-      const dotCls = act.sprite ? 'sprite-pill-dot ready' : act.videoPath ? 'sprite-pill-dot has-video' : 'sprite-pill-dot';
+      const dotCls = act.sprite
+        ? 'sprite-pill-dot ready'
+        : act.videoPath
+          ? 'sprite-pill-dot has-video'
+          : 'sprite-pill-dot';
       const busy = act.generatingVideo || act.extracting;
       btn.innerHTML = busy
         ? `${ICONS.spinner}<span>${this.escapeHtml(act.name)}</span>`
         : `<span class="${dotCls}"></span><span>${this.escapeHtml(act.name)}</span>`;
       btn.addEventListener('click', () => {
-        this.viewingAtlas = false;
+        this.stageView = 'action';
         this.activeActionName = act.name;
+        this.motionPanelOpen = !act.sprite;
+        this.actionLayer = act.sprite ? 'sprite' : act.videoPath ? 'video' : 'sprite';
         this.setMaskMode(false);
         this.syncUI();
-        if (act.videoPath && act.videoUrl) {
-          void this.ensureVideoLoaded(act, false);
-        } else {
-          this.rootEl.querySelector('#sprite-video-preview-wrap')?.classList.add('hidden');
-        }
-        if (act.sprite) {
-          void this.ensurePreviewLoaded(act.sprite, false);
-        }
-        if (act.chromaImageUrl) {
-          void this.ensureChromaLoaded(act, false);
-        }
+        btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        if (act.videoPath && act.videoUrl) void this.ensureVideoLoaded(act, false);
+        if (act.sprite) void this.ensurePreviewLoaded(act.sprite, false);
+        if (act.chromaImageUrl) void this.ensureChromaLoaded(act, false);
       });
       container.appendChild(btn);
     }
 
-    // Master Sheet pill (shown once built)
-    if (this.atlasSprite) {
-      const mBtn = document.createElement('button');
-      mBtn.type = 'button';
-      mBtn.role = 'tab';
-      mBtn.className = 'sprite-action-pill is-atlas';
-      mBtn.setAttribute('aria-selected', String(this.viewingAtlas));
-      mBtn.innerHTML = `<span class="sprite-pill-dot ready"></span><span>Master Sheet</span>`;
-      mBtn.addEventListener('click', () => {
-        this.viewingAtlas = true;
-        this.setMaskMode(false);
-        this.syncUI();
-        if (this.atlasSprite) {
-          void this.ensurePreviewLoaded(this.atlasSprite, false);
-        }
-      });
-      container.appendChild(mBtn);
-    }
-
-    // Crisp '+' button to add new action
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
     addBtn.id = 'btn-add-action-plus';
     addBtn.className = 'sprite-action-pill sprite-add-pill';
-    addBtn.setAttribute('data-tip', 'Add new action');
+    addBtn.setAttribute('data-tip', 'Add action');
     addBtn.setAttribute('data-axis', 'bottom');
     addBtn.setAttribute('aria-label', 'Add action');
-    addBtn.innerHTML = `${ICONS.plus}`;
+    const customBarOpen = Boolean(this.q('#custom-action-bar') && !this.q('#custom-action-bar')?.classList.contains('hidden'));
+    addBtn.setAttribute('aria-expanded', String(customBarOpen));
+    addBtn.innerHTML = ICONS.plus;
     addBtn.addEventListener('click', () => {
-      const bar = this.rootEl.querySelector('#custom-action-bar') as HTMLElement | null;
+      const bar = this.q('#custom-action-bar');
       if (!bar) return;
       const hidden = bar.classList.toggle('hidden');
-      if (!hidden) {
-        (this.rootEl.querySelector('#input-custom-action-name') as HTMLInputElement | null)?.focus();
-      }
+      addBtn.setAttribute('aria-expanded', String(!hidden));
+      if (!hidden) this.q<HTMLInputElement>('#input-custom-action-name')?.focus();
     });
     container.appendChild(addBtn);
   }
 
-  private syncActionPanel(): void {
-    const active = this.getActiveAction();
-    const badge = this.rootEl.querySelector('#sprite-action-badge');
-    const pipelineEl = this.rootEl.querySelector('#sprite-action-pipeline');
-    const stageEl = this.rootEl.querySelector('#sprite-live-stage');
-    const atlasTagsEl = this.rootEl.querySelector('#sprite-atlas-tags') as HTMLElement | null;
+  private syncRefView(): void {
+    const refView = this.q('#sprite-view-ref');
+    const canvasView = this.q('#sprite-view-canvas');
+    refView?.classList.toggle('hidden', this.stageView !== 'ref');
+    canvasView?.classList.toggle('hidden', this.stageView === 'ref');
 
-    if (badge) {
-      badge.textContent = this.viewingAtlas ? 'Master Sheet' : active.name;
+    const imgEl = this.q<HTMLImageElement>('#sprite-ref-stage-img');
+    const emptyEl = this.q('#sprite-ref-empty');
+    const refTopBar = this.q('#sprite-ref-floating-top');
+    const hasRef = Boolean(this.refBlobUrl);
+    imgEl?.classList.toggle('hidden', !hasRef);
+    emptyEl?.classList.toggle('hidden', hasRef);
+    refTopBar?.classList.toggle('hidden', !hasRef);
+
+    const hasSource = Boolean(this.sourceRefPath);
+    const promptInput = this.q<HTMLInputElement>('#input-ref-prompt');
+    if (promptInput) {
+      promptInput.placeholder = hasSource
+        ? 'Normalize imported art (e.g. chibi proportions)...'
+        : 'Describe character to generate a turnaround sheet...';
     }
-    pipelineEl?.classList.toggle('hidden', this.viewingAtlas);
+    const genBtn = this.q<HTMLButtonElement>('#btn-gen-ref');
+    const genLabel = this.q('#btn-gen-ref-label');
+    if (genBtn) {
+      genBtn.disabled = this.isGeneratingRef;
+      genBtn.setAttribute(
+        'data-tip',
+        hasSource
+          ? 'Normalize imported image into 4-view template'
+          : 'Generate 4-view reference sheet'
+      );
+      if (this.isGeneratingRef) {
+        genBtn.innerHTML = `${ICONS.spinner}<span>${hasSource ? 'Normalizing...' : 'Generating...'}</span>`;
+      } else {
+        genBtn.innerHTML = `${ICONS.wand}<span id="btn-gen-ref-label">${hasSource ? 'Normalize' : 'Generate'}</span>`;
+      }
+    } else if (genLabel) {
+      genLabel.textContent = hasSource ? 'Normalize' : 'Generate';
+    }
+  }
 
-    if (!this.viewingAtlas) {
-      const meta = defaultMetaForAction(active.name);
-      const promptInput = this.rootEl.querySelector('#input-video-prompt') as HTMLInputElement | null;
+  private syncCanvasView(): void {
+    if (this.stageView === 'ref') return;
+
+    const isMaster = this.stageView === 'master';
+    const active = this.getActiveAction();
+    const sprite = this.getCurrentSpriteData();
+    const hasVideo = !isMaster && Boolean(active?.videoPath);
+    const hasChroma = !isMaster && Boolean(active?.chromaPngPath);
+
+    if (!hasChroma && this.actionLayer === 'chroma') this.actionLayer = 'sprite';
+    if (!hasVideo && this.actionLayer === 'video') this.actionLayer = 'sprite';
+
+    const showVideo = !isMaster && hasVideo && (this.actionLayer === 'video' || !sprite);
+    const showCanvas = Boolean(sprite) && !showVideo;
+    const showEmpty = !showCanvas && !showVideo;
+
+    // Top floating overlay controls
+    const layerSwitch = this.q('#sprite-layer-switch');
+    layerSwitch?.classList.toggle('hidden', isMaster || (!hasChroma && !hasVideo));
+    layerSwitch?.querySelectorAll<HTMLButtonElement>('[data-preview-layer]').forEach((b) => {
+      const layer = b.dataset.previewLayer as ActionLayer;
+      const available =
+        layer === 'sprite' ? Boolean(sprite) : layer === 'chroma' ? hasChroma : hasVideo;
+      b.classList.toggle('hidden', !available);
+      b.setAttribute('aria-pressed', String(layer === (showVideo ? 'video' : this.actionLayer)));
+    });
+
+    const qcPill = this.q('#sprite-gait-qc-pill');
+    const qc = isMaster ? this.atlasGaitQc : active?.gaitQc;
+    const formattedQc = formatGaitQCPill(qc);
+    if (qcPill) {
+      if (!formattedQc || !showCanvas) {
+        qcPill.classList.add('hidden');
+      } else {
+        qcPill.classList.remove('hidden');
+        qcPill.classList.toggle('is-pass', formattedQc.passed);
+        qcPill.classList.toggle('is-fail', !formattedQc.passed);
+        qcPill.textContent = formattedQc.label;
+        qcPill.setAttribute('data-tip', formattedQc.tip);
+      }
+    }
+
+    // Surface switch (visible inside the sprite artboard frame when inspecting sprites)
+    this.q('#sprite-surface-switch')?.classList.toggle('hidden', !showCanvas);
+
+    // Main stage elements
+    this.q('#sprite-preview-canvas')?.classList.toggle('hidden', !showCanvas);
+    this.q('#sprite-video-preview-wrap')?.classList.toggle('hidden', !showVideo);
+    this.q('#sprite-action-empty')?.classList.toggle('hidden', !showEmpty);
+    this.q('#sprite-empty-actions-row')?.classList.toggle('hidden', isMaster);
+    this.q('#sprite-empty-master-row')?.classList.toggle('hidden', !isMaster);
+
+    const emptyTitle = this.q('#sprite-empty-title');
+    const emptyHint = this.q('#sprite-empty-hint');
+    if (emptyTitle) {
+      emptyTitle.textContent = isMaster
+        ? 'Master Sprite Sheet'
+        : `Add ${active?.name || 'Action'} Motion`;
+    }
+    if (emptyHint) {
+      emptyHint.textContent = isMaster
+        ? 'Pack extracted actions into one sprite atlas for your game.'
+        : 'Generate a motion clip or drop a video here.';
+    }
+
+    const comparePane = this.q('#sprite-compare-pane');
+    const wrap = this.q('#sprite-canvas-wrap');
+    const showCompare = showCanvas && this.compareRef && Boolean(this.refBlobUrl);
+    comparePane?.classList.toggle('hidden', !showCompare);
+    wrap?.classList.toggle('is-comparing', showCompare);
+
+    // Playback row & filmstrip
+    this.q('#sprite-playback-row')?.classList.toggle('hidden', !showCanvas);
+    this.q('#sprite-filmstrip')?.classList.toggle('hidden', !showCanvas);
+
+    // Motion / Pixel / Master bottom drawers
+    const toggleMotionBtn = this.q<HTMLButtonElement>('#btn-toggle-motion-panel');
+    const togglePixelBtn = this.q<HTMLButtonElement>('#btn-toggle-pixel-panel');
+    toggleMotionBtn?.classList.toggle('hidden', isMaster);
+    toggleMotionBtn?.setAttribute('aria-pressed', String(this.motionPanelOpen));
+
+    const showPixelToggle = !isMaster && this.style === 'pixel-art';
+    togglePixelBtn?.classList.toggle('hidden', !showPixelToggle);
+    togglePixelBtn?.setAttribute('aria-pressed', String(this.pixelPanelOpen));
+
+    const showMotionPanel = !isMaster && (this.motionPanelOpen || !sprite);
+    this.q('#sprite-motion-panel')?.classList.toggle('hidden', !showMotionPanel);
+    this.q('#sprite-pixel-panel')?.classList.toggle('hidden', !showPixelToggle || !this.pixelPanelOpen);
+    this.q('#sprite-master-bar')?.classList.toggle('hidden', !isMaster);
+
+    // Action motion bar inputs & button states
+    if (!isMaster && active) {
+      const promptInput = this.q<HTMLInputElement>('#input-video-prompt');
       if (promptInput) {
-        promptInput.placeholder = meta.defaultPrompt;
-        if (promptInput.value !== active.prompt) {
-          promptInput.value = active.prompt;
+        promptInput.placeholder = defaultMetaForAction(active.name).defaultPrompt;
+        if (promptInput.value !== active.prompt) promptInput.value = active.prompt;
+      }
+      const framesSelect = this.q<HTMLSelectElement>('#select-action-frames');
+      if (framesSelect) framesSelect.value = String(active.framesCount);
+
+      for (const sel of ['#btn-gen-video', '#btn-empty-gen-video']) {
+        const b = this.q<HTMLButtonElement>(sel);
+        if (!b) continue;
+        b.disabled = active.generatingVideo || !this.refPath;
+        b.setAttribute(
+          'data-tip',
+          !this.refPath
+            ? 'Add a Character Reference on the Ref tab first'
+            : 'Generate 3s motion video with Gemini Omni 1.2'
+        );
+        if (sel === '#btn-gen-video') {
+          b.innerHTML = active.generatingVideo
+            ? `${ICONS.spinner}<span>Generating...</span>`
+            : `${ICONS.dvrClip}<span>Generate</span>`;
         }
       }
 
-      const vidName = this.rootEl.querySelector('#sprite-video-filename');
-      if (vidName) {
-        vidName.textContent = active.videoFilename || 'No video yet';
-      }
-
-      const genVidBtn = this.rootEl.querySelector('#btn-gen-video') as HTMLButtonElement | null;
-      if (genVidBtn) {
-        genVidBtn.disabled = !this.aiAuthConfigured || active.generatingVideo || !this.refPath;
-        genVidBtn.setAttribute(
-          'data-tip',
-          !this.aiAuthConfigured
-            ? this.aiAuthHint
-            : 'Generate a 3s 720p motion video reference with Gemini Omni 1.2'
-        );
-        genVidBtn.innerHTML = active.generatingVideo
-          ? `${ICONS.spinner}<span>Generating...</span>`
-          : `${ICONS.dvrClip}<span>${active.videoPath ? 'Regenerate with Omni' : 'Generate with Omni'}</span>`;
-      }
-
-      const maskApplyBtn = this.rootEl.querySelector('#btn-mask-apply') as HTMLButtonElement | null;
-      if (maskApplyBtn && !this.isApplyingMask) {
-        maskApplyBtn.disabled = !this.aiAuthConfigured;
-        maskApplyBtn.setAttribute(
-          'data-tip',
-          !this.aiAuthConfigured
-            ? this.aiAuthHint
-            : 'Apply AI mask edit with Nano Banana 3'
-        );
-      }
-
-      const vidStatus = this.rootEl.querySelector('#sprite-video-status');
-      if (vidStatus) {
-        vidStatus.textContent = active.statusMessage || '';
-      }
-
-      const videoWrap = this.rootEl.querySelector('#sprite-video-preview-wrap');
-      if (active.videoPath && active.videoUrl) {
-        void this.ensureVideoLoaded(active, false);
-      } else {
-        videoWrap?.classList.add('hidden');
-      }
-
-      const framesSelect = this.rootEl.querySelector('#select-action-frames') as HTMLSelectElement | null;
-      if (framesSelect) {
-        framesSelect.value = String(active.framesCount);
-      }
-
-      const extractBtn = this.rootEl.querySelector('#btn-extract-action') as HTMLButtonElement | null;
+      const extractBtn = this.q<HTMLButtonElement>('#btn-extract-action');
       if (extractBtn) {
         extractBtn.disabled = !active.videoPath || active.extracting || active.generatingVideo;
         extractBtn.innerHTML = active.extracting
           ? `${ICONS.spinner}<span>Extracting...</span>`
-          : `<span>${active.sprite ? 'Re-Extract Frames' : 'Extract Frames'}</span>`;
+          : `${ICONS.scissors}<span>Extract</span>`;
       }
 
-      const extractHint = this.rootEl.querySelector('#sprite-extract-hint');
-      if (extractHint) {
-        if (active.sprite) {
-          extractHint.textContent = `Extracted ${active.sprite.frames.length} frames (${active.chromaCols || active.sprite.cols}x${active.chromaRows || 1}). Adjust frame count anytime to re-extract with zero API calls.`;
-        } else if (active.videoPath) {
-          extractHint.textContent = `Video ready. Choose how many frames you want and click Extract Frames.`;
-        } else {
-          extractHint.textContent = `Generate with Omni or open a video file above, then extract frames.`;
-        }
+      const pxBtn = this.q<HTMLButtonElement>('#btn-pixel-process');
+      if (pxBtn) {
+        pxBtn.disabled = this.isProcessingPixel || !(active.chromaPngPath || active.sprite?.pngPath);
+        pxBtn.textContent = this.isProcessingPixel ? 'Processing...' : 'Process';
+      }
+
+      const maskApplyBtn = this.q<HTMLButtonElement>('#btn-mask-apply');
+      if (maskApplyBtn && !this.isApplyingMask) {
+        maskApplyBtn.disabled = false;
       }
     }
 
-    const sprite = this.getCurrentSpriteData();
-    stageEl?.classList.toggle('hidden', !sprite);
+    // Master pack & export button states
+    const readyCount = this.actions.filter((a) => Boolean(a.sprite && a.chromaPngPath)).length;
+    for (const sel of ['#btn-pack-atlas', '#btn-empty-pack-master']) {
+      const packBtn = this.q<HTMLButtonElement>(sel);
+      if (!packBtn) continue;
+      packBtn.disabled = readyCount === 0 || this.isPackingAtlas;
+      packBtn.innerHTML = this.isPackingAtlas
+        ? `${ICONS.spinner}<span>Packing...</span>`
+        : `${ICONS.layers}<span>Pack Master</span>`;
+    }
+    const hasExportable = Boolean(this.atlasPngPath || active?.sprite?.pngPath);
+    for (const sel of ['#btn-export-aseprite', '#btn-export-png-json', '#btn-export-gif']) {
+      const b = this.q<HTMLButtonElement>(sel);
+      if (b) b.disabled = !hasExportable || this.exportingFormat !== null;
+    }
 
-    if (sprite) {
-      const fps = this.viewingAtlas
+    // Atlas tag pills & FPS slider
+    const atlasTagsEl = this.q('#sprite-atlas-tags');
+    if (atlasTagsEl) {
+      atlasTagsEl.classList.toggle('hidden', !isMaster || !sprite || sprite.tags.length === 0);
+      if (isMaster && sprite && sprite.tags.length > 0) {
+        this.renderAtlasTagPills(atlasTagsEl, sprite.tags);
+      }
+    }
+
+    if (showCanvas && sprite) {
+      const fps = isMaster
         ? Math.max(4, Math.min(24, Math.round(1000 / Math.max(16, sprite.frames[0]?.durationMs || 100))))
         : active.fps;
-      const slider = this.rootEl.querySelector('#slider-sprite-fps') as HTMLInputElement | null;
-      const valEl = this.rootEl.querySelector('#sprite-fps-value');
+      const slider = this.q<HTMLInputElement>('#slider-sprite-fps');
+      const valEl = this.q('#sprite-fps-value');
       if (slider) slider.value = String(fps);
       if (valEl) valEl.textContent = `${fps} fps`;
-
-      if (atlasTagsEl) {
-        atlasTagsEl.classList.toggle('hidden', !this.viewingAtlas || sprite.tags.length === 0);
-        if (this.viewingAtlas && sprite.tags.length > 0) {
-          this.renderAtlasTagPills(atlasTagsEl, sprite.tags);
-        }
-      }
       this.renderFilmstrip();
       requestAnimationFrame(() => this.drawPreview());
     }
@@ -2609,17 +2494,18 @@ export class SpriteEditorView {
   }
 
   private renderFilmstrip(): void {
-    const strip = this.rootEl.querySelector('#sprite-filmstrip');
+    const strip = this.q('#sprite-filmstrip');
     const sprite = this.getCurrentSpriteData();
     if (!strip || !sprite || !this.loadedImg) return;
 
     strip.innerHTML = '';
+    const isMaster = this.stageView === 'master';
     const active = this.getActiveAction();
     const activeTag = this.getActiveTagSpec();
 
     for (let i = 0; i < sprite.frames.length; i++) {
       const fr = sprite.frames[i];
-      const excluded = !this.viewingAtlas && Boolean(active?.excludedFrames.has(i));
+      const excluded = !isMaster && Boolean(active?.excludedFrames.has(i));
       const inTag = !activeTag || (i >= activeTag.from && i <= activeTag.to);
 
       const wrap = document.createElement('div');
@@ -2627,25 +2513,27 @@ export class SpriteEditorView {
 
       const btn = document.createElement('button');
       btn.type = 'button';
+      btn.role = 'option';
       btn.className = `sprite-thumb-btn${i === this.selectedFrameIndex ? ' active' : ''}${!inTag ? ' outside-tag' : ''}`;
+      btn.setAttribute('aria-selected', String(i === this.selectedFrameIndex));
       btn.dataset.frameIdx = String(i);
 
       const cv = document.createElement('canvas');
-      cv.width = 44;
-      cv.height = 44;
+      cv.width = 40;
+      cv.height = 40;
       cv.className = 'sprite-thumb-canvas';
       const ctx = cv.getContext('2d');
       if (ctx) {
-        const s = Math.min(40 / Math.max(1, fr.w), 40 / Math.max(1, fr.h));
+        const s = Math.min(36 / Math.max(1, fr.w), 36 / Math.max(1, fr.h));
         const dw = fr.w * s;
         const dh = fr.h * s;
         ctx.imageSmoothingEnabled = fr.w >= 96;
-        ctx.drawImage(this.loadedImg, fr.x, fr.y, fr.w, fr.h, (44 - dw) / 2, (44 - dh) / 2, dw, dh);
+        ctx.drawImage(this.loadedImg, fr.x, fr.y, fr.w, fr.h, (40 - dw) / 2, (40 - dh) / 2, dw, dh);
       }
 
       const meta = document.createElement('span');
       meta.className = 'sprite-thumb-meta mono';
-      meta.textContent = `#${i + 1}`;
+      meta.textContent = `${i + 1}`;
       btn.appendChild(cv);
       btn.appendChild(meta);
       btn.addEventListener('click', () => {
@@ -2661,11 +2549,14 @@ export class SpriteEditorView {
       });
       wrap.appendChild(btn);
 
-      if (!this.viewingAtlas && active && sprite.frames.length > 1) {
+      if (!isMaster && active && sprite.frames.length > 1) {
         const dropBtn = document.createElement('button');
         dropBtn.type = 'button';
         dropBtn.className = 'sprite-thumb-drop';
-        dropBtn.title = excluded ? 'Restore frame' : 'Drop bad frame';
+        const dropLabel = excluded ? 'Restore frame' : 'Drop frame';
+        dropBtn.setAttribute('data-tip', dropLabel);
+        dropBtn.setAttribute('data-axis', 'top');
+        dropBtn.setAttribute('aria-label', `${dropLabel} ${i + 1}`);
         dropBtn.innerHTML = excluded ? ICONS.plus : ICONS.close;
         dropBtn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -2679,6 +2570,7 @@ export class SpriteEditorView {
             this.seqIndex = 0;
             this.selectedFrameIndex = seq[0];
           }
+          this.markDirty();
           this.renderFilmstrip();
           this.updateReadout();
           this.drawPreview();
@@ -2693,78 +2585,33 @@ export class SpriteEditorView {
   private updateFilmstripSelection(): void {
     this.rootEl.querySelectorAll<HTMLButtonElement>('.sprite-thumb-btn').forEach((btn) => {
       const idx = Number.parseInt(btn.dataset.frameIdx || '-1', 10);
-      btn.classList.toggle('active', idx === this.selectedFrameIndex);
+      const selected = idx === this.selectedFrameIndex;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-selected', String(selected));
     });
   }
 
   private syncPlaybackButton(): void {
-    const btn = this.rootEl.querySelector('#btn-sprite-play') as HTMLButtonElement | null;
+    const btn = this.q<HTMLButtonElement>('#btn-sprite-play');
     if (!btn) return;
     btn.innerHTML = this.isPlaying ? ICONS.pause : ICONS.play;
     btn.setAttribute('data-tip', this.isPlaying ? 'Pause' : 'Play');
   }
 
   private updateReadout(): void {
-    const el = this.rootEl.querySelector('#sprite-stage-readout');
+    const el = this.q('#sprite-stage-readout');
     const sprite = this.getCurrentSpriteData();
-    if (!el || !sprite) return;
-    const seq = this.getActiveSequence();
-    const label = this.viewingAtlas ? this.atlasActiveTag || 'master' : this.getActiveAction().name;
-    const fps = this.viewingAtlas
-      ? Math.max(4, Math.min(24, Math.round(1000 / Math.max(16, sprite.frames[0]?.durationMs || 100))))
-      : this.getActiveAction().fps;
-    el.textContent = `${label} · ${this.selectedFrameIndex + 1}/${sprite.frames.length} (${seq.length} active) · ${fps} fps`;
-  }
-
-  private updateMasterAndExportCards(): void {
-    const ready = this.actions.filter((a) => Boolean(a.sprite && a.chromaPngPath));
-    const summaryEl = this.rootEl.querySelector('#sprite-master-summary');
-    const packBtn = this.rootEl.querySelector('#btn-pack-atlas') as HTMLButtonElement | null;
-    const previewBtn = this.rootEl.querySelector('#btn-preview-master') as HTMLButtonElement | null;
-
-    if (summaryEl) {
-      if (this.atlasPngPath && this.atlasSprite) {
-        const names = this.atlasSprite.tags.map((t) => `${t.name} (${t.to - t.from + 1}f)`).join(', ');
-        summaryEl.textContent = `Ready: internal/assets/${this.characterName}.png · ${names}`;
-      } else if (ready.length > 0) {
-        const list = ready
-          .map((a) => `${a.name} (${a.sprite!.frames.length - a.excludedFrames.size}f)`)
-          .join(', ');
-        summaryEl.textContent = `Ready to pack: ${list}`;
-      } else {
-        summaryEl.textContent = 'Extract at least one action above to pack a uniform-scale master sheet.';
-      }
+    if (!el) return;
+    if (!sprite || this.actionLayer === 'video') {
+      el.classList.add('hidden');
+      return;
     }
-    if (packBtn && !this.isPackingAtlas) {
-      packBtn.disabled = ready.length === 0;
-    }
-    if (previewBtn) {
-      previewBtn.classList.toggle('hidden', !this.atlasSprite);
-      previewBtn.textContent = this.viewingAtlas ? 'Back to Action' : 'Preview Sheet';
-    }
-
-    // Step 4: Export Sprite card
-    const hasExportable = Boolean(this.atlasPngPath || this.getActiveAction()?.sprite?.pngPath);
-    const exportTarget = this.rootEl.querySelector('#sprite-export-target');
-    if (exportTarget) {
-      if (this.atlasPngPath) {
-        exportTarget.textContent = `${this.characterName} (Master Sheet)`;
-      } else if (this.getActiveAction()?.sprite) {
-        exportTarget.textContent = `${this.characterName}_${this.getActiveAction().name}`;
-      } else {
-        exportTarget.textContent = 'No sheet ready';
-      }
-    }
-    const btns: Array<[string, SpriteExportFormat]> = [
-      ['#btn-export-aseprite', 'aseprite'],
-      ['#btn-export-png-json', 'png-json'],
-      ['#btn-export-gif', 'gif'],
-    ];
-    for (const [sel, fmt] of btns) {
-      const b = this.rootEl.querySelector(sel) as HTMLButtonElement | null;
-      if (!b) continue;
-      b.disabled = !hasExportable || this.exportingFormat !== null;
-    }
+    el.classList.remove('hidden');
+    const fps =
+      this.stageView === 'master'
+        ? Math.max(4, Math.min(24, Math.round(1000 / Math.max(16, sprite.frames[0]?.durationMs || 100))))
+        : this.getActiveAction().fps;
+    el.textContent = `${this.selectedFrameIndex + 1}/${sprite.frames.length} · ${fps} fps`;
   }
 
   private startLoop(): void {
@@ -2773,7 +2620,7 @@ export class SpriteEditorView {
     const tick = (now: number) => {
       const dt = Math.min(250, Math.max(0, now - this.lastTickMs));
       this.lastTickMs = now;
-      if (this.isPlaying && !this.maskMode && this.previewLayer === 'sprite') {
+      if (this.stageView !== 'ref' && this.isPlaying && !this.maskMode && this.actionLayer === 'sprite') {
         const seq = this.getActiveSequence();
         if (seq.length > 1) {
           this.elapsedInFrameMs += dt;
@@ -2800,41 +2647,19 @@ export class SpriteEditorView {
     }
   }
 
-  private drawBackdrop(ctx: CanvasRenderingContext2D, cssW: number, cssH: number): void {
-    if (this.previewBackdrop === 'dark') {
-      ctx.fillStyle = '#14171f';
-      ctx.fillRect(0, 0, cssW, cssH);
-      return;
-    }
-    if (this.previewBackdrop === 'light') {
-      ctx.fillStyle = '#eef1f6';
-      ctx.fillRect(0, 0, cssW, cssH);
-      return;
-    }
-    if (this.previewBackdrop === 'green') {
-      ctx.fillStyle = '#1f5c3a';
-      ctx.fillRect(0, 0, cssW, cssH);
-      return;
-    }
-    const checker = 12;
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    const c1 = isDark ? '#25262b' : '#f1f3f5';
-    const c2 = isDark ? '#1c1d21' : '#e4e7ec';
-    for (let y = 0; y < cssH; y += checker) {
-      for (let x = 0; x < cssW; x += checker) {
-        ctx.fillStyle = ((x / checker + y / checker) & 1) === 0 ? c1 : c2;
-        ctx.fillRect(x, y, checker, checker);
-      }
-    }
+  private isEffectiveSurfaceDark(): boolean {
+    if (this.previewBackdrop === 'dark') return true;
+    if (this.previewBackdrop === 'light') return false;
+    return document.documentElement.getAttribute('data-theme') === 'dark';
   }
 
   private drawPreview(): void {
-    const canvas = this.rootEl.querySelector('#sprite-preview-canvas') as HTMLCanvasElement | null;
+    const canvas = this.q<HTMLCanvasElement>('#sprite-preview-canvas');
     const sprite = this.getCurrentSpriteData();
     if (!canvas || !sprite || !this.loadedImg || sprite.frames.length === 0) return;
 
-    const cssW = Math.max(220, Math.floor(canvas.clientWidth || canvas.parentElement?.clientWidth || 340));
-    const cssH = Math.max(180, Math.floor(canvas.clientHeight || canvas.parentElement?.clientHeight || 220));
+    const cssW = Math.max(200, Math.floor(canvas.clientWidth || canvas.parentElement?.clientWidth || 340));
+    const cssH = Math.max(160, Math.floor(canvas.clientHeight || canvas.parentElement?.clientHeight || 240));
     const dpr = Math.min(2, window.devicePixelRatio || 1);
 
     const targetW = Math.round(cssW * dpr);
@@ -2847,22 +2672,24 @@ export class SpriteEditorView {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    // Leave canvas background transparent so the theme-matched CSS artboard surface
+    // (.sprite-preview-surface[data-surface="auto|light|dark|checker"]) shows through cleanly.
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, cssW, cssH);
-    this.drawBackdrop(ctx, cssW, cssH);
 
     const active = this.getActiveAction();
+    const isMaster = this.stageView === 'master';
 
-    // 1. Layer 2 Fix Frame mode
-    if (this.maskMode && !this.viewingAtlas && active?.chromaPngPath && this.loadedChromaImg) {
+    // 1. Mask-Fix frame brush view
+    if (this.maskMode && !isMaster && active?.chromaPngPath && this.loadedChromaImg) {
       const cols = Math.max(1, active.chromaCols || sprite.cols || 1);
       const rows = Math.max(1, active.chromaRows || 1);
       const cw = Math.max(1, Math.floor(this.loadedChromaImg.naturalWidth / cols));
       const ch = Math.max(1, Math.floor(this.loadedChromaImg.naturalHeight / rows));
       const colIdx = this.selectedFrameIndex % cols;
       const rowIdx = Math.floor(this.selectedFrameIndex / cols);
-      const scale = Math.min((cssW - 16) / cw, (cssH - 16) / ch);
+      const scale = Math.min((cssW - 20) / cw, (cssH - 20) / ch);
       const drawW = cw * scale;
       const drawH = ch * scale;
       const dx = Math.floor((cssW - drawW) / 2);
@@ -2882,13 +2709,13 @@ export class SpriteEditorView {
       return;
     }
 
-    // 2. Layer 2 full Chroma Sheet view
-    if (this.previewLayer === 'chroma' && !this.viewingAtlas && active?.chromaPngPath && this.loadedChromaImg) {
+    // 2. Full Layer 2 Chroma Sheet view
+    if (this.actionLayer === 'chroma' && !isMaster && active?.chromaPngPath && this.loadedChromaImg) {
       const sw = Math.max(1, this.loadedChromaImg.naturalWidth);
       const sh = Math.max(1, this.loadedChromaImg.naturalHeight);
       const cols = Math.max(1, active.chromaCols || sprite.cols || 1);
       const rows = Math.max(1, active.chromaRows || 1);
-      const scale = Math.min((cssW - 12) / sw, (cssH - 12) / sh);
+      const scale = Math.min((cssW - 16) / sw, (cssH - 16) / sh);
       const drawW = sw * scale;
       const drawH = sh * scale;
       const dx = Math.floor((cssW - drawW) / 2);
@@ -2934,7 +2761,7 @@ export class SpriteEditorView {
       return;
     }
 
-    let scale = Math.min((cssW - 24) / Math.max(1, fr.w), (cssH - 24) / Math.max(1, fr.h));
+    let scale = Math.min((cssW - 28) / Math.max(1, fr.w), (cssH - 28) / Math.max(1, fr.h));
     if (fr.w <= 64 && fr.h <= 64 && scale >= 1) {
       scale = Math.max(1, Math.floor(scale));
     }
@@ -2974,14 +2801,16 @@ export class SpriteEditorView {
     if (this.showGuides) {
       ctx.save();
       const cx = Math.floor(dx + drawW / 2) + 0.5;
-      ctx.strokeStyle = 'rgba(59, 130, 246, 0.45)';
+      ctx.strokeStyle = this.isEffectiveSurfaceDark()
+        ? 'rgba(199, 210, 254, 0.55)'
+        : 'rgba(74, 53, 94, 0.42)';
       ctx.beginPath();
       ctx.moveTo(cx, dy);
       ctx.lineTo(cx, dy + drawH);
       ctx.stroke();
 
       const baseY = Math.floor(dy + drawH - 2 * scale) + 0.5;
-      ctx.strokeStyle = 'rgba(239, 68, 68, 0.72)';
+      ctx.strokeStyle = 'rgba(220, 38, 38, 0.72)';
       ctx.beginPath();
       ctx.moveTo(dx, baseY);
       ctx.lineTo(dx + drawW, baseY);

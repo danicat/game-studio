@@ -924,7 +924,7 @@ func AssembleMirroredSheet(perspective string, cellW, cellH int, dirStrips map[s
 	manifest := AsepriteSheetJSON{
 		Frames: frameEntries,
 		Meta: AsepriteMetaJSON{
-			App:         "agy-game-studio",
+			App:         "game-studio",
 			Version:     "1.0",
 			Image:       perspKey + "_sheet.png",
 			Format:      "RGBA8888",

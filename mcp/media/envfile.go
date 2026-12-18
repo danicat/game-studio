@@ -20,15 +20,36 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 )
 
-const envTemplateContent = `# Game Studio Layer 1 AI Credentials (mode 0600)
-# Single default source of truth for Nano Banana 3, Gemini Omni 1.2, and Lyria.
+// ManagedAuthEnvVars lists every process environment variable managed by ReloadDotEnv
+// and WriteEnterpriseEnv so backend switches and key removals take effect immediately.
+var ManagedAuthEnvVars = []string{
+	"GOOGLE_GENAI_USE_ENTERPRISE",
+	"GOOGLE_GENAI_USE_VERTEXAI",
+	"GOOGLE_CLOUD_PROJECT",
+	"GCP_PROJECT",
+	"GOOGLE_CLOUD_LOCATION",
+	"GOOGLE_CLOUD_REGION",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+}
+
+var (
+	envKeyPattern       = regexp.MustCompile(`^[A-Z0-9_]+$`)
+	googleAPIKeyPattern = regexp.MustCompile(`AIza[0-9A-Za-z_-]{10,}`)
+)
+
+const envTemplateContent = `# Game Studio AI Credentials
 # Explicit process environment variables override values in this file for CLI/CI runs.
 # Never commit this file or paste raw API keys into chat.
 #
 # Option 1: Gemini Developer API (API Key)
+# GOOGLE_GENAI_USE_ENTERPRISE="false"
 # GEMINI_API_KEY="your-api-key"
 #
 # Option 2: Vertex AI / Gemini Enterprise (Application Default Credentials)
@@ -143,4 +164,232 @@ func EnsureEnvTemplate(path string) (created bool, err error) {
 		return false, fmt.Errorf("close env template %q: %w", cleanPath, err)
 	}
 	return true, nil
+}
+
+// ReloadDotEnv clears all ManagedAuthEnvVars from process environment and reloads
+// key-value pairs from path. If path does not exist, process environment remains cleared
+// and ReloadDotEnv returns nil so removed keys take effect immediately.
+func ReloadDotEnv(path string) error {
+	for _, k := range ManagedAuthEnvVars {
+		_ = os.Unsetenv(k)
+	}
+	values, exists, err := ParseEnvFile(path)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	for k, v := range values {
+		if err := os.Setenv(k, v); err != nil {
+			return fmt.Errorf("set env %q from %q: %w", k, path, err)
+		}
+	}
+	return nil
+}
+
+func envLineKey(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "export ") {
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "export "))
+	}
+	eqIdx := strings.IndexByte(trimmed, '=')
+	if eqIdx <= 0 {
+		return "", false
+	}
+	return strings.TrimSpace(trimmed[:eqIdx]), true
+}
+
+func readEnvLines(path string) ([]string, error) {
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat env file %q: %w", path, statErr)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("env path %q is a directory", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read env file %q: %w", path, err)
+	}
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	normalized = strings.TrimSuffix(normalized, "\n")
+	if normalized == "" {
+		return nil, nil
+	}
+	return strings.Split(normalized, "\n"), nil
+}
+
+func writeEnvAtomic(path string, lines []string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create plugin data dir for .env: %w", err)
+	}
+	tmpFile, err := os.CreateTemp(dir, ".env-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp env file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp env file: %w", err)
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	if _, err := tmpFile.WriteString(content); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp env file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp env file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("replace env file %q: %w", path, err)
+	}
+	return nil
+}
+
+// WriteEnterpriseEnv writes Vertex AI / Gemini Enterprise configuration atomically (mode 0600)
+// into path, replacing any existing managed auth variables while preserving unrelated lines.
+func WriteEnterpriseEnv(path, project, location string) error {
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		return fmt.Errorf("env file path is required")
+	}
+	if strings.ContainsAny(project, "\r\n") {
+		return fmt.Errorf("project ID must not contain newlines")
+	}
+	cleanProject := strings.TrimSpace(project)
+	if cleanProject == "" {
+		return fmt.Errorf("Google Cloud Project ID is required")
+	}
+	if strings.ContainsAny(location, "\r\n") {
+		return fmt.Errorf("location must not contain newlines")
+	}
+	cleanLocation := strings.TrimSpace(location)
+	if cleanLocation == "" {
+		cleanLocation = "global"
+	}
+
+	existing, err := readEnvLines(cleanPath)
+	if err != nil {
+		return err
+	}
+
+	removeSet := make(map[string]struct{}, len(ManagedAuthEnvVars))
+	for _, k := range ManagedAuthEnvVars {
+		removeSet[k] = struct{}{}
+	}
+	kept := make([]string, 0, len(existing)+3)
+	for _, line := range existing {
+		if k, ok := envLineKey(line); ok {
+			if _, drop := removeSet[k]; drop {
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	kept = append(kept,
+		fmt.Sprintf("GOOGLE_GENAI_USE_ENTERPRISE=%s", strconv.Quote("true")),
+		fmt.Sprintf("GOOGLE_CLOUD_PROJECT=%s", strconv.Quote(cleanProject)),
+		fmt.Sprintf("GOOGLE_CLOUD_LOCATION=%s", strconv.Quote(cleanLocation)),
+	)
+	return writeEnvAtomic(cleanPath, kept)
+}
+
+// UpsertEnvSecret validates key and value and atomically upserts KEY="value" into path (mode 0600).
+// When setting GEMINI_API_KEY or GOOGLE_API_KEY, it also auto-upserts GOOGLE_GENAI_USE_ENTERPRISE="false".
+func UpsertEnvSecret(path, key, value string) error {
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		return fmt.Errorf("env file path is required")
+	}
+	cleanKey := strings.TrimSpace(key)
+	if !envKeyPattern.MatchString(cleanKey) {
+		return fmt.Errorf("invalid env variable name %q (must match [A-Z0-9_]+)", key)
+	}
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("secret value for %s must not contain newlines", cleanKey)
+	}
+	cleanVal := strings.TrimSpace(value)
+	if IsUnsetValue(cleanVal) {
+		return fmt.Errorf("secret value for %s cannot be blank", cleanKey)
+	}
+
+	existing, err := readEnvLines(cleanPath)
+	if err != nil {
+		return err
+	}
+
+	isGeminiAPIKey := cleanKey == "GEMINI_API_KEY" || cleanKey == "GOOGLE_API_KEY"
+	dropSet := map[string]struct{}{
+		cleanKey: {},
+	}
+	if isGeminiAPIKey {
+		dropSet["GOOGLE_GENAI_USE_ENTERPRISE"] = struct{}{}
+		dropSet["GOOGLE_GENAI_USE_VERTEXAI"] = struct{}{}
+	}
+
+	kept := make([]string, 0, len(existing)+2)
+	for _, line := range existing {
+		if k, ok := envLineKey(line); ok {
+			if _, drop := dropSet[k]; drop {
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	if isGeminiAPIKey {
+		kept = append(kept, fmt.Sprintf("GOOGLE_GENAI_USE_ENTERPRISE=%s", strconv.Quote("false")))
+	}
+	kept = append(kept, fmt.Sprintf("%s=%s", cleanKey, strconv.Quote(cleanVal)))
+	return writeEnvAtomic(cleanPath, kept)
+}
+
+// RedactSecrets replaces any provided secret, active GEMINI_API_KEY / GOOGLE_API_KEY
+// environment value, or Google API key token pattern (AIza...) with [REDACTED].
+func RedactSecrets(msg string, extraSecrets ...string) string {
+	if msg == "" {
+		return ""
+	}
+	candidates := make([]string, 0, len(extraSecrets)+2)
+	seen := make(map[string]struct{}, len(extraSecrets)+2)
+	addCandidate := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if IsUnsetValue(trimmed) {
+			return
+		}
+		if _, ok := seen[trimmed]; ok {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		candidates = append(candidates, trimmed)
+	}
+	for _, s := range extraSecrets {
+		addCandidate(s)
+	}
+	addCandidate(os.Getenv("GEMINI_API_KEY"))
+	addCandidate(os.Getenv("GOOGLE_API_KEY"))
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return len(candidates[i]) > len(candidates[j])
+	})
+
+	out := msg
+	for _, secret := range candidates {
+		out = strings.ReplaceAll(out, secret, "[REDACTED]")
+	}
+	out = googleAPIKeyPattern.ReplaceAllString(out, "[REDACTED]")
+	return out
 }

@@ -17,10 +17,10 @@ Checks that your local machine has the tools needed to build Ebitengine WASM gam
 
 ## `install.sh`
 
-Downloads a prebuilt `agy-game-studio` release archive from GitHub Releases (macOS or Linux, `arm64` or `amd64`), verifies its SHA-256 checksum against `checksums.txt`, and installs the plugin with the compiled `bin/agy-game-studio-mcp` binary into `~/.gemini/config/plugins/agy-game-studio`:
+Downloads a prebuilt `game-studio` release archive from GitHub Releases (macOS or Linux, `arm64` or `amd64`), verifies its SHA-256 checksum against `checksums.txt`, and installs the plugin with the compiled `bin/game-studio-mcp` binary into `~/.gemini/config/plugins/game-studio`:
 
 ```bash
 ./scripts/install.sh
-./scripts/install.sh --version latest --dir ~/.gemini/config/plugins/agy-game-studio
+./scripts/install.sh --version latest --dir ~/.gemini/config/plugins/game-studio
 ./scripts/install.sh --help
 ```

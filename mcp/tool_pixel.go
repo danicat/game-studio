@@ -26,9 +26,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
-	"github.com/danicat/agy-game-studio/mcp/pixel"
-	"github.com/danicat/agy-game-studio/mcp/playtest"
+	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pixel"
+	"github.com/danicat/game-studio/mcp/playtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

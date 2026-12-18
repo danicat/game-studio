@@ -2,7 +2,7 @@
 name: game-art
 description: >
   2D Art Direction and Asset Router for Go and Ebitengine games in
-  agy-game-studio. Routes deep pixel craft to pixel-art, motion and rigging to
+  game-studio. Routes deep pixel craft to pixel-art, motion and rigging to
   sprite-animation, and multi-plane stages and shaders to scene-craft, while
   covering Character Sheets, 2D HD art, Nano Banana 3 (image_generate),
   editable layered SVG UI, upscaling, uniform sprite_normalize atlases, and
@@ -12,7 +12,7 @@ metadata:
   category: game-dev
   tags: "sprites, art, art-direction, nano-banana-3, 2d-hd, svg, sprite-compile, sprite-normalize, router"
   author: Daniela Petruzalek (daniela@danicat.dev)
-  version: "0.7.3"
+  version: "0.8.0"
 ---
 
 # Game Art: 2D Art Direction and Asset Router (`game-art`)

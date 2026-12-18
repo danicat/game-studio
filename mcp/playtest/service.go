@@ -56,6 +56,9 @@ type Service struct {
 	buildOrder    []string
 	latestBuildID string
 
+	bindMu       sync.Mutex
+	pendingBinds map[string]*pendingBindSlot
+
 	listener   net.Listener
 	httpSrv    *http.Server
 	listenHost string
@@ -68,7 +71,7 @@ type Service struct {
 func NewService(cfg Config) (*Service, error) {
 	dataDir := strings.TrimSpace(cfg.DataDir)
 	if dataDir == "" {
-		dataDir = filepath.Join(os.TempDir(), fmt.Sprintf("agy-game-studio-data-%d", os.Getuid()))
+		dataDir = filepath.Join(os.TempDir(), fmt.Sprintf("game-studio-data-%d", os.Getuid()))
 	}
 	absDataDir, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -101,6 +104,7 @@ func NewService(cfg Config) (*Service, error) {
 		state:               st,
 		envInspector:        cfg.EnvInspector,
 		builds:              make(map[string]wasmBuildRecord),
+		pendingBinds:        make(map[string]*pendingBindSlot),
 	}
 
 	if svc.envInspector != nil {

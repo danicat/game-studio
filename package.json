@@ -1,23 +1,23 @@
 {
-  "name": "agy-game-studio",
+  "name": "game-studio",
   "displayName": "Game Studio",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "description": "Unified Antigravity 2D game development plugin for Go and Ebitengine with game-dev skills, a Go MCP server, and the Game Studio WebAssembly Playtest and Sprite Studio MCP App.",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/danicat/agy-game-studio.git"
+    "url": "git+https://github.com/danicat/game-studio.git"
   },
-  "homepage": "https://github.com/danicat/agy-game-studio#readme",
+  "homepage": "https://github.com/danicat/game-studio#readme",
   "bugs": {
-    "url": "https://github.com/danicat/agy-game-studio/issues"
+    "url": "https://github.com/danicat/game-studio/issues"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "npm run build:mcp:ui",
     "build:mcp:ui": "tsc --noEmit && vite build --config vite.mcp.config.ts && vite build --config vite.runner.config.ts",
-    "build:mcp": "npm run build:mcp:ui && go build -C mcp -o ../bin/agy-game-studio-mcp .",
-    "test": "node --test tests/*.test.mjs"
+    "build:mcp": "npm run build:mcp:ui && go build -C mcp -o ../bin/game-studio-mcp .",
+    "test": "node --test tests/*.test.mjs bin/launch.test.mjs"
   },
   "keywords": [
     "antigravity",

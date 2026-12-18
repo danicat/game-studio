@@ -27,7 +27,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 )
 
 // PremultiplyRGBA converts straight 8-bit R, G, B, A channels into an

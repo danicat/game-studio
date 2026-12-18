@@ -2,7 +2,7 @@
 name: game-design
 description: >
   Primary workflow router and interactive 2D Game Design Document (GDD.md)
-  authoring guide for the agy-game-studio plugin. Coordinates end-to-end 2D
+  authoring guide for the game-studio plugin. Coordinates end-to-end 2D
   game creation in Go and Ebitengine across game-design, game-art, pixel-art,
   sprite-animation, scene-craft, game-audio, ebitengineer, and the WebAssembly
   Playtest Side Pane (open_playtest).
@@ -11,12 +11,12 @@ metadata:
   category: game-dev
   tags: "gdd, mechanics, gamedev, 2d, prototyping, workflow, ebitengine"
   author: Daniela Petruzalek (daniela@danicat.dev)
-  version: "0.7.3"
+  version: "0.8.0"
 ---
 
 # Game Design and End-to-End 2D Game Lifecycle
 
-Use this skill as the entry point for designing, planning, and building a 2D game in Go and Ebitengine with `agy-game-studio`. It handles Socratic **Game Design Document (`GDD.md`)** co-creation and routes execution cleanly across the bundled game-dev skills and `game-studio` MCP tools.
+Use this skill as the entry point for designing, planning, and building a 2D game in Go and Ebitengine with `game-studio`. It handles Socratic **Game Design Document (`GDD.md`)** co-creation and routes execution cleanly across the bundled game-dev skills and `game-studio` MCP tools.
 
 > [!IMPORTANT]
 > **Genre-agnostic 2D design**:

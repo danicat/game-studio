@@ -45,21 +45,24 @@ test('Single-file MCP App and runner HTML bundles meet Antigravity CSP constrain
   assert.doesNotMatch(runnerHtml, /<script[^>]+src=["']\//i, 'Runner bundle must inline all JS');
 });
 
-test('Playtest MCP config uses prebuilt binary with PLUGIN_ROOT and PLUGIN_DATA', () => {
+test('Playtest MCP config uses Node launcher with read-only PLUGIN_ROOT and writable PLUGIN_DATA', () => {
   const mcpConfigPath = path.join(repoRoot, 'mcp_config.json');
   const raw = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf-8'));
   const srv = raw?.mcpServers?.['game-studio'];
   assert.ok(srv, 'Expected mcpServers.game-studio entry');
-  assert.equal(srv.command, 'env');
+  assert.equal(srv.command, 'node');
   assert.deepEqual(srv.args, [
-    '${PLUGIN_ROOT}/bin/agy-game-studio-mcp',
+    '${PLUGIN_ROOT}/bin/launch.mjs',
     '--data-dir=${PLUGIN_DATA}',
   ]);
+  assert.equal(srv.env?.PLUGIN_DATA, undefined, 'Do not duplicate host-managed PLUGIN_DATA in mcp_config.json env');
 
-  const binPath = path.join(repoRoot, 'bin', 'agy-game-studio-mcp');
-  assert.ok(fs.existsSync(binPath), 'Expected bin/agy-game-studio-mcp binary');
+  const launcherPath = path.join(repoRoot, 'bin', 'launch.mjs');
+  assert.ok(fs.existsSync(launcherPath), 'Expected bin/launch.mjs launcher');
+  const binPath = path.join(repoRoot, 'bin', 'game-studio-mcp');
+  assert.ok(fs.existsSync(binPath), 'Expected bin/game-studio-mcp local dev binary');
   const mode = fs.statSync(binPath).mode;
-  assert.ok((mode & 0o111) !== 0, 'Expected bin/agy-game-studio-mcp to be executable');
+  assert.ok((mode & 0o111) !== 0, 'Expected bin/game-studio-mcp to be executable');
 });
 
 test('Host capability derivation preserves full McpUiHostCapabilities and display modes', async () => {
@@ -383,6 +386,8 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
     formatCaptureMessage,
     formatBuildErrorMessage,
     formatStudioErrorMessage,
+    formatConnectWorkspaceMessage,
+    generateBindToken,
   } = await import('../src/utils/api.ts');
   const mp4Msg = formatCaptureMessage(
     {
@@ -450,6 +455,13 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
   assert.ok(studioMsg.startsWith('[Game Studio · Studio Error]\nAudio Error\n\nWorkspace: /tmp/mygame'));
   assert.ok(studioMsg.includes('Context:\nAudioContext failed to resume'));
   assert.doesNotMatch(studioMsg, /^###|\*\*|```|`/m, 'Plain-text studio error must not contain raw Markdown syntax');
+
+  const tok = generateBindToken();
+  assert.match(tok, /^[A-Za-z0-9._-]{8,128}$/, 'generateBindToken must emit a valid single-use bind token');
+  const connectMsg = formatConnectWorkspaceMessage(tok);
+  assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
+  assert.ok(connectMsg.includes(`bind_token "${tok}"`));
+  assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m, 'Connect Workspace message must not contain raw Markdown syntax');
 });
 
 test('Studio theme preference decoupling maps host vs user theme overrides accurately', async () => {
@@ -473,6 +485,7 @@ test('UI chrome, modals, and index.html contain zero OS emojis', () => {
     path.join(repoRoot, 'src', 'ui', 'icons.ts'),
     path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'),
     path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'),
+    path.join(repoRoot, 'src', 'ui', 'AuthSetupView.ts'),
     path.join(repoRoot, 'src', 'ui', 'SpriteEditorView.ts'),
     path.join(repoRoot, 'src', 'utils', 'api.ts'),
   ];
@@ -489,24 +502,42 @@ test('UI chrome, modals, and index.html contain zero OS emojis', () => {
   }
 });
 
-test('Settings dialog bundle uses read-only Layer 1 .env card, four-zone separation, and setup-ai artifacts', () => {
+test('Settings dialog and unified Configure AI support gate match mcp-app-design v0.2.3', () => {
   const appHtmlPath = path.join(repoRoot, 'mcp', 'playtest', 'assets', 'app.html');
   const html = fs.readFileSync(appHtmlPath, 'utf-8');
   for (const token of [
-    'AI Authentication (Read-Only)',
-    'Active backend',
-    'Resolved source',
+    'AI Authentication',
+    'Configure AI support',
+    'Enterprise / ADC',
+    'API Key',
+    'Copy path',
+    'app_get_settings',
+    'app_configure_enterprise_auth',
+    'app_refresh_auth',
+    'btn-configure-ai-support',
+    'zone2-playtest-controls',
+    'zone2-sprites-bar',
+  ]) {
+    assert.ok(html.includes(token), `Expected bundled app.html to include ${JSON.stringify(token)}`);
+  }
+  for (const forbidden of [
     'Open .env',
-    'Refresh Status',
     'playtest_open_env',
     'playtest_reload_mcp',
     'com.google.antigravity/toggle-aux-pane',
-    'preferences.json',
-    'zone2-playtest-controls',
-    'zone2-sprites-bar',
     'btn-zone2-configure-ai',
+    'AI Offline',
+    'AI Authentication (Read-Only)',
+    'Go Compiler (Read-Only)',
+    'AI &amp; Runtime',
+    'Preferences (preferences.json)',
+    'Reads Layer 1 credentials',
+    'mode 0600',
+    'Build &amp; Play',
+    'Rebuild &amp; Relaunch',
+    'Reconnect &amp; Reset',
   ]) {
-    assert.ok(html.includes(token), `Expected bundled app.html to include ${JSON.stringify(token)}`);
+    assert.ok(!html.includes(forbidden), `Expected bundled app.html to omit meta-commentary/legacy label ${JSON.stringify(forbidden)}`);
   }
   assert.ok(!html.includes('btn-open-mcp-tab'), 'General tab must not duplicate an MCP navigation button');
   assert.ok(!html.includes('settings-mcp-apikey'), 'Settings iframe must never accept or store API keys');
@@ -514,24 +545,28 @@ test('Settings dialog bundle uses read-only Layer 1 .env card, four-zone separat
   assert.ok(!html.includes('settings-mcp-location'), 'Settings iframe must never override Layer 1 Google Cloud region');
   assert.ok(!html.includes('data-mcp-auth'), 'Settings iframe must never override Layer 1 auth mode');
 
-  // Verify single <dialog closedby="any"> rule (strictly Settings, zero popup dialogs in SpriteEditorView/index.html)
+  // Verify single <dialog closedby="any"> rule (strictly Settings, zero popup dialogs in SpriteEditorView/AuthSetupView/index.html)
   const spriteViewSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'SpriteEditorView.ts'), 'utf-8');
+  const authViewSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'AuthSetupView.ts'), 'utf-8');
   const indexHtmlSrc = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf-8');
   const modalsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'), 'utf-8');
   assert.ok(!spriteViewSrc.includes('<dialog'), 'SpriteEditorView must use inline drawers instead of <dialog>');
+  assert.ok(!authViewSrc.includes('<dialog'), 'AuthSetupView must render an inline centered card instead of <dialog>');
   assert.ok(!indexHtmlSrc.includes('<dialog'), 'index.html must not contain extra <dialog> elements');
   assert.equal((modalsSrc.match(/createElement\(['"]dialog['"]\)/g) || []).length, 1, 'Exactly one <dialog> (Settings) allowed');
 
-  // Verify setup-ai skill, executable setup-env.sh (0755), rules/AGENTS.md, and plugin.json setup prompt
-  assert.ok(fs.existsSync(path.join(repoRoot, 'skills', 'setup-ai', 'SKILL.md')), 'skills/setup-ai/SKILL.md must exist');
-  assert.ok(fs.existsSync(path.join(repoRoot, 'rules', 'AGENTS.md')), 'rules/AGENTS.md must exist');
-  const setupEnvStat = fs.statSync(path.join(repoRoot, 'scripts', 'setup-env.sh'));
-  assert.equal(setupEnvStat.mode & 0o111, 0o111, 'scripts/setup-env.sh must be executable (0755)');
+  // Verify deprecated setup-ai skill, setup-env.sh, and setup prompt chip are removed per mcp-app-design v0.2.3
+  assert.ok(!fs.existsSync(path.join(repoRoot, 'skills', 'setup-ai', 'SKILL.md')), 'skills/setup-ai/SKILL.md must be removed');
+  assert.ok(!fs.existsSync(path.join(repoRoot, 'scripts', 'setup-env.sh')), 'scripts/setup-env.sh must be removed');
+  const agentsMd = fs.readFileSync(path.join(repoRoot, 'rules', 'AGENTS.md'), 'utf-8');
+  assert.ok(agentsMd.includes('Configure AI support'), 'rules/AGENTS.md must direct AI setup to Configure AI support');
+  assert.ok(!agentsMd.includes('setup-ai'), 'rules/AGENTS.md must not reference removed setup-ai skill');
   const pluginManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin.json'), 'utf-8'));
   assert.ok(
     Array.isArray(pluginManifest.suggestedPrompts) &&
-      pluginManifest.suggestedPrompts.some((p) => /AI credentials/i.test(p)),
-    'plugin.json must include one suggestedPrompts setup chip for AI credentials'
+      pluginManifest.suggestedPrompts.length === 3 &&
+      !pluginManifest.suggestedPrompts.some((p) => /AI credentials|setup-ai/i.test(p)),
+    'plugin.json must ship 3 game-dev suggestedPrompts without an AI credentials setup chip'
   );
 });
 
@@ -630,24 +665,27 @@ test('Sprite Studio playback sequence, context envelope, and bundle wiring', asy
   const html = fs.readFileSync(appHtmlPath, 'utf-8');
   for (const token of [
     'btn-mode-sprites',
-    '1. Character Reference',
-    'Import...',
-    'btn-view-ref',
-    'drawer-ref-preview',
+    'zone2-sprites-toolbar',
+    'btn-sprite-gallery',
+    'sprite-gallery-drawer',
     'drawer-ref-template',
-    'Template',
-    '2. Actions',
-    'a. Video Reference',
-    'Generate with Omni',
-    'Open Video...',
-    'b. Extract Action',
-    'Extract Frames',
-    '3. Generate Master Sheet',
-    '4. Export Sprite',
-    'Export .aseprite',
-    'Compare Ref',
-    'Fix Frame',
-    'Editing Chroma Layer',
+    'btn-tab-ref',
+    'btn-tab-master',
+    'sprite-workbench',
+    'sprite-stage-area',
+    'input-import-ref-file',
+    'input-import-video-file',
+    '/playtest/sprite-import',
+    'btn-gen-ref',
+    'btn-gen-video',
+    'btn-extract-action',
+    'btn-pack-atlas',
+    'btn-export-aseprite',
+    'btn-export-png-json',
+    'btn-export-gif',
+    'btn-sprite-compare',
+    'btn-sprite-mask',
+    'btn-project-save',
     'chip-sprite-context',
     'playtest_sprite_generate_ref',
     'playtest_sprite_generate_video',
@@ -658,21 +696,17 @@ test('Sprite Studio playback sequence, context envelope, and bundle wiring', asy
     'playtest_sprite_project_save',
     'playtest_sprite_project_load',
     'playtest_pixel_process',
-    'Pixel Process',
     'RGB333',
     'sprite-gait-qc-pill',
-    'playtest_fs_pick_file',
-    'playtest_fs_save_file',
     'playtest_resolve_workspace',
     'Connect Workspace',
     'workspace-checkout-drawer',
-    'btn-project-open',
-    'btn-project-save',
-    'btn-project-save-as',
     '/playtest/ref-template',
   ]) {
     assert.ok(html.includes(token), `Expected bundled app.html to include ${JSON.stringify(token)}`);
   }
+  assert.ok(!html.includes('1. Character Reference'), 'Sprite Studio must use a visual-first stage, not a numbered form card');
+  assert.ok(!html.includes('4. Export Sprite'), 'Sprite Studio must not render stacked numbered form cards');
   assert.ok(!html.includes('playtest_fs_pick_directory'), 'Side panel must not expose cross-repo folder picker tool');
   assert.ok(!html.includes('wt · '), 'Zone 1 linked worktree must use a monochrome icon, never raw wt text');
 });

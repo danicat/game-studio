@@ -15,13 +15,13 @@
 
 set -euo pipefail
 
-REPO="danicat/agy-game-studio"
+REPO="danicat/game-studio"
 VERSION=""
-TARGET_DIR="${HOME}/.gemini/config/plugins/agy-game-studio"
+TARGET_DIR="${HOME}/.gemini/config/plugins/game-studio"
 
 usage() {
   cat <<EOF
-Install agy-game-studio plugin from GitHub Releases.
+Install game-studio plugin from GitHub Releases.
 
 Usage:
   install.sh [--version <tag>] [--dir <path>]
@@ -95,7 +95,7 @@ if [ -z "$VERSION" ]; then
 fi
 
 ARCHIVE_VER="${VERSION#v}"
-ARCHIVE_NAME="agy-game-studio_${ARCHIVE_VER}_${OS}_${ARCH}.tar.gz"
+ARCHIVE_NAME="game-studio_${ARCHIVE_VER}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
@@ -129,11 +129,11 @@ STAGE_DIR="${TMP_DIR}/stage"
 mkdir -p "$STAGE_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "$STAGE_DIR"
 
-if [ ! -f "${STAGE_DIR}/bin/agy-game-studio-mcp" ]; then
-  echo "ERROR: Extracted archive is missing bin/agy-game-studio-mcp." >&2
+if [ ! -f "${STAGE_DIR}/bin/game-studio-mcp" ]; then
+  echo "ERROR: Extracted archive is missing bin/game-studio-mcp." >&2
   exit 1
 fi
-chmod +x "${STAGE_DIR}/bin/agy-game-studio-mcp"
+chmod +x "${STAGE_DIR}/bin/game-studio-mcp"
 
 mkdir -p "$(dirname "$TARGET_DIR")"
 if [ -L "$TARGET_DIR" ]; then
@@ -143,4 +143,4 @@ elif [ -d "$TARGET_DIR" ]; then
 fi
 mv "$STAGE_DIR" "$TARGET_DIR"
 
-echo "Installed agy-game-studio ${VERSION} (${OS}/${ARCH}) to ${TARGET_DIR}."
+echo "Installed game-studio ${VERSION} (${OS}/${ARCH}) to ${TARGET_DIR}."

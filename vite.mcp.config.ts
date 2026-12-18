@@ -41,7 +41,7 @@ export default defineConfig({
   plugins: [
     viteSingleFile(),
     {
-      name: 'agy-game-studio-rename-mcp-html',
+      name: 'game-studio-rename-mcp-html',
       closeBundle() {
         const indexHtml = path.join(assetsDir, 'index.html');
         const appHtml = path.join(assetsDir, 'app.html');

@@ -32,7 +32,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/danicat/agy-game-studio/mcp/pathjail"
+	"github.com/danicat/game-studio/mcp/pathjail"
 	_ "golang.org/x/image/webp"
 )
 
