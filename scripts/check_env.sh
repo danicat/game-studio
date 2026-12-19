@@ -27,10 +27,10 @@ Usage: $(basename "$0")
 Validates local environment prerequisites for Antigravity 2D Game Studio:
   - go (Go 1.26+ compiler for WASM builds and the bundled MCP engine server)
   - wasm_exec.js (Go WebAssembly runtime support in GOROOT)
-  - node (Node.js runtime for building the Playtest MCP App single-file UI)
+  - node (Node.js 18+ runtime for bin/launch.mjs and Playtest MCP App UI builds)
   - godoctor (Optional/Recommended: Go verification, linting, and mutation testing)
   - kungfu (Optional/Recommended: On-demand agent skills gateway)
-  - gemini auth (Optional: Gemini API or Vertex AI / Gemini Enterprise credentials for image_generate and music_generate)
+  - gemini auth (Optional: Gemini API or Vertex AI / Gemini Enterprise credentials in plugin_data/.env for image_generate, sprite_animate, and music_generate)
 EOF
   exit 0
 fi
@@ -47,10 +47,23 @@ WARNINGS=0
 REMEDIATIONS=()
 NOTES=()
 
-is_truthy() {
-  local val
-  val="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
-  [[ "$val" == "true" || "$val" == "1" || "$val" == "yes" ]]
+is_unset_value() {
+  local val="${1:-}"
+  [[ -z "$val" || "$val" =~ ^\$\{[^}]+\}$ ]]
+}
+
+extract_check_field() {
+  local out="$1"
+  local label="$2"
+  printf '%s\n' "$out" | awk -v lbl="${label}:" '
+    index($0, lbl) == 1 {
+      val = substr($0, length(lbl) + 1)
+      sub(/^[[:space:]]+/, "", val)
+      sub(/[[:space:]]+$/, "", val)
+      print val
+      exit
+    }
+  '
 }
 
 record_row() {
@@ -114,13 +127,20 @@ else
     "Install Go 1.26+ first"
 fi
 
-# 3. Check Node.js (for Playtest MCP App UI build)
+# 3. Check Node.js 18+ (for bin/launch.mjs launcher and Playtest MCP App UI build)
 if command -v node >/dev/null 2>&1; then
   NODE_VER="$(node --version 2>&1 | head -n1)"
-  record_row "node" "PASS" "Node.js ${NODE_VER}"
+  NODE_MAJOR="${NODE_VER#v}"
+  NODE_MAJOR="${NODE_MAJOR%%.*}"
+  if [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] && [[ "$NODE_MAJOR" -ge 18 ]]; then
+    record_row "node" "PASS" "Node.js ${NODE_VER}"
+  else
+    record_row "node" "FAIL" "Node.js ${NODE_VER} found (18+ required)" \
+      "Upgrade Node.js to 18+: 'brew upgrade node' or https://nodejs.org/"
+  fi
 else
   record_row "node" "FAIL" "node binary not found in PATH" \
-    "Install Node.js 20+: 'brew install node' or https://nodejs.org/"
+    "Install Node.js 18+: 'brew install node' or https://nodejs.org/"
 fi
 
 # 4. Check godoctor (Recommended / Optional)
@@ -141,28 +161,56 @@ else
     "Optional: 'go install github.com/danicat/kungfu@latest'"
 fi
 
-# 6. Check Gemini / Vertex AI Auth (Optional, for image_generate and music_generate)
-GEMINI_KEY="${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}"
-USE_ENTERPRISE="${GOOGLE_GENAI_USE_ENTERPRISE:-}"
-USE_VERTEXAI="${GOOGLE_GENAI_USE_VERTEXAI:-}"
-GCP_PROJECT="${GOOGLE_CLOUD_PROJECT:-}"
+# 6. Check Gemini / Vertex AI Auth (Optional, for image_generate, sprite_animate, and music_generate)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PLUGIN_DATA_DIR="${PLUGIN_DATA:-}"
+if is_unset_value "$PLUGIN_DATA_DIR"; then
+  PLUGIN_DATA_DIR="${HOME}/.gemini/antigravity/plugin_data/game-studio"
+fi
+ENV_FILE="${PLUGIN_DATA_DIR}/.env"
+AUTH_SETUP_HINT="Open Configure AI support in Game Studio Settings (⌘,) or run 'node bin/launch.mjs setup auth --check'"
 
-if is_truthy "$USE_ENTERPRISE" || is_truthy "$USE_VERTEXAI"; then
-  if [[ -n "$GCP_PROJECT" ]]; then
-    record_row "gemini auth (optional)" "PASS" "Vertex/Enterprise (${GCP_PROJECT})"
-  else
-    record_row "gemini auth (optional)" "WARN" "Missing GOOGLE_CLOUD_PROJECT" \
-      "Optional (for Nano Banana & Lyria): export GOOGLE_CLOUD_PROJECT=\"your-gcp-project-id\" and run 'gcloud auth application-default login'"
+HAS_READY_BINARY=false
+if [[ -x "${REPO_ROOT}/bin/game-studio-mcp" ]]; then
+  HAS_READY_BINARY=true
+elif [[ -f "${REPO_ROOT}/plugin.json" ]]; then
+  PLUGIN_VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/plugin.json" | head -n 1)"
+  PLUGIN_VER="${PLUGIN_VER#v}"
+  if [[ -n "$PLUGIN_VER" ]] && compgen -G "${PLUGIN_DATA_DIR}/bin/game-studio-mcp-v${PLUGIN_VER}-*" >/dev/null 2>&1; then
+    HAS_READY_BINARY=true
   fi
-elif [[ -n "$GEMINI_KEY" ]]; then
-  if [[ -n "${GEMINI_API_KEY:-}" ]]; then
-    record_row "gemini auth (optional)" "PASS" "Gemini API key set (GEMINI_API_KEY)"
+fi
+
+AUTH_OUT=""
+AUTH_RC=0
+if [[ "$HAS_READY_BINARY" == "true" ]] && command -v node >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/bin/launch.mjs" ]]; then
+  AUTH_OUT="$(node "${REPO_ROOT}/bin/launch.mjs" setup auth --check --data-dir "${PLUGIN_DATA_DIR}" 2>/dev/null)" || AUTH_RC=$?
+elif command -v go >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/mcp/go.mod" ]]; then
+  AUTH_OUT="$(go run -C "${REPO_ROOT}/mcp" . setup auth --check --data-dir "${PLUGIN_DATA_DIR}" 2>/dev/null)" || AUTH_RC=$?
+fi
+
+if [[ -n "$AUTH_OUT" ]]; then
+  AUTH_STATUS="$(extract_check_field "$AUTH_OUT" "Status")"
+  AUTH_SOURCE="$(extract_check_field "$AUTH_OUT" "Source")"
+  AUTH_PROJECT="$(extract_check_field "$AUTH_OUT" "Project")"
+  if [[ "$AUTH_RC" -eq 0 ]]; then
+    if [[ "$AUTH_SOURCE" == "$ENV_FILE" || "$AUTH_SOURCE" == */.env ]]; then
+      AUTH_SOURCE="plugin_data/.env"
+    fi
+    if [[ -n "$AUTH_PROJECT" && "$AUTH_PROJECT" != "(none)" ]]; then
+      AUTH_SUMMARY="${AUTH_STATUS:-Configured} (${AUTH_PROJECT})"
+    elif [[ -n "$AUTH_SOURCE" ]]; then
+      AUTH_SUMMARY="${AUTH_STATUS:-Configured} (${AUTH_SOURCE})"
+    else
+      AUTH_SUMMARY="${AUTH_STATUS:-Configured}"
+    fi
+    record_row "gemini auth (optional)" "PASS" "$AUTH_SUMMARY"
   else
-    record_row "gemini auth (optional)" "PASS" "Gemini API key set (GOOGLE_API_KEY)"
+    record_row "gemini auth (optional)" "WARN" "${AUTH_STATUS:-Not configured} (optional for AI tools)" "$AUTH_SETUP_HINT"
   fi
 else
-  record_row "gemini auth (optional)" "WARN" "Not set (optional for Lyria/Banana)" \
-    "Optional (for Nano Banana & Lyria): export GEMINI_API_KEY=\"...\" (or GOOGLE_API_KEY), OR set GOOGLE_GENAI_USE_ENTERPRISE=true (or GOOGLE_GENAI_USE_VERTEXAI=true) + GOOGLE_CLOUD_PROJECT and run 'gcloud auth application-default login'"
+  record_row "gemini auth (optional)" "WARN" "Unable to verify (run setup auth --check)" "$AUTH_SETUP_HINT"
 fi
 printf "└────────────────────────┴────────┴──────────────────────────────────────────────┘\n"
 

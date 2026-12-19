@@ -118,10 +118,18 @@ type resolvedAuth struct {
 	err           error
 }
 
-func lookupLayer1Var(fileEnv map[string]string, envPath string, keys ...string) (val string, source string) {
+func lookupLayer1Var(fileEnv map[string]string, envPath string, reloaded bool, keys ...string) (val string, source string) {
 	fileSource := ".env"
 	if envPath != "" {
 		fileSource = envPath
+	}
+	if reloaded {
+		for _, k := range keys {
+			if v := strings.TrimSpace(fileEnv[k]); !IsUnsetValue(v) {
+				return v, fileSource
+			}
+		}
+		return "", "None"
 	}
 	for _, k := range keys {
 		if v := strings.TrimSpace(os.Getenv(k)); !IsUnsetValue(v) {
@@ -185,27 +193,37 @@ func resolveVertexAuth(ctx context.Context, configuredProject, location, source,
 }
 
 func resolveRuntimeAuth(ctx context.Context, opts AuthOptions) resolvedAuth {
-	envPath := strings.TrimSpace(opts.EnvFilePath)
-	fileEnv, envExists, parseErr := ParseEnvFile(envPath)
-	if parseErr != nil {
-		return resolvedAuth{
-			source:    envPath,
-			envPath:   envPath,
-			envExists: envExists,
-			err:       fmt.Errorf("failed to load AI credentials from %s: %w\n\n%s", envPath, parseErr, authRemediationMessage),
+	envPath := cleanEnvPath(opts.EnvFilePath)
+	var (
+		fileEnv   map[string]string
+		envExists bool
+		reloaded  bool
+	)
+	if cachedEnv, cachedExists, ok := lookupReloadedDotEnv(envPath); ok {
+		fileEnv = cachedEnv
+		envExists = cachedExists
+		reloaded = true
+	} else {
+		var parseErr error
+		fileEnv, envExists, parseErr = ParseEnvFile(envPath)
+		if parseErr != nil {
+			return resolvedAuth{
+				source:    envPath,
+				envPath:   envPath,
+				envExists: envExists,
+				err:       fmt.Errorf("failed to load AI credentials from %s: %w\n\n%s", envPath, parseErr, authRemediationMessage),
+			}
 		}
 	}
 
-	apiKey, apiKeySource := lookupLayer1Var(fileEnv, envPath, "GEMINI_API_KEY", "GOOGLE_API_KEY")
-	configuredProject, projectSource := lookupLayer1Var(fileEnv, envPath, "GOOGLE_CLOUD_PROJECT", "GCP_PROJECT")
-	location, locSource := lookupLayer1Var(fileEnv, envPath, "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION")
+	apiKey, apiKeySource := lookupLayer1Var(fileEnv, envPath, reloaded, "GEMINI_API_KEY", "GOOGLE_API_KEY")
+	configuredProject, projectSource := lookupLayer1Var(fileEnv, envPath, reloaded, "GOOGLE_CLOUD_PROJECT", "GCP_PROJECT")
+	location, locSource := lookupLayer1Var(fileEnv, envPath, reloaded, "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION")
 	if location == "" {
 		location = "global"
 	}
-	enterpriseVal, enterpriseSource := lookupLayer1Var(fileEnv, envPath, "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI")
-	explicitEnterprise := opts.Enterprise ||
-		isTruthyEnv(enterpriseVal) ||
-		(apiKey == "" && configuredProject != "")
+	enterpriseVal, enterpriseSource := lookupLayer1Var(fileEnv, envPath, reloaded, "GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI")
+	explicitEnterprise := opts.Enterprise || isTruthyEnv(enterpriseVal)
 
 	vertexSource := firstNonEmpty(
 		nonNone(projectSource),
@@ -255,7 +273,7 @@ func InspectAuthStatusWithOptions(ctx context.Context, opts AuthOptions) AuthSta
 	if res.useEnterprise {
 		if res.err == nil && res.project != "" {
 			return AuthStatus{
-				Mode:       "Vertex AI",
+				Mode:       "Enterprise / ADC",
 				Backend:    "Vertex AI / Gemini Enterprise",
 				BackendID:  "gemini_enterprise",
 				Source:     res.source,
@@ -296,7 +314,7 @@ func InspectAuthStatusWithOptions(ctx context.Context, opts AuthOptions) AuthSta
 	}
 	if res.err == nil && res.apiKey != "" {
 		return AuthStatus{
-			Mode:       "Gemini API key",
+			Mode:       "Gemini API",
 			Backend:    "Gemini Developer API",
 			BackendID:  "gemini_api",
 			Source:     res.source,

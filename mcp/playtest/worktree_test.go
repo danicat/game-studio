@@ -75,8 +75,8 @@ func TestInspectGitWorkspaceDetectsMainAndLinkedWorktrees(t *testing.T) {
 	if mainMeta.Branch != "main" || mainMeta.RepoName != "chibiten" || mainMeta.RelativePath != "examples/chibitenshi" {
 		t.Fatalf("unexpected main checkout metadata: %+v", mainMeta)
 	}
-	if len(mainMeta.Worktrees) != 2 {
-		t.Fatalf("expected 2 worktrees, got %+v", mainMeta.Worktrees)
+	if mainMeta.RepoRoot != canonicalPath(mainRepo) {
+		t.Fatalf("expected main RepoRoot %q, got %q", canonicalPath(mainRepo), mainMeta.RepoRoot)
 	}
 
 	// 2. Inspect sub-project inside linked worktree.
@@ -88,23 +88,8 @@ func TestInspectGitWorkspaceDetectsMainAndLinkedWorktrees(t *testing.T) {
 	if wtMeta.Branch != "feature/sega-cd" || wtMeta.RepoName != "chibiten" || wtMeta.RelativePath != "examples/chibitenshi" {
 		t.Fatalf("unexpected worktree metadata: %+v", wtMeta)
 	}
-	if wtMeta.CommonDir != mainMeta.CommonDir {
-		t.Fatalf("expected shared git common dir, got main=%q wt=%q", mainMeta.CommonDir, wtMeta.CommonDir)
-	}
-
-	// Verify sibling worktree TargetPath preserves relative sub-project path.
-	wantMainTarget := canonicalPath(subGame)
-	foundMain := false
-	for _, entry := range wtMeta.Worktrees {
-		if entry.IsMain {
-			foundMain = true
-			if entry.TargetPath != wantMainTarget {
-				t.Fatalf("expected main worktree TargetPath %q, got %q", wantMainTarget, entry.TargetPath)
-			}
-		}
-	}
-	if !foundMain {
-		t.Fatalf("expected main worktree entry in %+v", wtMeta.Worktrees)
+	if wtMeta.RepoRoot != canonicalPath(wtDir) {
+		t.Fatalf("expected worktree RepoRoot %q, got %q", canonicalPath(wtDir), wtMeta.RepoRoot)
 	}
 
 	// 3. Verify package main discovery skips library root (package chibiten) and discovers ./examples/chibitenshi!

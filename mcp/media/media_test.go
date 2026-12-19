@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"google.golang.org/genai"
@@ -430,15 +431,41 @@ func TestFailFastClientAuth(t *testing.T) {
 		t.Fatalf("expected ADC error, got %v", err)
 	}
 
-	// 2b. Ambient ADC must NEVER silently auto-enable Enterprise billing without explicit
-	// GOOGLE_GENAI_USE_ENTERPRISE / GOOGLE_GENAI_USE_VERTEXAI / GOOGLE_CLOUD_PROJECT in env or .env.
+	// 2b. Ambient ADC (even with ambient GOOGLE_CLOUD_PROJECT / GCP_PROJECT) must NEVER silently
+	// auto-enable Enterprise billing without explicit GOOGLE_GENAI_USE_ENTERPRISE / GOOGLE_GENAI_USE_VERTEXAI.
 	autoADCPath := filepath.Join(t.TempDir(), "auto_adc.json")
 	if writeErr := os.WriteFile(autoADCPath, []byte(`{"client_id":"c","client_secret":"s","refresh_token":"r","type":"authorized_user","quota_project_id":"auto-detected-proj"}`), 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", autoADCPath)
 	if _, err := NewClient(ctx, AuthOptions{}); err == nil {
-		t.Fatalf("expected fail-fast when only ambient ADC exists without explicit enterprise/project config")
+		t.Fatalf("expected fail-fast when only ambient ADC exists without explicit enterprise flag")
+	}
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "ambient-gcp-project")
+	t.Setenv("GCP_PROJECT", "ambient-gcp-project")
+	if _, err := NewClient(ctx, AuthOptions{}); err == nil {
+		t.Fatalf("expected fail-fast when only ambient GOOGLE_CLOUD_PROJECT + ADC exist without GOOGLE_GENAI_USE_ENTERPRISE=true")
+	}
+	stAmbientProj := InspectAuthStatusWithOptions(ctx, AuthOptions{})
+	if stAmbientProj.Configured || stAmbientProj.BackendID != "none" {
+		t.Fatalf("expected ambient GOOGLE_CLOUD_PROJECT without enterprise flag to stay unconfigured (BackendID=none), got %+v", stAmbientProj)
+	}
+
+	// 2c. Explicit GOOGLE_GENAI_USE_ENTERPRISE=false/0/no with GOOGLE_CLOUD_PROJECT and no GEMINI_API_KEY
+	// stays unconfigured, while opts.Enterprise=true explicitly overrides.
+	for _, falsy := range []string{"false", "0", "no"} {
+		t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", falsy)
+		if _, err := NewClient(ctx, AuthOptions{}); err == nil {
+			t.Fatalf("expected fail-fast when GOOGLE_GENAI_USE_ENTERPRISE=%q and no GEMINI_API_KEY", falsy)
+		}
+		stFalsy := InspectAuthStatusWithOptions(ctx, AuthOptions{})
+		if stFalsy.Configured || stFalsy.BackendID != "none" {
+			t.Fatalf("expected BackendID=none when GOOGLE_GENAI_USE_ENTERPRISE=%q and no API key, got %+v", falsy, stFalsy)
+		}
+	}
+	stOverride := InspectAuthStatusWithOptions(ctx, AuthOptions{Enterprise: true})
+	if !stOverride.Configured || stOverride.BackendID != "gemini_enterprise" || stOverride.Mode != "Enterprise / ADC" {
+		t.Fatalf("expected opts.Enterprise=true to override falsy env flag, got %+v", stOverride)
 	}
 	clearAuthEnv(t)
 
@@ -1017,8 +1044,8 @@ func TestResolveRuntimeAuthFromPluginDataEnvFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	stFile := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
-	if !stFile.Configured || stFile.Backend != "Gemini Developer API" || stFile.Source != envPath {
-		t.Fatalf("expected configured .env Gemini Developer API, got %+v", stFile)
+	if !stFile.Configured || stFile.Mode != "Gemini API" || stFile.Backend != "Gemini Developer API" || stFile.Source != envPath {
+		t.Fatalf("expected configured .env Gemini Developer API (Mode='Gemini API'), got %+v", stFile)
 	}
 	if strings.Contains(stFile.Detail, "envfile-secret-key-999") {
 		t.Fatalf("AuthStatus.Detail must never leak raw API key: %q", stFile.Detail)
@@ -1033,6 +1060,11 @@ func TestResolveRuntimeAuthFromPluginDataEnvFile(t *testing.T) {
 
 	// 5. Explicit Vertex AI variables in .env select Vertex AI / Gemini Enterprise.
 	clearAuthEnv(t)
+	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"client_id":"c","client_secret":"s","refresh_token":"r","type":"authorized_user"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
 	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=\"true\"\nGOOGLE_CLOUD_PROJECT=\"envfile-gcp-proj\"\nGOOGLE_CLOUD_LOCATION=\"us-west1\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1041,8 +1073,51 @@ func TestResolveRuntimeAuthFromPluginDataEnvFile(t *testing.T) {
 		t.Fatalf("expected .env Vertex AI config, got %+v", resVertex)
 	}
 	stVertex := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
-	if stVertex.BackendID != "gemini_enterprise" || stVertex.Project != "envfile-gcp-proj" || stVertex.Location != "us-west1" {
-		t.Fatalf("expected BackendID/Project/Location populated on enterprise status, got %+v", stVertex)
+	if !stVertex.Configured || stVertex.Mode != "Enterprise / ADC" || stVertex.BackendID != "gemini_enterprise" || stVertex.Project != "envfile-gcp-proj" || stVertex.Location != "us-west1" {
+		t.Fatalf("expected Mode/BackendID/Project/Location populated on enterprise status, got %+v", stVertex)
+	}
+
+	// 6. GOOGLE_GENAI_USE_ENTERPRISE="false" + GOOGLE_CLOUD_PROJECT in .env without GEMINI_API_KEY stays unconfigured.
+	if err := os.WriteFile(envPath, []byte("GOOGLE_GENAI_USE_ENTERPRISE=\"false\"\nGOOGLE_CLOUD_PROJECT=\"envfile-gcp-proj\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stFalsyFile := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if stFalsyFile.Configured || stFalsyFile.BackendID != "none" {
+		t.Fatalf("expected BackendID=none for GOOGLE_GENAI_USE_ENTERPRISE=false without GEMINI_API_KEY in .env, got %+v", stFalsyFile)
+	}
+}
+
+func TestParseEnvFileInlineComments(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	content := strings.Join([]string{
+		"# full line comment",
+		"UNQUOTED=my-project # trailing inline comment",
+		"UNQUOTED_SINGLE_CHAR=x # single char with comment",
+		`DOUBLE_QUOTED="value # not a comment"`,
+		`SINGLE_QUOTED='another # not a comment'`,
+		"HASH_NO_SPACE=foo#bar",
+		"export EXPORTED_VAL=hello # exported inline comment",
+	}, "\n") + "\n"
+	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	vals, exists, err := ParseEnvFile(envPath)
+	if err != nil || !exists {
+		t.Fatalf("ParseEnvFile failed: exists=%v err=%v", exists, err)
+	}
+	want := map[string]string{
+		"UNQUOTED":             "my-project",
+		"UNQUOTED_SINGLE_CHAR": "x",
+		"DOUBLE_QUOTED":        "value # not a comment",
+		"SINGLE_QUOTED":        "another # not a comment",
+		"HASH_NO_SPACE":        "foo#bar",
+		"EXPORTED_VAL":         "hello",
+	}
+	for k, wantVal := range want {
+		if got := vals[k]; got != wantVal {
+			t.Fatalf("ParseEnvFile[%q] = %q, want %q", k, got, wantVal)
+		}
 	}
 }
 
@@ -1095,18 +1170,31 @@ func TestReloadDotEnvWriteEnterpriseUpsertSecretAndRedact(t *testing.T) {
 		t.Fatal("expected multiline secret to fail")
 	}
 
-	// 3. ReloadDotEnv populates process env from .env and preserves file source attribution.
+	// 3. ReloadDotEnv loads .env into the mutex-guarded store without mutating process env.
 	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "true")
 	t.Setenv("GOOGLE_CLOUD_PROJECT", "stale-proj")
 	if err := ReloadDotEnv(envPath); err != nil {
 		t.Fatalf("ReloadDotEnv failed: %v", err)
 	}
-	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "" || os.Getenv("GEMINI_API_KEY") != "AIzaSyTestSecretKey123456" || os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE") != "false" {
-		t.Fatalf("ReloadDotEnv did not reset managed vars cleanly: proj=%q ent=%q", os.Getenv("GOOGLE_CLOUD_PROJECT"), os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE"))
+	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "stale-proj" || os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE") != "true" || os.Getenv("GEMINI_API_KEY") != "" {
+		t.Fatalf("ReloadDotEnv must not mutate process env: proj=%q ent=%q key=%q", os.Getenv("GOOGLE_CLOUD_PROJECT"), os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE"), os.Getenv("GEMINI_API_KEY"))
 	}
 	stAPI := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
-	if !stAPI.Configured || stAPI.BackendID != "gemini_api" || stAPI.Source != envPath {
+	if !stAPI.Configured || stAPI.BackendID != "gemini_api" || stAPI.Source != envPath || stAPI.Project != "" {
 		t.Fatalf("expected gemini_api from %q after ReloadDotEnv, got %+v", envPath, stAPI)
+	}
+	// RedactSecrets also masks secrets stored in the reloaded .env store (not present in os.Getenv).
+	if redactedStore := RedactSecrets("err using AIzaSyTestSecretKey123456"); strings.Contains(redactedStore, "AIzaSyTestSecretKey123456") || !strings.Contains(redactedStore, "[REDACTED]") {
+		t.Fatalf("RedactSecrets must redact secrets from reloaded .env store: %q", redactedStore)
+	}
+	if err := UpsertEnvSecret(envPath, "GEMINI_API_KEY", "non-aiza-reloaded-store-secret"); err != nil {
+		t.Fatalf("UpsertEnvSecret non-aiza failed: %v", err)
+	}
+	if err := ReloadDotEnv(envPath); err != nil {
+		t.Fatalf("ReloadDotEnv non-aiza failed: %v", err)
+	}
+	if redactedNonAIza := RedactSecrets("leaked non-aiza-reloaded-store-secret here"); strings.Contains(redactedNonAIza, "non-aiza-reloaded-store-secret") || !strings.Contains(redactedNonAIza, "[REDACTED]") {
+		t.Fatalf("RedactSecrets must redact non-AIza secrets from reloaded .env store: %q", redactedNonAIza)
 	}
 
 	// 4. WriteEnterpriseEnv replaces all managed auth keys, defaults location to global, and preserves unrelated vars.
@@ -1132,12 +1220,16 @@ func TestReloadDotEnvWriteEnterpriseUpsertSecretAndRedact(t *testing.T) {
 		t.Fatal("expected empty project to fail WriteEnterpriseEnv")
 	}
 
-	// 5. ReloadDotEnv on missing .env leaves managed auth vars cleared and returns nil.
+	// 5. ReloadDotEnv on updated and missing .env updates the active backend without touching os.Environ.
 	if err := ReloadDotEnv(envPath); err != nil {
 		t.Fatalf("ReloadDotEnv enterprise failed: %v", err)
 	}
-	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "my-vertex-project" || os.Getenv("GEMINI_API_KEY") != "" {
-		t.Fatalf("expected enterprise env after ReloadDotEnv")
+	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "stale-proj" || os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE") != "true" {
+		t.Fatalf("ReloadDotEnv enterprise must not mutate process env")
+	}
+	stEnt := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if stEnt.BackendID != "gemini_enterprise" || stEnt.Project != "my-vertex-project" || stEnt.Location != "global" || stEnt.Source != envPath {
+		t.Fatalf("expected enterprise config from reloaded .env, got %+v", stEnt)
 	}
 	if err := os.Remove(envPath); err != nil {
 		t.Fatal(err)
@@ -1145,8 +1237,12 @@ func TestReloadDotEnvWriteEnterpriseUpsertSecretAndRedact(t *testing.T) {
 	if err := ReloadDotEnv(envPath); err != nil {
 		t.Fatalf("ReloadDotEnv on missing .env must return nil, got %v", err)
 	}
-	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "" || os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE") != "" {
-		t.Fatalf("ReloadDotEnv on missing .env must keep managed vars cleared")
+	if os.Getenv("GOOGLE_CLOUD_PROJECT") != "stale-proj" || os.Getenv("GOOGLE_GENAI_USE_ENTERPRISE") != "true" {
+		t.Fatalf("ReloadDotEnv on missing .env must not mutate process env")
+	}
+	stCleared := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+	if stCleared.Configured || stCleared.BackendID != "none" || stCleared.EnvExists || stCleared.Source != "None" {
+		t.Fatalf("ReloadDotEnv on missing .env must clear active backend, got %+v", stCleared)
 	}
 
 	// 6. RedactSecrets masks extraSecrets, active env keys, and AIza... tokens.
@@ -1157,6 +1253,60 @@ func TestReloadDotEnvWriteEnterpriseUpsertSecretAndRedact(t *testing.T) {
 	}
 	if strings.Count(redacted, "[REDACTED]") != 3 {
 		t.Fatalf("expected 3 redactions, got %q", redacted)
+	}
+}
+
+func TestReloadDotEnvConcurrentRace(t *testing.T) {
+	ctx := context.Background()
+	clearAuthEnv(t)
+	envPath := EnvFilePath(t.TempDir())
+	if err := UpsertEnvSecret(envPath, "GEMINI_API_KEY", "concurrent-secret-key-01"); err != nil {
+		t.Fatalf("UpsertEnvSecret failed: %v", err)
+	}
+	if err := ReloadDotEnv(envPath); err != nil {
+		t.Fatalf("initial ReloadDotEnv failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+
+	// Writers concurrently reloading the same .env file.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				if err := ReloadDotEnv(envPath); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+
+	// Readers concurrently inspecting auth status and redacting secrets.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				st := InspectAuthStatusWithOptions(ctx, AuthOptions{EnvFilePath: envPath})
+				if !st.Configured || st.BackendID != "gemini_api" || st.Source != envPath {
+					errCh <- io.ErrUnexpectedEOF
+					return
+				}
+				if got := RedactSecrets("token=concurrent-secret-key-01"); strings.Contains(got, "concurrent-secret-key-01") {
+					errCh <- io.ErrShortWrite
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ReloadDotEnv/InspectAuthStatusWithOptions failed: %v", err)
 	}
 }
 

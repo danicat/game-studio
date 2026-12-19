@@ -60,21 +60,25 @@ func NormalizeTheme(theme string) string {
 	}
 }
 
-// EnvStatus summarizes read-only credential and Go toolchain status for the Settings AI Authentication card.
+// AppAuthStatus summarizes read-only AI authentication state for standardized app_* settings tools.
 // Secret values (such as API keys) are never populated or returned.
-type EnvStatus struct {
-	GenAIMode       string `json:"genAiMode"`
-	GenAIBackend    string `json:"genAiBackend"`
-	GenAIBackendID  string `json:"genAiBackendId"`
-	GenAISource     string `json:"genAiSource"`
-	GenAIProject    string `json:"genAiProject"`
-	GenAILocation   string `json:"genAiLocation"`
-	GenAIEnvPath    string `json:"genAiEnvPath"`
-	GenAIEnvExists  bool   `json:"genAiEnvExists"`
-	GenAIConfigured bool   `json:"genAiConfigured"`
-	GenAIDetail     string `json:"genAiDetail"`
-	GoToolchain     string `json:"goToolchain"`
-	WasmReady       bool   `json:"wasmReady"`
+type AppAuthStatus struct {
+	Configured bool   `json:"configured"`
+	Backend    string `json:"backend"` // "gemini_enterprise" | "gemini_api" | "none"
+	Source     string `json:"source"`
+	Project    string `json:"project"`
+	Location   string `json:"location"`
+	Detail     string `json:"detail"`
+}
+
+// AppSettingsOutput is the standardized wire payload returned by app_get_settings,
+// app_configure_enterprise_auth, app_refresh_auth, and playtest_get_state.
+type AppSettingsOutput struct {
+	EnvPath     string        `json:"env_path"`
+	EnvExists   bool          `json:"env_exists"`
+	Auth        AppAuthStatus `json:"auth"`
+	GoToolchain string        `json:"go_toolchain,omitempty"`
+	WasmReady   bool          `json:"wasm_ready"`
 }
 
 // InspectGoToolchain verifies Go WASM compiler readiness for the read-only Settings status card.
@@ -118,10 +122,9 @@ func InspectGoToolchain(ctx context.Context) (goToolchain string, wasmReady bool
 // Layer 1 AI credentials live strictly in ${PLUGIN_DATA}/.env (mode 0600) or process env and are never stored here.
 // Workspace binding is strictly per-request / per-view and never persisted globally across conversations.
 type PersistedState struct {
-	WorkspaceSpriteProjects map[string]string `json:"workspaceSpriteProjects,omitempty"`
-	Muted                   bool              `json:"muted"`
-	DvrDurationSec          int               `json:"dvrDurationSec,omitempty"`
-	Theme                   string            `json:"theme,omitempty"`
+	Muted          bool   `json:"muted"`
+	DvrDurationSec int    `json:"dvrDurationSec,omitempty"`
+	Theme          string `json:"theme,omitempty"`
 }
 
 // PersistedStateView is the sanitized projection of PersistedState safe to return over MCP.
@@ -150,9 +153,6 @@ func defaultPersistedState() PersistedState {
 func normalizePersistedState(st *PersistedState) {
 	st.DvrDurationSec = ClampDvrDurationSec(st.DvrDurationSec)
 	st.Theme = NormalizeTheme(st.Theme)
-	if st.WorkspaceSpriteProjects == nil {
-		st.WorkspaceSpriteProjects = make(map[string]string)
-	}
 }
 
 type stateStore struct {

@@ -1,7 +1,7 @@
 {
   "name": "game-studio",
   "displayName": "Game Studio",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Unified Antigravity 2D game development plugin for Go and Ebitengine with game-dev skills, a Go MCP server, and the Game Studio WebAssembly Playtest and Sprite Studio MCP App.",
   "type": "module",
   "repository": {

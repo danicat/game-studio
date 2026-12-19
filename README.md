@@ -123,9 +123,9 @@ This is not an officially supported Google product.
 ---
 
 <p align="center">
-  <a href="https://github.com/danicat/agy-paint-studio">← Paint Studio</a>
+  <a href="https://github.com/danicat/dreams">← Dreams</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="https://danicat.dev">=^.^= Cat-Verse Plugins</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="https://github.com/danicat/speedgrapher">Speedgrapher →</a>
+  <a href="https://github.com/danicat/ghostwriter">Ghostwriter →</a>
 </p>

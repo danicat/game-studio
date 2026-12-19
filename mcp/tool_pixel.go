@@ -439,6 +439,14 @@ func makePixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[PixelProc
 			OutCycleMetaPath: outCycleMeta,
 			OutPreviewPath:   outPreview,
 		}
-		return nil, out, nil
+		summary := fmt.Sprintf("Processed pixel art (%dx%d, %dx%d slots, %d opaque px)", out.Width, out.Height, out.SlotCols, out.SlotRows, out.QA.OpaquePixels)
+		if out.OutPngPath != "" {
+			summary += fmt.Sprintf(" -> %s", out.OutPngPath)
+		} else if out.OutStripPath != "" {
+			summary += fmt.Sprintf(" -> %s", out.OutStripPath)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+		}, out, nil
 	}
 }

@@ -22,20 +22,13 @@ import {
   type ConnectMcpAppHandlers,
 } from './utils/mcpApp.ts';
 import {
-  appGetSettings,
   fetchPlaytestSessionState,
   type OpenPlaytestPayload,
 } from './utils/api.ts';
 
 async function syncPlaytestSession(ui: PlaytestStudioUI): Promise<void> {
-  const [state, settings] = await Promise.all([
-    fetchPlaytestSessionState(),
-    appGetSettings().catch(() => null),
-  ]);
+  const state = await fetchPlaytestSessionState();
   ui.applyPlaytestState(state);
-  if (settings) {
-    ui.applyAppSettings(settings);
-  }
 }
 
 async function initGameStudio(): Promise<void> {

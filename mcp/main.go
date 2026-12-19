@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/danicat/game-studio/mcp/media"
 	"github.com/danicat/game-studio/mcp/playtest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -33,6 +34,17 @@ func defaultPluginDataDir() string {
 		return ""
 	}
 	return filepath.Join(home, ".gemini", "antigravity", "plugin_data", "game-studio")
+}
+
+func resolvePluginDataDir(flagVal string) string {
+	resolved := strings.TrimSpace(flagVal)
+	if media.IsUnsetValue(resolved) {
+		resolved = strings.TrimSpace(os.Getenv("PLUGIN_DATA"))
+	}
+	if media.IsUnsetValue(resolved) {
+		resolved = defaultPluginDataDir()
+	}
+	return resolved
 }
 
 func main() {
@@ -53,13 +65,7 @@ func main() {
 	setupCheck := flag.Bool("setup-check", false, "Print secret-free AI credential and Go toolchain status and exit")
 	flag.Parse()
 
-	resolvedDataDir := strings.TrimSpace(*dataDir)
-	if resolvedDataDir == "" {
-		resolvedDataDir = strings.TrimSpace(os.Getenv("PLUGIN_DATA"))
-	}
-	if resolvedDataDir == "" {
-		resolvedDataDir = defaultPluginDataDir()
-	}
+	resolvedDataDir := resolvePluginDataDir(*dataDir)
 
 	if *setupCheck {
 		os.Exit(runSetupAuth([]string{"--data-dir", resolvedDataDir, "--check"}))
@@ -68,7 +74,7 @@ func main() {
 	playtestSvc, err := playtest.NewService(playtest.Config{
 		DataDir:             resolvedDataDir,
 		AppHTMLOverridePath: os.Getenv("AGY_PLAYTEST_APP_HTML"),
-		EnvInspector:        inspectEnvStatus,
+		SettingsInspector:   inspectAppSettings,
 	})
 	if err != nil {
 		log.Fatalf("initialize playtest service: %v", err)

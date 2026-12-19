@@ -15,37 +15,22 @@
 package playtest
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-// GitWorktreeEntry describes one checkout returned by `git worktree list --porcelain`.
-type GitWorktreeEntry struct {
-	Path       string `json:"path"`
-	TargetPath string `json:"targetPath"`
-	Branch     string `json:"branch"`
-	Head       string `json:"head,omitempty"`
-	IsMain     bool   `json:"isMain"`
-	IsCurrent  bool   `json:"isCurrent"`
-	Detached   bool   `json:"detached,omitempty"`
-}
-
 // GitWorkspaceMeta describes git repository and worktree context for an active workspace directory.
 type GitWorkspaceMeta struct {
-	InGitRepo    bool               `json:"inGitRepo"`
-	RepoRoot     string             `json:"repoRoot,omitempty"`
-	RepoName     string             `json:"repoName,omitempty"`
-	CommonDir    string             `json:"commonDir,omitempty"`
-	Branch       string             `json:"branch,omitempty"`
-	IsWorktree   bool               `json:"isWorktree"`
-	RelativePath string             `json:"relativePath,omitempty"`
-	Worktrees    []GitWorktreeEntry `json:"worktrees,omitempty"`
+	InGitRepo    bool   `json:"inGitRepo"`
+	RepoRoot     string `json:"repoRoot,omitempty"`
+	RepoName     string `json:"repoName,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	IsWorktree   bool   `json:"isWorktree"`
+	RelativePath string `json:"relativePath,omitempty"`
 }
 
 func canonicalPath(p string) string {
@@ -68,86 +53,6 @@ func resolveGitDirPath(baseDir, raw string) string {
 		trimmed = filepath.Join(baseDir, trimmed)
 	}
 	return canonicalPath(trimmed)
-}
-
-func parseGitWorktreePorcelain(raw string, currentRoot, relativePath string) []GitWorktreeEntry {
-	var entries []GitWorktreeEntry
-	var cur *GitWorktreeEntry
-	isBare := false
-
-	flush := func() {
-		if cur == nil {
-			return
-		}
-		if !isBare && cur.Path != "" {
-			wtPath := canonicalPath(cur.Path)
-			cur.Path = wtPath
-			cur.IsCurrent = (currentRoot != "" && wtPath == currentRoot)
-			if cur.Branch == "" {
-				if cur.Head != "" && len(cur.Head) >= 7 {
-					cur.Branch = cur.Head[:7]
-				} else {
-					cur.Branch = "detached"
-				}
-			}
-			// Determine whether this entry is the primary checkout (.git is a directory) vs a linked worktree (.git is a file).
-			if st, err := os.Stat(filepath.Join(wtPath, ".git")); err == nil && st.IsDir() {
-				cur.IsMain = true
-			}
-			target := wtPath
-			if relativePath != "" && relativePath != "." {
-				cand := filepath.Join(wtPath, filepath.FromSlash(relativePath))
-				if st, err := os.Stat(cand); err == nil && st.IsDir() {
-					target = cand
-				}
-			}
-			cur.TargetPath = target
-			entries = append(entries, *cur)
-		}
-		cur = nil
-		isBare = false
-	}
-
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			flush()
-			continue
-		}
-		switch {
-		case strings.HasPrefix(line, "worktree "):
-			flush()
-			cur = &GitWorktreeEntry{
-				Path: strings.TrimSpace(strings.TrimPrefix(line, "worktree ")),
-			}
-		case cur == nil:
-			continue
-		case strings.HasPrefix(line, "HEAD "):
-			cur.Head = strings.TrimSpace(strings.TrimPrefix(line, "HEAD "))
-		case strings.HasPrefix(line, "branch "):
-			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
-			cur.Branch = strings.TrimPrefix(ref, "refs/heads/")
-		case line == "detached":
-			cur.Detached = true
-		case line == "bare":
-			isBare = true
-		}
-	}
-	flush()
-
-	// Fallback if no entry had a .git directory (e.g. bare repo with linked worktrees): mark first entry as main.
-	hasMain := false
-	for _, e := range entries {
-		if e.IsMain {
-			hasMain = true
-			break
-		}
-	}
-	if !hasMain && len(entries) > 0 {
-		entries[0].IsMain = true
-	}
-	return entries
 }
 
 // InspectGitWorkspace inspects git repository, branch, and worktree topology for workspaceDir.
@@ -206,20 +111,12 @@ func InspectGitWorkspace(ctx context.Context, workspaceDir string) GitWorkspaceM
 		}
 	}
 
-	var worktrees []GitWorktreeEntry
-	wtCmd := exec.CommandContext(gitCtx, gitBin, "-C", ws, "worktree", "list", "--porcelain")
-	if wtOut, wtErr := wtCmd.Output(); wtErr == nil {
-		worktrees = parseGitWorktreePorcelain(string(wtOut), repoRoot, relPath)
-	}
-
 	return GitWorkspaceMeta{
 		InGitRepo:    true,
 		RepoRoot:     repoRoot,
 		RepoName:     repoName,
-		CommonDir:    commonDir,
 		Branch:       branch,
 		IsWorktree:   isWorktree,
 		RelativePath: relPath,
-		Worktrees:    worktrees,
 	}
 }

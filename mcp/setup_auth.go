@@ -66,7 +66,7 @@ func runSetupAuth(args []string) int {
 
 func runSetupAuthWithDeps(args []string, deps setupAuthDeps) int {
 	defaultDir := strings.TrimSpace(os.Getenv("PLUGIN_DATA"))
-	if defaultDir == "" {
+	if media.IsUnsetValue(defaultDir) {
 		defaultDir = defaultPluginDataDir()
 	}
 
@@ -117,7 +117,7 @@ func runSetupAuthWithDeps(args []string, deps setupAuthDeps) int {
 	}
 
 	resolvedDataDir := strings.TrimSpace(*dataDir)
-	if resolvedDataDir == "" {
+	if media.IsUnsetValue(resolvedDataDir) {
 		resolvedDataDir = defaultPluginDataDir()
 	}
 	envPath := media.EnvFilePath(resolvedDataDir)
@@ -190,24 +190,28 @@ func runSetupAuthWithDeps(args []string, deps setupAuthDeps) int {
 	}
 
 	// --check
-	st := inspectEnvStatus(context.Background(), envPath)
-	projectVal := st.GenAIProject
+	st := inspectAppSettings(context.Background(), envPath)
+	projectVal := st.Auth.Project
 	if projectVal == "" {
 		projectVal = "(none)"
 	}
-	locationVal := st.GenAILocation
+	locationVal := st.Auth.Location
 	if locationVal == "" {
 		locationVal = "(none)"
 	}
-	_, _ = fmt.Fprintf(deps.stdout, "Backend:      %s (%s)\n", st.GenAIBackend, st.GenAIBackendID)
-	_, _ = fmt.Fprintf(deps.stdout, "Status:       %s\n", st.GenAIMode)
-	_, _ = fmt.Fprintf(deps.stdout, "Source:       %s\n", st.GenAISource)
+	statusVal := "Not configured"
+	if st.Auth.Configured {
+		statusVal = "Configured"
+	}
+	_, _ = fmt.Fprintf(deps.stdout, "Backend:      %s\n", st.Auth.Backend)
+	_, _ = fmt.Fprintf(deps.stdout, "Status:       %s\n", statusVal)
+	_, _ = fmt.Fprintf(deps.stdout, "Source:       %s\n", st.Auth.Source)
 	_, _ = fmt.Fprintf(deps.stdout, "Project:      %s\n", projectVal)
 	_, _ = fmt.Fprintf(deps.stdout, "Location:     %s\n", locationVal)
-	_, _ = fmt.Fprintf(deps.stdout, "Env File:     %s (exists: %v)\n", st.GenAIEnvPath, st.GenAIEnvExists)
-	_, _ = fmt.Fprintf(deps.stdout, "Detail:       %s\n", st.GenAIDetail)
+	_, _ = fmt.Fprintf(deps.stdout, "Env File:     %s (exists: %v)\n", st.EnvPath, st.EnvExists)
+	_, _ = fmt.Fprintf(deps.stdout, "Detail:       %s\n", st.Auth.Detail)
 	_, _ = fmt.Fprintf(deps.stdout, "Go Compiler:  %s (wasm ready: %v)\n", st.GoToolchain, st.WasmReady)
-	if !st.GenAIConfigured {
+	if !st.Auth.Configured {
 		return 1
 	}
 	return 0

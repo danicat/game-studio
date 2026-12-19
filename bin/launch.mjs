@@ -386,18 +386,19 @@ export async function ensureBinary({
   const binaryRes = await fetchWithTimeout(fetchImpl, assetUrl, BINARY_TIMEOUT_MS);
   const binaryBuffer = Buffer.from(await binaryRes.arrayBuffer());
 
+  const actualHash = sha256Buffer(binaryBuffer);
+  if (actualHash !== expectedHash) {
+    throw new Error(
+      `[${PLUGIN_NAME}] SHA-256 mismatch for ${assetName} from ${assetUrl}: expected ${expectedHash}, got ${actualHash}. Refusing to write unverified binary. ${LOCAL_BUILD_HINT}`,
+    );
+  }
+
   const tmpName = `.${cachedName}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   const tmpPath = path.join(cacheDir, tmpName);
   let installed = false;
 
   try {
     ops.writeFileSync(tmpPath, binaryBuffer);
-    const actualHash = sha256Buffer(binaryBuffer);
-    if (actualHash !== expectedHash) {
-      throw new Error(
-        `[${PLUGIN_NAME}] SHA-256 mismatch for ${assetName} from ${assetUrl}: expected ${expectedHash}, got ${actualHash}. Refusing to install unverified binary. ${LOCAL_BUILD_HINT}`,
-      );
-    }
 
     if (platform !== 'win32') {
       ops.chmodSync(tmpPath, 0o755);

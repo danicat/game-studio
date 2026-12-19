@@ -536,9 +536,20 @@ test('Settings dialog and unified Configure AI support gate match mcp-app-design
     'Build &amp; Play',
     'Rebuild &amp; Relaunch',
     'Reconnect &amp; Reset',
+    'Failed fast with diagnostics',
   ]) {
     assert.ok(!html.includes(forbidden), `Expected bundled app.html to omit meta-commentary/legacy label ${JSON.stringify(forbidden)}`);
   }
+  assert.doesNotMatch(
+    html,
+    /\.settings-tabs-bar\{[^}]*grid-template-columns:\s*1fr\s+1fr/i,
+    '.settings-tabs-bar must not hardcode a 2-column grid that wraps the 3rd Settings tab'
+  );
+  assert.match(
+    html,
+    /\.settings-tabs-bar\{[^}]*grid-auto-flow:\s*column;grid-auto-columns:\s*1fr/i,
+    '.settings-tabs-bar must lay out tabs on a single equal-width row'
+  );
   assert.ok(!html.includes('btn-open-mcp-tab'), 'General tab must not duplicate an MCP navigation button');
   assert.ok(!html.includes('settings-mcp-apikey'), 'Settings iframe must never accept or store API keys');
   assert.ok(!html.includes('settings-mcp-project'), 'Settings iframe must never override Layer 1 Google Cloud project');
@@ -698,7 +709,6 @@ test('Sprite Studio playback sequence, context envelope, and bundle wiring', asy
     'playtest_pixel_process',
     'RGB333',
     'sprite-gait-qc-pill',
-    'playtest_resolve_workspace',
     'Connect Workspace',
     'workspace-checkout-drawer',
     '/playtest/ref-template',
@@ -707,6 +717,10 @@ test('Sprite Studio playback sequence, context envelope, and bundle wiring', asy
   }
   assert.ok(!html.includes('1. Character Reference'), 'Sprite Studio must use a visual-first stage, not a numbered form card');
   assert.ok(!html.includes('4. Export Sprite'), 'Sprite Studio must not render stacked numbered form cards');
+  assert.ok(!html.includes('playtest_resolve_workspace'), 'Side panel must not reference removed playtest_resolve_workspace tool');
+  assert.ok(!html.includes('playtest_sprite_load'), 'Side panel must not reference removed playtest_sprite_load tool');
   assert.ok(!html.includes('playtest_fs_pick_directory'), 'Side panel must not expose cross-repo folder picker tool');
+  assert.ok(!html.includes('playtest_fs_pick_file'), 'Side panel must not expose removed playtest_fs_pick_file tool');
+  assert.ok(!html.includes('playtest_fs_save_file'), 'Side panel must not expose removed playtest_fs_save_file tool');
   assert.ok(!html.includes('wt · '), 'Zone 1 linked worktree must use a monochrome icon, never raw wt text');
 });

@@ -23,7 +23,6 @@ import {
   generateSpriteVideo,
   getWorkspacePath,
   loadSpriteProject,
-  loadSpriteSheet,
   maskEditSpriteFrame,
   packSpriteMasterAtlas,
   runPixelProcess,
@@ -1536,19 +1535,12 @@ export class SpriteEditorView {
     }
   }
 
-  private async setReferenceImage(pngPath: string, imageUrl?: string): Promise<void> {
+  private async setReferenceImage(pngPath: string, imageUrl: string): Promise<void> {
     if (pngPath !== this.refPath) {
       this.anchorPosePath = '';
     }
-    let resolvedUrl = imageUrl || '';
-    if (!resolvedUrl) {
-      const sheet = await loadSpriteSheet(pngPath);
-      this.refPath = sheet.pngPath;
-      resolvedUrl = sheet.imageUrl;
-    } else {
-      this.refPath = pngPath;
-    }
-    const blobUrl = await fetchSpriteImageBlobUrl(resolvedUrl);
+    this.refPath = pngPath;
+    const blobUrl = await fetchSpriteImageBlobUrl(imageUrl);
     this.revokeRefBlob();
     this.refBlobUrl = blobUrl;
 

@@ -17,6 +17,7 @@ package pathjail
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -67,6 +68,61 @@ func TestValidateSubpathBlocksEscape(t *testing.T) {
 	}
 }
 
+func TestValidateSubpathAny(t *testing.T) {
+	t.Setenv(EnvAllowedRoots, "")
+	tmp := t.TempDir()
+	workspace := filepath.Join(tmp, "workspace")
+	dataDir := filepath.Join(tmp, "plugin_data")
+	sibling := filepath.Join(tmp, "sibling")
+	for _, d := range []string{workspace, dataDir, sibling} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Missing roots returns explicit error.
+	if _, err := ValidateSubpathAny("assets/hero.png", "", "   "); err == nil || !strings.Contains(err.Error(), "at least one workspace or data root is required") {
+		t.Fatalf("expected missing roots error, got %v", err)
+	}
+
+	// 2. Relative and absolute paths inside workspace succeed.
+	wsRel, err := ValidateSubpathAny("assets/hero.png", workspace, dataDir)
+	if err != nil || wsRel != filepath.Join(workspace, "assets", "hero.png") {
+		t.Fatalf("expected relative path inside workspace to pass, got path=%q err=%v", wsRel, err)
+	}
+	wsAbsTarget := filepath.Join(workspace, "sprites", "walk.png")
+	wsAbs, err := ValidateSubpathAny(wsAbsTarget, workspace, dataDir)
+	if err != nil || wsAbs != wsAbsTarget {
+		t.Fatalf("expected absolute path inside workspace to pass, got path=%q err=%v", wsAbs, err)
+	}
+
+	// 3. Path inside dataDir succeeds even when workspace is listed first.
+	dataTarget := filepath.Join(dataDir, "captures", "frame.png")
+	dataGot, err := ValidateSubpathAny(dataTarget, workspace, dataDir)
+	if err != nil || dataGot != dataTarget {
+		t.Fatalf("expected path inside dataDir to pass, got path=%q err=%v", dataGot, err)
+	}
+
+	// 4. Escaping both roots via .. or sibling directory fails.
+	for _, escape := range []string{
+		"../sibling/secret.png",
+		filepath.Join(sibling, "secret.png"),
+	} {
+		if _, err := ValidateSubpathAny(escape, workspace, dataDir); err == nil || !strings.Contains(err.Error(), "outside the active workspace") {
+			t.Fatalf("expected escape path %q to fail with outside active workspace error, got %v", escape, err)
+		}
+	}
+
+	// 5. Symlink escape inside workspace pointing to sibling directory fails.
+	linkPath := filepath.Join(workspace, "escape_link")
+	if err := os.Symlink(sibling, linkPath); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if _, err := ValidateSubpathAny(filepath.Join(linkPath, "secret.png"), workspace, dataDir); err == nil || !strings.Contains(err.Error(), "outside the active workspace") {
+		t.Fatalf("expected symlink escape to fail, got %v", err)
+	}
+}
+
 func TestSafeFilenamePrefix(t *testing.T) {
 	if got, err := SafeFilenamePrefix("hero_anim"); err != nil || got != "hero_anim" {
 		t.Fatalf("expected valid prefix, got %q, %v", got, err)
@@ -88,6 +144,31 @@ func TestEnvAllowedRootsOverride(t *testing.T) {
 	}
 	if _, err := ValidatePath(filepath.Join(other, "sprite.png"), ""); err == nil {
 		t.Fatalf("expected path outside %s to be rejected", EnvAllowedRoots)
+	}
+}
+
+func TestEnvAllowedRootsAutoIncludesAntigravityWorktrees(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	allowed := filepath.Join(fakeHome, "allowed_projects")
+	worktreeDir := filepath.Join(fakeHome, ".gemini", "antigravity", "worktrees", "game-studio", "feat-branch")
+	other := filepath.Join(fakeHome, "unrelated_dir")
+	for _, d := range []string{allowed, worktreeDir, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv(EnvAllowedRoots, allowed)
+
+	if _, err := ValidatePath(filepath.Join(allowed, "hero.png"), ""); err != nil {
+		t.Fatalf("expected configured allowed root path to pass: %v", err)
+	}
+	if _, err := ValidatePath(filepath.Join(worktreeDir, "assets", "hero.png"), ""); err != nil {
+		t.Fatalf("expected ~/.gemini/antigravity/worktrees path to pass when %s is set: %v", EnvAllowedRoots, err)
+	}
+	if _, err := ValidatePath(filepath.Join(other, "hero.png"), ""); err == nil {
+		t.Fatalf("expected unrelated path outside %s and worktrees to fail", EnvAllowedRoots)
 	}
 }
 

@@ -34,7 +34,7 @@ type Config struct {
 	DataDir             string
 	AppHTMLOverridePath string
 	BuildTimeout        time.Duration
-	EnvInspector        func(ctx context.Context, envPath string) EnvStatus
+	SettingsInspector   func(ctx context.Context, envPath string) AppSettingsOutput
 }
 
 // Service manages WASM builds, ephemeral HTTP runner serving, capture storage, and persisted UI preferences.
@@ -46,15 +46,14 @@ type Service struct {
 
 	state *stateStore
 
-	envMu        sync.RWMutex
-	envInspector func(ctx context.Context, envPath string) EnvStatus
-	envStatus    EnvStatus
-	envReady     bool
+	settingsMu        sync.RWMutex
+	settingsInspector func(ctx context.Context, envPath string) AppSettingsOutput
+	settings          AppSettingsOutput
+	settingsReady     bool
 
-	buildsMu      sync.RWMutex
-	builds        map[string]wasmBuildRecord
-	buildOrder    []string
-	latestBuildID string
+	buildsMu   sync.RWMutex
+	builds     map[string]wasmBuildRecord
+	buildOrder []string
 
 	bindMu       sync.Mutex
 	pendingBinds map[string]*pendingBindSlot
@@ -71,7 +70,11 @@ type Service struct {
 func NewService(cfg Config) (*Service, error) {
 	dataDir := strings.TrimSpace(cfg.DataDir)
 	if dataDir == "" {
-		dataDir = filepath.Join(os.TempDir(), fmt.Sprintf("game-studio-data-%d", os.Getuid()))
+		cacheDir, err := os.UserCacheDir()
+		if err != nil || strings.TrimSpace(cacheDir) == "" {
+			return nil, fmt.Errorf("resolve user cache directory for default dataDir: %w", err)
+		}
+		dataDir = filepath.Join(cacheDir, "game-studio")
 	}
 	absDataDir, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -102,13 +105,13 @@ func NewService(cfg Config) (*Service, error) {
 		buildTimeout:        timeout,
 		token:               hex.EncodeToString(tokenBytes[:]),
 		state:               st,
-		envInspector:        cfg.EnvInspector,
+		settingsInspector:   cfg.SettingsInspector,
 		builds:              make(map[string]wasmBuildRecord),
 		pendingBinds:        make(map[string]*pendingBindSlot),
 	}
 
-	if svc.envInspector != nil {
-		go svc.RefreshEnvStatus(context.Background())
+	if svc.settingsInspector != nil {
+		go svc.RefreshAppSettings(context.Background())
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -170,38 +173,48 @@ func (s *Service) PreferencesFilePath() string {
 	return filepath.Join(s.dataDir, "preferences.json")
 }
 
-// SetEnvInspector registers the Layer 1 credential + toolchain probe and kicks off an async background warm-up
-// so opening Settings never stalls on cloud metadata timeouts.
-func (s *Service) SetEnvInspector(fn func(ctx context.Context, envPath string) EnvStatus) {
-	s.envMu.Lock()
-	s.envInspector = fn
-	s.envReady = false
-	s.envMu.Unlock()
-	if fn != nil {
-		go s.RefreshEnvStatus(context.Background())
+// SetSettingsInspectorIfUnset registers the Layer 1 credential + toolchain probe only when
+// no SettingsInspector was already configured in NewService, avoiding duplicate startup probes.
+func (s *Service) SetSettingsInspectorIfUnset(fn func(ctx context.Context, envPath string) AppSettingsOutput) {
+	if fn == nil {
+		return
 	}
+	s.settingsMu.Lock()
+	if s.settingsInspector != nil {
+		s.settingsMu.Unlock()
+		return
+	}
+	s.settingsInspector = fn
+	s.settingsReady = false
+	s.settingsMu.Unlock()
+	go s.RefreshAppSettings(context.Background())
 }
 
-// RefreshEnvStatus runs the Layer 1 credential + toolchain probe synchronously and updates the cache.
-func (s *Service) RefreshEnvStatus(ctx context.Context) EnvStatus {
-	s.envMu.RLock()
-	fn := s.envInspector
-	s.envMu.RUnlock()
+// RefreshAppSettings runs the Layer 1 credential + toolchain probe synchronously and updates the cache.
+func (s *Service) RefreshAppSettings(ctx context.Context) AppSettingsOutput {
+	s.settingsMu.RLock()
+	fn := s.settingsInspector
+	s.settingsMu.RUnlock()
 
 	if fn == nil {
 		goVer, wasmReady := InspectGoToolchain(ctx)
-		st := EnvStatus{
-			GenAIMode:    "Not configured",
-			GenAIBackend: "Not configured",
-			GenAISource:  "None",
-			GenAIEnvPath: s.EnvFilePath(),
-			GoToolchain:  goVer,
-			WasmReady:    wasmReady,
+		envPath := s.EnvFilePath()
+		_, statErr := os.Stat(envPath)
+		st := AppSettingsOutput{
+			EnvPath:   envPath,
+			EnvExists: statErr == nil,
+			Auth: AppAuthStatus{
+				Configured: false,
+				Backend:    "none",
+				Source:     "None",
+			},
+			GoToolchain: goVer,
+			WasmReady:   wasmReady,
 		}
-		s.envMu.Lock()
-		s.envStatus = st
-		s.envReady = true
-		s.envMu.Unlock()
+		s.settingsMu.Lock()
+		s.settings = st
+		s.settingsReady = true
+		s.settingsMu.Unlock()
 		return st
 	}
 
@@ -209,26 +222,26 @@ func (s *Service) RefreshEnvStatus(ctx context.Context) EnvStatus {
 	defer cancel()
 	st := fn(probeCtx, s.EnvFilePath())
 
-	s.envMu.Lock()
-	s.envStatus = st
-	s.envReady = true
-	s.envMu.Unlock()
+	s.settingsMu.Lock()
+	s.settings = st
+	s.settingsReady = true
+	s.settingsMu.Unlock()
 	return st
 }
 
-// GetEnvStatus returns the pre-warmed Layer 1 credential + toolchain status without blocking when available,
-// or refreshes synchronously when forceRefresh is true (e.g. after editing .env).
-func (s *Service) GetEnvStatus(ctx context.Context, forceRefresh bool) EnvStatus {
+// GetAppSettings returns the pre-warmed Layer 1 credential + toolchain status without blocking when available,
+// or refreshes synchronously when forceRefresh is true (e.g. to reflect external .env edits).
+func (s *Service) GetAppSettings(ctx context.Context, forceRefresh bool) AppSettingsOutput {
 	if !forceRefresh {
-		s.envMu.RLock()
-		ready := s.envReady
-		st := s.envStatus
-		s.envMu.RUnlock()
+		s.settingsMu.RLock()
+		ready := s.settingsReady
+		st := s.settings
+		s.settingsMu.RUnlock()
 		if ready {
 			return st
 		}
 	}
-	return s.RefreshEnvStatus(ctx)
+	return s.RefreshAppSettings(ctx)
 }
 
 // LogFilePath returns the persistent Playtest diagnostic log path inside dataDir when configured.
@@ -269,42 +282,6 @@ func (s *Service) logError(component, format string, args ...any) {
 // GetState returns the current persisted Playtest preferences.
 func (s *Service) GetState() PersistedState {
 	return s.state.Get()
-}
-
-// SetWorkspaceSpriteProject records the last saved/opened .spriteproj.json strictly scoped to workspace.
-func (s *Service) SetWorkspaceSpriteProject(workspace, projectPath string) error {
-	cleanProj := strings.TrimSpace(projectPath)
-	cleanWS := canonicalPath(workspace)
-	_, err := s.state.Update(func(st *PersistedState) {
-		if cleanWS != "" {
-			if st.WorkspaceSpriteProjects == nil {
-				st.WorkspaceSpriteProjects = make(map[string]string)
-			}
-			if cleanProj == "" {
-				delete(st.WorkspaceSpriteProjects, cleanWS)
-			} else {
-				st.WorkspaceSpriteProjects[cleanWS] = cleanProj
-			}
-		}
-	})
-	return err
-}
-
-// GetWorkspaceSpriteProject returns the last saved/opened .spriteproj.json strictly for workspace (empty if none or missing).
-func (s *Service) GetWorkspaceSpriteProject(workspace string) string {
-	cleanWS := canonicalPath(workspace)
-	if cleanWS == "" {
-		return ""
-	}
-	st := s.state.Get()
-	p := strings.TrimSpace(st.WorkspaceSpriteProjects[cleanWS])
-	if p == "" {
-		return ""
-	}
-	if info, err := os.Stat(p); err != nil || info.IsDir() {
-		return ""
-	}
-	return p
 }
 
 // UpdatePreferences eagerly persists Layer 3 UI ergonomics preferences (mute, DVR duration, and theme)

@@ -135,6 +135,13 @@ if [ ! -f "${STAGE_DIR}/bin/game-studio-mcp" ]; then
 fi
 chmod +x "${STAGE_DIR}/bin/game-studio-mcp"
 
+if [ -f "${STAGE_DIR}/bin/launch.mjs" ]; then
+  chmod +x "${STAGE_DIR}/bin/launch.mjs"
+elif [ -f "${STAGE_DIR}/mcp_config.json" ] && grep -q 'bin/launch\.mjs' "${STAGE_DIR}/mcp_config.json"; then
+  echo "ERROR: Extracted archive references bin/launch.mjs in mcp_config.json but is missing bin/launch.mjs." >&2
+  exit 1
+fi
+
 mkdir -p "$(dirname "$TARGET_DIR")"
 if [ -L "$TARGET_DIR" ]; then
   rm -f "$TARGET_DIR"

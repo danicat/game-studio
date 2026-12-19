@@ -60,28 +60,6 @@ var blockedSecretSegments = map[string]struct{}{
 	"keychains":        {},
 }
 
-var safeHomeSubdirs = []string{
-	"projects",
-	"Projects",
-	"Documents",
-	"Desktop",
-	"Downloads",
-	"src",
-	"dev",
-	"code",
-	"go",
-	"work",
-	"workspace",
-	"workspaces",
-}
-
-// SafeHomeSubdirs returns the list of standard user project subdirectories under $HOME.
-func SafeHomeSubdirs() []string {
-	out := make([]string, len(safeHomeSubdirs))
-	copy(out, safeHomeSubdirs)
-	return out
-}
-
 // NormalizePath converts a local path, ~/path, or file:// URI into a cleaned absolute filesystem path.
 // Relative paths are resolved against baseDir when non-empty, otherwise against the current working directory.
 func NormalizePath(input, baseDir string) (string, error) {
@@ -205,9 +183,10 @@ func IsBlockedSystemPath(candidate string) bool {
 const EnvAllowedRoots = "AGY_GAME_STUDIO_ALLOWED_ROOTS"
 
 // AllowedRoots returns the opt-in filesystem root allowlist when AGY_GAME_STUDIO_ALLOWED_ROOTS
-// is set (plus trusted extraRoots such as plugin dataDir). When AGY_GAME_STUDIO_ALLOWED_ROOTS
-// is unset, nil is returned so arbitrary user project directories and git worktrees are allowed
-// (while IsBlockedSystemPath still blocks OS system and credential directories).
+// is set (automatically including ~/.gemini/antigravity/worktrees plus trusted extraRoots such
+// as plugin dataDir). When AGY_GAME_STUDIO_ALLOWED_ROOTS is unset, nil is returned so arbitrary
+// user project directories and git worktrees are allowed (while IsBlockedSystemPath still blocks
+// OS system and credential directories).
 func AllowedRoots(extraRoots ...string) []string {
 	envVal := strings.TrimSpace(os.Getenv(EnvAllowedRoots))
 	if envVal == "" {
@@ -243,6 +222,9 @@ func AllowedRoots(extraRoots ...string) []string {
 		if norm, err := NormalizePath(entry, ""); err == nil {
 			addRoot(norm)
 		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		addRoot(filepath.Join(home, ".gemini", "antigravity", "worktrees"))
 	}
 	for _, extra := range extraRoots {
 		if norm, err := NormalizePath(extra, ""); err == nil {
@@ -334,6 +316,25 @@ func ValidateSubpath(baseDir, rawPath string, extraRoots ...string) (string, err
 		return "", fmt.Errorf("access denied: symlink path %q escapes base directory %q", rawPath, normBase)
 	}
 	return normTarget, nil
+}
+
+// ValidateSubpathAny validates rawPath is strictly confined under at least one non-empty root in roots.
+func ValidateSubpathAny(rawPath string, roots ...string) (string, error) {
+	checkedAny := false
+	for _, root := range roots {
+		trimmedRoot := strings.TrimSpace(root)
+		if trimmedRoot == "" {
+			continue
+		}
+		checkedAny = true
+		if safePath, err := ValidateSubpath(trimmedRoot, rawPath); err == nil {
+			return safePath, nil
+		}
+	}
+	if !checkedAny {
+		return "", fmt.Errorf("at least one workspace or data root is required")
+	}
+	return "", fmt.Errorf("path %q is outside the active workspace", rawPath)
 }
 
 // SafeFilenamePrefix validates a filename prefix such as gifPrefix so it cannot

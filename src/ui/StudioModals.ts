@@ -14,11 +14,7 @@
  * limitations under the License.
  */
 
-import type {
-  AppSettingsOutput,
-  EnvStatus,
-  PlaytestStatePayload,
-} from '../utils/api.ts';
+import type { AppSettingsOutput } from '../utils/api.ts';
 import type { StudioThemePreference } from '../utils/mcpApp.ts';
 import { StudioNotifier } from './PlaytestStudioUI.ts';
 import { ICONS, renderBrandLogoSvg } from './icons.ts';
@@ -30,11 +26,9 @@ export interface StudioSettingsDialogOptions {
   dvrDurationSec: number;
   muted: boolean;
   theme: StudioThemePreference;
-  preferencesPath?: string;
-  envStatus?: EnvStatus;
   appSettings?: AppSettingsOutput | null;
   initialTab?: 'general' | 'ai' | 'compiler';
-  refreshState?: () => Promise<PlaytestStatePayload | undefined>;
+  refreshSettings?: () => Promise<AppSettingsOutput | undefined>;
   onPkgChange: (pkg: string) => Promise<void> | void;
   onDvrDurationChange: (sec: number) => Promise<void> | void;
   onMutedChange: (muted: boolean) => Promise<void> | void;
@@ -62,8 +56,7 @@ function workspaceBaseName(workspacePath: string): string {
 }
 
 function formatBackendPill(
-  appSettings?: AppSettingsOutput | null,
-  env?: EnvStatus
+  appSettings?: AppSettingsOutput | null
 ): { label: string; ok: boolean; detail: string } {
   if (appSettings?.auth) {
     const { configured, backend, project, location, detail } = appSettings.auth;
@@ -71,7 +64,11 @@ function formatBackendPill(
       const summary =
         detail ||
         (project ? `Project ${project} (${location || 'global'})` : 'Vertex AI / Gemini Enterprise');
-      return { label: configured ? 'Enterprise / ADC' : 'Not configured', ok: configured, detail: summary };
+      return {
+        label: configured ? 'Enterprise / ADC' : 'Not configured',
+        ok: configured,
+        detail: summary,
+      };
     }
     if (backend === 'gemini_api') {
       return {
@@ -86,11 +83,10 @@ function formatBackendPill(
       detail: detail || 'Choose Enterprise / ADC or Gemini API key to enable AI media tools.',
     };
   }
-  const ok = Boolean(env?.genAiConfigured);
   return {
-    label: env?.genAiMode || 'Checking...',
-    ok,
-    detail: env?.genAiDetail || '',
+    label: 'Checking...',
+    ok: false,
+    detail: '',
   };
 }
 
@@ -114,10 +110,9 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
   dialog.setAttribute('aria-labelledby', 'studio-settings-title');
 
   const wsName = workspaceBaseName(options.workspace);
-  const env = options.envStatus;
-  const authSummary = formatBackendPill(options.appSettings, env);
-  const goToolchain = options.appSettings?.go_toolchain || env?.goToolchain || 'Checking...';
-  const wasmReady = options.appSettings?.wasm_ready ?? env?.wasmReady ?? false;
+  const authSummary = formatBackendPill(options.appSettings);
+  const goToolchain = options.appSettings?.go_toolchain || 'Checking...';
+  const wasmReady = options.appSettings?.wasm_ready ?? false;
 
   const pkgChoices =
     options.packages && options.packages.length > 0
@@ -155,8 +150,8 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
     <div class="dialog-body">
       <div id="panel-settings-general" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-general"${activeTab === 'general' ? '' : ' hidden'}>
-        <section class="settings-section" aria-label="Workspace">
-          <div class="settings-section-title">Workspace</div>
+        <section class="settings-section" aria-label="Active session">
+          <div class="settings-section-title">Active session</div>
 
           <div class="settings-row">
             <span>Project</span>
@@ -178,8 +173,8 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
         <hr class="settings-divider" />
 
-        <section class="settings-section" aria-label="Preferences">
-          <div class="settings-section-title">Preferences</div>
+        <section class="settings-section" aria-label="Saved preferences">
+          <div class="settings-section-title">Saved preferences</div>
 
           <div class="settings-row">
             <span>Replay clip length</span>
@@ -281,9 +276,9 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     });
   });
 
-  const updateEnvDom = (nextEnv?: EnvStatus) => {
-    if (!nextEnv) return;
-    const summary = formatBackendPill(undefined, nextEnv);
+  const updateSettingsDom = (nextAppSettings?: AppSettingsOutput | null) => {
+    if (!nextAppSettings) return;
+    const summary = formatBackendPill(nextAppSettings);
     const genaiPill = dialog.querySelector('[data-env-genai-pill]') as HTMLElement | null;
     const genaiDetail = dialog.querySelector('[data-env-genai-detail]') as HTMLElement | null;
     const goPill = dialog.querySelector('[data-env-go-pill]') as HTMLElement | null;
@@ -296,8 +291,10 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
       genaiDetail.hidden = !summary.detail;
     }
     if (goPill) {
-      goPill.textContent = nextEnv.goToolchain || 'Unknown';
-      goPill.className = `env-status-pill ${nextEnv.wasmReady ? 'ok' : 'warn'}`;
+      const goToolchainText = nextAppSettings.go_toolchain || 'Unknown';
+      const isWasmReady = nextAppSettings.wasm_ready ?? false;
+      goPill.textContent = goToolchainText;
+      goPill.className = `env-status-pill ${isWasmReady ? 'ok' : 'warn'}`;
     }
   };
 
@@ -394,12 +391,12 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
   dialog.showModal();
 
-  if (options.refreshState) {
+  if (options.refreshSettings) {
     void options
-      .refreshState()
+      .refreshSettings()
       .then((fresh) => {
         if (!dialog.isConnected || !fresh) return;
-        updateEnvDom(fresh.envStatus);
+        updateSettingsDom(fresh);
       })
       .catch(() => {
         // Non-fatal: keep cached status displayed

@@ -44,40 +44,13 @@ export interface AppSettingsOutput {
   wasm_ready?: boolean;
 }
 
-export interface EnvStatus {
-  genAiMode: string;
-  genAiBackend: string;
-  genAiBackendId?: AuthBackendId;
-  genAiSource: string;
-  genAiProject?: string;
-  genAiLocation?: string;
-  genAiEnvPath: string;
-  genAiEnvExists: boolean;
-  genAiConfigured: boolean;
-  genAiDetail: string;
-  goToolchain: string;
-  wasmReady: boolean;
-}
-
-export interface GitWorktreeEntry {
-  path: string;
-  targetPath: string;
-  branch: string;
-  head?: string;
-  isMain: boolean;
-  isCurrent: boolean;
-  detached?: boolean;
-}
-
 export interface GitWorkspaceMeta {
   inGitRepo: boolean;
   repoRoot?: string;
   repoName?: string;
-  commonDir?: string;
   branch?: string;
   isWorktree: boolean;
   relativePath?: string;
-  worktrees?: GitWorktreeEntry[];
 }
 
 export interface SpriteProjectListItem {
@@ -101,6 +74,7 @@ export interface WorkspaceInfo {
 
 export interface OpenPlaytestPayload {
   workspace?: string;
+  needsWorkspace?: boolean;
   pkg?: string;
   packages?: string[];
   hasGoMod?: boolean;
@@ -114,12 +88,9 @@ export interface OpenPlaytestPayload {
 }
 
 export interface PlaytestStatePayload extends OpenPlaytestPayload {
-  preferencesPath?: string;
   captureUploadUrl?: string;
-  refTemplateUrl?: string;
   uploadToken?: string;
-  envStatus?: EnvStatus;
-  reloadedAt?: string;
+  settings?: AppSettingsOutput;
 }
 
 export interface BuildWasmSuccess {
@@ -812,10 +783,6 @@ export async function uploadSpriteImportFile(params: {
   return body as { path: string; filename: string; url: string };
 }
 
-export async function loadSpriteSheet(path: string): Promise<SpriteSheetData> {
-  return callPlaytestTool<SpriteSheetData>('playtest_sprite_load', { path });
-}
-
 export type SpriteStylePreset = '2d-hd' | 'pixel-art';
 export type SpritePipelineMode = 'omni' | 'grid';
 
@@ -1087,7 +1054,6 @@ export interface SpriteExportResponse {
   filename: string;
   mimeType: string;
   downloadUrl: string;
-  jsonUrl?: string;
   bytesWritten: number;
 }
 
@@ -1190,7 +1156,6 @@ export interface SpriteProjectSaveResponse {
   projectPath: string;
   dir: string;
   filename: string;
-  downloadUrl: string;
   savedAt: string;
 }
 
@@ -1290,86 +1255,6 @@ export async function exportSpriteFile(params: {
     format: params.format,
     outPath: params.outPath || undefined,
   });
-}
-
-export type NativeFilePickerKind = 'project' | 'image' | 'video';
-export type NativeFileSaveKind = 'project' | 'aseprite' | 'gif' | 'png';
-
-export interface NativePickFileResponse {
-  cancelled: boolean;
-  path?: string;
-  sourcePath?: string;
-  dir?: string;
-  filename?: string;
-  url?: string;
-  startDir?: string;
-}
-
-export interface NativeSaveFileResponse {
-  cancelled: boolean;
-  path?: string;
-  dir?: string;
-  filename?: string;
-  startDir?: string;
-}
-
-export async function pickNativeFile(params: {
-  kind: NativeFilePickerKind;
-  workspace?: string;
-  characterName?: string;
-  action?: string;
-  defaultDir?: string;
-  title?: string;
-}): Promise<NativePickFileResponse> {
-  return callPlaytestTool<NativePickFileResponse>(
-    'playtest_fs_pick_file',
-    {
-      kind: params.kind,
-      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
-      characterName: params.characterName || undefined,
-      action: params.action || undefined,
-      defaultDir: params.defaultDir || undefined,
-      title: params.title || undefined,
-    },
-    { timeout: 300_000 }
-  );
-}
-
-export interface ResolveWorkspaceResponse {
-  info: WorkspaceInfo;
-  spriteProjects?: SpriteProjectListItem[];
-}
-
-export async function resolveWorkspace(params: {
-  workspace: string;
-  pkg?: string;
-}): Promise<ResolveWorkspaceResponse> {
-  return callPlaytestTool<ResolveWorkspaceResponse>('playtest_resolve_workspace', {
-    workspace: params.workspace.trim(),
-    pkg: params.pkg?.trim() || undefined,
-  });
-}
-
-export async function pickNativeSaveFile(params: {
-  kind: NativeFileSaveKind;
-  workspace?: string;
-  characterName?: string;
-  defaultDir?: string;
-  defaultName?: string;
-  title?: string;
-}): Promise<NativeSaveFileResponse> {
-  return callPlaytestTool<NativeSaveFileResponse>(
-    'playtest_fs_save_file',
-    {
-      kind: params.kind,
-      workspace: (params.workspace ?? getWorkspacePath()).trim() || undefined,
-      characterName: params.characterName || undefined,
-      defaultDir: params.defaultDir || undefined,
-      defaultName: params.defaultName || undefined,
-      title: params.title || undefined,
-    },
-    { timeout: 300_000 }
-  );
 }
 
 export async function fetchRefTemplateBlobUrl(): Promise<string> {

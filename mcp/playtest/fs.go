@@ -35,33 +35,6 @@ type WorkspaceInfo struct {
 	Git       *GitWorkspaceMeta `json:"git,omitempty"`
 }
 
-// FsInfo exposes default quick-navigation directories for the MCP App UI.
-type FsInfo struct {
-	DefaultDir   string `json:"defaultDir"`
-	WorkspaceDir string `json:"workspaceDir"`
-	DownloadsDir string `json:"downloadsDir"`
-	DesktopDir   string `json:"desktopDir"`
-	HomeDir      string `json:"homeDir"`
-}
-
-// FsListDirectoryEntry describes one subdirectory inside FsList.
-type FsListDirectoryEntry struct {
-	Name     string `json:"name"`
-	Path     string `json:"path"`
-	Type     string `json:"type"`
-	HasGoMod bool   `json:"hasGoMod"`
-}
-
-// FsList holds directory browsing entries and discovered Go packages.
-type FsList struct {
-	Dir         string                 `json:"dir"`
-	ParentDir   *string                `json:"parentDir"`
-	Directories []FsListDirectoryEntry `json:"directories"`
-	HasGoMod    bool                   `json:"hasGoMod"`
-	Packages    []string               `json:"packages"`
-	DefaultPkg  string                 `json:"defaultPkg"`
-}
-
 // NormalizeWorkspacePath converts a local path or file:// URI into a cleaned absolute filesystem path.
 func NormalizeWorkspacePath(input string) (string, error) {
 	if strings.TrimSpace(input) == "" {
@@ -70,8 +43,13 @@ func NormalizeWorkspacePath(input string) (string, error) {
 	return pathjail.NormalizePath(input, "")
 }
 
-func isWithinDir(candidate, root string) bool {
-	return pathjail.IsWithinDir(candidate, root)
+func isExistingDir(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	info, err := os.Stat(trimmed)
+	return err == nil && info.IsDir()
 }
 
 func hasNonTestGoFile(dir string) bool {
@@ -168,49 +146,30 @@ func DiscoverMainPackage(workspaceDir, requestedPkg string) (string, error) {
 	if !stat.IsDir() {
 		return "", fmt.Errorf("workspace path is not a directory: %q", resolvedWorkspace)
 	}
-	realWorkspace, err := filepath.EvalSymlinks(resolvedWorkspace)
-	if err != nil {
-		return "", fmt.Errorf("resolve real workspace path %q: %w", resolvedWorkspace, err)
-	}
 
 	rawPkg := strings.TrimSpace(requestedPkg)
 	if rawPkg != "" {
-		if strings.ContainsRune(rawPkg, 0) {
-			return "", fmt.Errorf("invalid package path: null byte detected")
-		}
 		if filepath.IsAbs(rawPkg) || strings.HasPrefix(rawPkg, "/") || strings.HasPrefix(rawPkg, "\\") {
 			return "", fmt.Errorf("access denied: package path %q must be relative to workspace %q", rawPkg, resolvedWorkspace)
 		}
 		normalized := strings.ReplaceAll(rawPkg, "\\", "/")
-		for _, seg := range strings.Split(normalized, "/") {
-			if seg == ".." {
-				return "", fmt.Errorf("access denied: path traversal \"..\" is not allowed in package path %q", rawPkg)
-			}
-		}
-
-		candidateDir := filepath.Clean(filepath.Join(resolvedWorkspace, filepath.FromSlash(normalized)))
-		if !isWithinDir(candidateDir, resolvedWorkspace) {
-			return "", fmt.Errorf("access denied: package path %q resolves outside workspace %q", rawPkg, resolvedWorkspace)
+		candidateDir, err := pathjail.ValidateSubpath(resolvedWorkspace, filepath.FromSlash(normalized))
+		if err != nil {
+			return "", err
 		}
 		cStat, err := os.Stat(candidateDir)
 		if err != nil || !cStat.IsDir() {
 			return "", fmt.Errorf("requested Go package directory %q not found inside workspace %q", rawPkg, resolvedWorkspace)
 		}
-		realCandidate, err := filepath.EvalSymlinks(candidateDir)
+		rel, err := filepath.Rel(resolvedWorkspace, candidateDir)
 		if err != nil {
-			return "", fmt.Errorf("resolve real package path %q: %w", rawPkg, err)
+			return "", fmt.Errorf("resolve relative package path %q: %w", rawPkg, err)
 		}
-		if !isWithinDir(realCandidate, realWorkspace) {
-			return "", fmt.Errorf("access denied: package symlink %q escapes workspace %q", rawPkg, resolvedWorkspace)
-		}
-
-		if normalized == "." {
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == "." {
 			return ".", nil
 		}
-		if strings.HasPrefix(normalized, "./") {
-			return normalized, nil
-		}
-		return "./" + normalized, nil
+		return "./" + relSlash, nil
 	}
 
 	if hasMainPackage(resolvedWorkspace) {
@@ -336,14 +295,17 @@ func (s *Service) ResolveWorkspace(workspaceInput, requestedPkg string) (Workspa
 		return WorkspaceInfo{}, err
 	}
 
-	pkg := "."
-	if discovered, err := DiscoverMainPackage(resolvedPath, requestedPkg); err == nil {
-		pkg = discovered
-	} else if strings.TrimSpace(requestedPkg) != "" {
-		return WorkspaceInfo{}, err
-	}
-
 	packages := DiscoverRunnableGoPackages(resolvedPath)
+	pkg := "."
+	if strings.TrimSpace(requestedPkg) != "" {
+		discovered, err := DiscoverMainPackage(resolvedPath, requestedPkg)
+		if err != nil {
+			return WorkspaceInfo{}, err
+		}
+		pkg = discovered
+	} else if len(packages) > 0 {
+		pkg = packages[0]
+	}
 	if len(packages) == 0 {
 		packages = []string{pkg}
 	}
@@ -373,183 +335,5 @@ func (s *Service) ResolveWorkspace(workspaceInput, requestedPkg string) (Workspa
 		Packages:  packages,
 		HasGoMod:  hasGoMod,
 		Git:       gitPtr,
-	}, nil
-}
-
-func isBlockedSystemPath(candidate string) bool {
-	return pathjail.IsBlockedSystemPath(candidate)
-}
-
-func (s *Service) allowedFsRoots() []string {
-	return pathjail.AllowedRoots(s.dataDir)
-}
-
-func isWithinAnyRoot(candidate string, roots []string) bool {
-	return pathjail.IsWithinAnyRoot(candidate, roots)
-}
-
-// GetFsInfo returns standard quick-navigation directories and the current workspace directory.
-// Bare $HOME is never returned as DefaultDir so the project picker always starts inside an allowed root.
-func (s *Service) GetFsInfo(workspace string) FsInfo {
-	homeDir, _ := os.UserHomeDir()
-	downloadsDir := ""
-	desktopDir := ""
-	if homeDir != "" {
-		if d := filepath.Join(homeDir, "Downloads"); !isBlockedSystemPath(d) {
-			downloadsDir = d
-		}
-		if d := filepath.Join(homeDir, "Desktop"); !isBlockedSystemPath(d) {
-			desktopDir = d
-		}
-	}
-
-	workspaceDir := ""
-	if strings.TrimSpace(workspace) != "" {
-		if norm, err := NormalizeWorkspacePath(workspace); err == nil && !isBlockedSystemPath(norm) {
-			if st, err := os.Stat(norm); err == nil && st.IsDir() {
-				workspaceDir = norm
-			}
-		}
-	}
-
-	defaultDir := workspaceDir
-	if defaultDir == "" && homeDir != "" {
-		for _, sub := range pathjail.SafeHomeSubdirs() {
-			candidate := filepath.Join(homeDir, sub)
-			if st, err := os.Stat(candidate); err == nil && st.IsDir() && !isBlockedSystemPath(candidate) {
-				defaultDir = candidate
-				break
-			}
-		}
-	}
-	if defaultDir == "" {
-		if cwd, err := os.Getwd(); err == nil && !isBlockedSystemPath(cwd) {
-			defaultDir = cwd
-		} else {
-			defaultDir = s.dataDir
-		}
-	}
-
-	return FsInfo{
-		DefaultDir:   defaultDir,
-		WorkspaceDir: workspaceDir,
-		DownloadsDir: downloadsDir,
-		DesktopDir:   desktopDir,
-		HomeDir:      "",
-	}
-}
-
-// ListDir safely lists subdirectories inside allowed roots along with Go packages in dir.
-func (s *Service) ListDir(rawDir string) (FsList, error) {
-	if strings.TrimSpace(rawDir) == "" {
-		rawDir = s.GetFsInfo("").DefaultDir
-	}
-	if strings.TrimSpace(rawDir) == "" {
-		return FsList{}, fmt.Errorf("missing or empty directory path")
-	}
-	if strings.ContainsRune(rawDir, 0) {
-		return FsList{}, fmt.Errorf("invalid directory path: null byte detected")
-	}
-
-	targetDir, err := NormalizeWorkspacePath(rawDir)
-	if err != nil {
-		return FsList{}, err
-	}
-
-	if isBlockedSystemPath(targetDir) {
-		return FsList{}, fmt.Errorf("access denied: directory %q is a blocked system or credential path", targetDir)
-	}
-
-	roots := s.allowedFsRoots()
-	if len(roots) > 0 && !isWithinAnyRoot(targetDir, roots) {
-		return FsList{}, fmt.Errorf("access denied: directory %q is outside allowed project directories", targetDir)
-	}
-
-	if _, err := os.Stat(targetDir); err != nil {
-		if os.IsNotExist(err) {
-			return FsList{}, fmt.Errorf("directory not found: %q", targetDir)
-		}
-		return FsList{}, fmt.Errorf("stat directory %q: %w", targetDir, err)
-	}
-
-	realDir, err := filepath.EvalSymlinks(targetDir)
-	if err != nil {
-		return FsList{}, fmt.Errorf("resolve directory %q: %w", targetDir, err)
-	}
-	if isBlockedSystemPath(realDir) {
-		return FsList{}, fmt.Errorf("access denied: resolved directory %q is a blocked system or credential path", realDir)
-	}
-	if len(roots) > 0 && !isWithinAnyRoot(realDir, roots) {
-		return FsList{}, fmt.Errorf("access denied: resolved directory %q is outside allowed project directories", realDir)
-	}
-
-	dirStat, err := os.Stat(realDir)
-	if err != nil || !dirStat.IsDir() {
-		return FsList{}, fmt.Errorf("path is not a directory: %q", targetDir)
-	}
-
-	entries, err := os.ReadDir(realDir)
-	if err != nil {
-		return FsList{}, fmt.Errorf("read directory %q: %w", realDir, err)
-	}
-
-	directories := make([]FsListDirectoryEntry, 0)
-
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || name == "node_modules" {
-			continue
-		}
-		fullPath := filepath.Join(realDir, name)
-		realEntryPath, err := filepath.EvalSymlinks(fullPath)
-		if err != nil || isBlockedSystemPath(realEntryPath) || (len(roots) > 0 && !isWithinAnyRoot(realEntryPath, roots)) {
-			continue
-		}
-		st, err := os.Stat(realEntryPath)
-		if err != nil {
-			continue
-		}
-		if st.IsDir() {
-			_, modErr := os.Stat(filepath.Join(fullPath, "go.mod"))
-			directories = append(directories, FsListDirectoryEntry{
-				Name:     name,
-				Path:     fullPath,
-				Type:     "directory",
-				HasGoMod: modErr == nil,
-			})
-		}
-	}
-
-	sort.Slice(directories, func(i, j int) bool {
-		return directories[i].Name < directories[j].Name
-	})
-
-	packages := DiscoverRunnableGoPackages(realDir)
-	hasGoMod := false
-	if _, err := os.Stat(filepath.Join(realDir, "go.mod")); err == nil {
-		hasGoMod = true
-	} else if HasEnclosingGoMod(realDir) || len(packages) > 0 {
-		hasGoMod = true
-	}
-	defaultPkg := "."
-	if len(packages) > 0 {
-		defaultPkg = packages[0]
-	} else {
-		packages = []string{"."}
-	}
-
-	var parentDir *string
-	parentCandidate := filepath.Dir(realDir)
-	if parentCandidate != realDir && !isBlockedSystemPath(parentCandidate) && (len(roots) == 0 || isWithinAnyRoot(parentCandidate, roots)) {
-		parentDir = &parentCandidate
-	}
-
-	return FsList{
-		Dir:         realDir,
-		ParentDir:   parentDir,
-		Directories: directories,
-		HasGoMod:    hasGoMod,
-		Packages:    packages,
-		DefaultPkg:  defaultPkg,
 	}, nil
 }

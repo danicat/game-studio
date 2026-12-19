@@ -18,11 +18,9 @@ import {
   getWorkspacePath,
   setWorkspacePath,
   setWorkspaceGitMeta,
-  onWorkspaceChange,
   setCaptureUploadConfig,
   clearCaptureUploadConfig,
   clearAttachedChatContext,
-  fetchPlaytestSessionState,
   buildWasm,
   sendBugToChat,
   attachBugToChat,
@@ -37,10 +35,8 @@ import {
   requestBindWorkspaceFromAgent,
   savePreferences,
   appGetSettings,
-  resolveWorkspace,
   type AppSettingsOutput,
   type BuildWasmFailure,
-  type EnvStatus,
   type GitWorkspaceMeta,
   type OpenPlaytestPayload,
   type PlaytestStatePayload,
@@ -268,7 +264,7 @@ export class StudioNotifier {
       <div class="fatal-dialog">
         <div class="fatal-icon-wrap">${ICONS.alert}</div>
         <h2 class="fatal-title"></h2>
-        <p class="fatal-desc">A critical error occurred in Game Studio. Failed fast with diagnostics:</p>
+        <p class="fatal-desc">Game Studio encountered a critical error:</p>
         <pre class="fatal-pre"></pre>
         <div class="fatal-actions">
           ${this.canSendErrorToChat() ? `<button type="button" class="btn btn-sm btn-primary" id="fatal-send-agent-btn">${ICONS.sendUp}<span>Send to Agent</span></button>` : ''}
@@ -481,7 +477,6 @@ export class PlaytestStudioUI {
   private checkoutDrawerOpen = false;
   private isConnectingWorkspace = false;
   private bindAbortController: AbortController | null = null;
-  private lastResolvedWorkspace = '';
   private activeDvrIndex = 0;
   private dvrDurationSec = 30;
   private pauseSyncPromise: Promise<void> | null = null;
@@ -491,11 +486,9 @@ export class PlaytestStudioUI {
   private isDockBusy = false;
   private lastBuildFailure: BuildWasmFailure | null = null;
   private hostCaps: PlaytestHostCapabilities = getHostCapabilities();
-  private envStatus: EnvStatus | undefined;
   private appSettings: AppSettingsOutput | null = null;
   private authSetupOpen = false;
   private authSetupView!: AuthSetupView;
-  private preferencesPath: string | undefined;
   private studioMode: 'playtest' | 'sprites' = 'playtest';
   private lastPlaytestPanel: 'ready' | 'building' | 'game' | 'error' = 'ready';
   private spriteEditor!: SpriteEditorView;
@@ -660,12 +653,13 @@ export class PlaytestStudioUI {
       sendBuildErrBtn.disabled = !this.hostCaps.canMessage;
     }
 
+    this.updateHeaderInputsUI();
     this.syncDockUI();
   }
 
   private syncDockUI(): void {
     const { canMessage, canUpdateModelContext, canDownloadFile } = this.hostCaps;
-    const hasAnyDockCap = canMessage || canUpdateModelContext || canDownloadFile;
+    const hasAnyDockCap = canMessage || canUpdateModelContext;
     this.bugBarEl.classList.toggle('hidden', !hasAnyDockCap);
 
     const isSprites = this.studioMode === 'sprites';
@@ -857,7 +851,6 @@ export class PlaytestStudioUI {
 
     this.activeGitMeta = info?.git ?? null;
     setWorkspaceGitMeta(this.activeGitMeta);
-    this.lastResolvedWorkspace = nextWS;
     this.workspaceSpriteProjects = Array.isArray(spriteProjects) ? [...spriteProjects] : [];
 
     if (info && nextWS) {
@@ -882,6 +875,7 @@ export class PlaytestStudioUI {
     }
 
     this.updateHeaderInputsUI();
+    this.syncContextualStripUI();
     this.renderCheckoutDrawer();
     this.syncDockUI();
   }
@@ -928,13 +922,8 @@ export class PlaytestStudioUI {
     if (typeof state.runnerOrigin === 'string' && state.runnerOrigin.trim()) {
       this.runner.setTrustedRunnerOrigin(state.runnerOrigin);
     }
-    if (state.envStatus) {
-      this.envStatus = state.envStatus;
-      this.appSettings = this.deriveAppSettingsFromEnv(state.envStatus);
-      this.syncAuthGateUI();
-    }
-    if (typeof state.preferencesPath === 'string' && state.preferencesPath.trim()) {
-      this.preferencesPath = state.preferencesPath.trim();
+    if (state.settings) {
+      this.applyAppSettings(state.settings);
     }
     if (typeof state.muted === 'boolean') {
       this.applyMutedState(state.muted);
@@ -1198,67 +1187,12 @@ export class PlaytestStudioUI {
     }
   }
 
-  private deriveAppSettingsFromEnv(env: EnvStatus): AppSettingsOutput {
-    const backend =
-      env.genAiBackendId === 'gemini_enterprise' || env.genAiBackendId === 'gemini_api'
-        ? env.genAiBackendId
-        : /enterprise|vertex/i.test(env.genAiBackend || '')
-          ? 'gemini_enterprise'
-          : /api/i.test(env.genAiBackend || '') && env.genAiConfigured
-            ? 'gemini_api'
-            : 'none';
-    return {
-      env_path: env.genAiEnvPath || '~/.gemini/antigravity/plugin_data/game-studio/.env',
-      env_exists: Boolean(env.genAiEnvExists),
-      auth: {
-        configured: Boolean(env.genAiConfigured),
-        backend,
-        source: env.genAiSource || 'None',
-        project: env.genAiProject || '',
-        location: env.genAiLocation || 'global',
-        detail: env.genAiDetail || '',
-      },
-      go_toolchain: env.goToolchain,
-      wasm_ready: env.wasmReady,
-    };
-  }
-
   private isAiAuthConfigured(): boolean {
-    if (this.appSettings?.auth) {
-      return Boolean(this.appSettings.auth.configured);
-    }
-    return Boolean(this.envStatus?.genAiConfigured);
+    return Boolean(this.appSettings?.auth?.configured);
   }
 
   public applyAppSettings(settings: AppSettingsOutput): void {
     this.appSettings = settings;
-    if (this.envStatus) {
-      this.envStatus = {
-        ...this.envStatus,
-        genAiConfigured: Boolean(settings.auth?.configured),
-        genAiBackendId: settings.auth?.backend || 'none',
-        genAiBackend:
-          settings.auth?.backend === 'gemini_enterprise'
-            ? 'Vertex AI / Gemini Enterprise'
-            : settings.auth?.backend === 'gemini_api'
-              ? 'Gemini Developer API'
-              : 'Not configured',
-        genAiMode:
-          settings.auth?.backend === 'gemini_enterprise'
-            ? 'Enterprise / ADC'
-            : settings.auth?.backend === 'gemini_api'
-              ? 'Gemini API'
-              : 'Not configured',
-        genAiSource: settings.auth?.source || 'None',
-        genAiProject: settings.auth?.project || '',
-        genAiLocation: settings.auth?.location || 'global',
-        genAiEnvPath: settings.env_path || this.envStatus.genAiEnvPath,
-        genAiEnvExists: Boolean(settings.env_exists),
-        genAiDetail: settings.auth?.detail || '',
-        goToolchain: settings.go_toolchain || this.envStatus.goToolchain,
-        wasmReady: settings.wasm_ready ?? this.envStatus.wasmReady,
-      };
-    }
     this.syncAuthGateUI();
   }
 
@@ -1288,22 +1222,18 @@ export class PlaytestStudioUI {
 
   private openAuthSetupFromSettings(): void {
     this.authSetupOpen = true;
-    const current: AppSettingsOutput =
-      this.appSettings ||
-      (this.envStatus
-        ? this.deriveAppSettingsFromEnv(this.envStatus)
-        : {
-            env_path: '~/.gemini/antigravity/plugin_data/game-studio/.env',
-            env_exists: false,
-            auth: {
-              configured: false,
-              backend: 'none',
-              source: 'None',
-              project: '',
-              location: 'global',
-              detail: '',
-            },
-          });
+    const current: AppSettingsOutput = this.appSettings || {
+      env_path: '~/.gemini/antigravity/plugin_data/game-studio/.env',
+      env_exists: false,
+      auth: {
+        configured: false,
+        backend: 'none',
+        source: 'None',
+        project: '',
+        location: 'global',
+        detail: '',
+      },
+    };
     this.authSetupView.open(current, { canCancel: Boolean(current.auth.configured) });
     if (this.hostCaps.canCallServerTools) {
       void appGetSettings()
@@ -1317,6 +1247,9 @@ export class PlaytestStudioUI {
   }
 
   private openSettings(initialTab: 'general' | 'ai' | 'compiler' = 'general'): void {
+    if (this.authSetupView.isVisible()) {
+      return;
+    }
     this.tooltipCtrl.hide();
     openStudioSettingsDialog({
       workspace: getWorkspacePath(),
@@ -1325,24 +1258,14 @@ export class PlaytestStudioUI {
       dvrDurationSec: this.dvrDurationSec,
       muted: this.runner.isMuted(),
       theme: getThemePreference(),
-      preferencesPath: this.preferencesPath,
-      envStatus: this.envStatus,
       appSettings: this.appSettings,
       initialTab,
-      refreshState: async () => {
+      refreshSettings: async () => {
         if (!this.hostCaps.canCallServerTools) {
-          return {
-            envStatus: this.envStatus,
-          };
+          return this.appSettings ?? undefined;
         }
-        const [fresh, freshSettings] = await Promise.all([
-          fetchPlaytestSessionState(getWorkspacePath(), this.activePkg),
-          appGetSettings().catch(() => null),
-        ]);
-        this.applyPlaytestState(fresh);
-        if (freshSettings) {
-          this.applyAppSettings(freshSettings);
-        }
+        const fresh = await appGetSettings();
+        this.applyAppSettings(fresh);
         return fresh;
       },
       onPkgChange: async (nextPkg: string) => {
@@ -1704,16 +1627,16 @@ export class PlaytestStudioUI {
     const playtestWrap = this.annotationBarEl.querySelector('#zone2-playtest-controls') as HTMLElement | null;
     const dvrCluster = this.annotationBarEl.querySelector('#playtest-dvr-cluster') as HTMLElement | null;
     const spritesBar = this.annotationBarEl.querySelector('#zone2-sprites-bar') as HTMLElement | null;
+    const hasWorkspace = Boolean(getWorkspacePath().trim());
 
     if (this.studioMode === 'sprites') {
       playtestWrap?.classList.add('hidden');
-      spritesBar?.classList.remove('hidden');
-      this.annotationBarEl.classList.remove('hidden');
+      spritesBar?.classList.toggle('hidden', !hasWorkspace);
+      this.annotationBarEl.classList.toggle('hidden', !hasWorkspace);
       return;
     }
 
     spritesBar?.classList.add('hidden');
-    const hasWorkspace = Boolean(getWorkspacePath().trim());
     playtestWrap?.classList.toggle('hidden', !hasWorkspace);
     const showDvr = hasWorkspace && this.runner.isRunning() && this.runner.isPaused();
     dvrCluster?.classList.toggle('hidden', !showDvr);
@@ -2100,12 +2023,6 @@ export class PlaytestStudioUI {
       });
     });
 
-    onWorkspaceChange(() => {
-      this.updateHeaderInputsUI();
-      this.syncContextualStripUI();
-      void this.spriteEditor.onWorkspaceChanged();
-    });
-
     // Build & Run buttons (Zone 2 + Ready Card)
     this.annotationBarEl.querySelector('#btn-build-run')?.addEventListener('click', () => {
       void this.handleBuildAndRun();
@@ -2390,6 +2307,9 @@ export class PlaytestStudioUI {
       'keydown',
       (e: KeyboardEvent) => {
         if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+          if (this.authSetupView.isVisible()) {
+            return;
+          }
           e.preventDefault();
           e.stopPropagation();
           this.openSettings();
@@ -2571,23 +2491,6 @@ export class PlaytestStudioUI {
     this.syncDockUI();
 
     try {
-      if (workspace !== this.lastResolvedWorkspace) {
-        const resolved = await resolveWorkspace({
-          workspace,
-          pkg: this.activePkg !== '.' ? this.activePkg : undefined,
-        });
-        this.activeGitMeta = resolved.info.git ?? null;
-        setWorkspaceGitMeta(this.activeGitMeta);
-        this.lastResolvedWorkspace = resolved.info.workspace;
-        this.discoveredPackages = resolved.info.packages;
-        this.activePkg = resolved.info.pkg;
-        this.workspaceSpriteProjects = resolved.spriteProjects || [];
-        this.spriteEditor.resetForWorkspace(resolved.info.workspace, this.workspaceSpriteProjects);
-        this.updateHeaderInputsUI();
-        this.renderCheckoutDrawer();
-        this.updateBuildingProgress(this.activePkg || '.', null, 'Compiling...');
-      }
-
       const headerBtn = this.annotationBarEl.querySelector('#btn-build-run') as HTMLButtonElement | null;
       const result = await buildWasm({
         workspace,
@@ -3572,9 +3475,10 @@ export class PlaytestStudioUI {
         ? `${ICONS.spinner}<span>Connecting...</span>`
         : `${ICONS.link}<span>Connect Workspace</span>`;
     }
-    if (unboundHint && !this.hostCaps.canMessage) {
-      unboundHint.textContent =
-        'Ask the agent in chat to open your project in Game Studio.';
+    if (unboundHint) {
+      unboundHint.textContent = this.hostCaps.canMessage
+        ? "Connect this conversation's workspace to get started."
+        : 'Ask the agent in chat to open your project in Game Studio.';
     }
 
     const switchPkgBtn = this.viewportEl.querySelector('#btn-ready-switch-pkg') as HTMLButtonElement | null;

@@ -24,10 +24,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
-// ManagedAuthEnvVars lists every process environment variable managed by ReloadDotEnv
-// and WriteEnterpriseEnv so backend switches and key removals take effect immediately.
+// ManagedAuthEnvVars lists every authentication environment variable managed by
+// WriteEnterpriseEnv and the in-memory .env credential store so backend switches
+// and key removals take effect immediately.
 var ManagedAuthEnvVars = []string{
 	"GOOGLE_GENAI_USE_ENTERPRISE",
 	"GOOGLE_GENAI_USE_VERTEXAI",
@@ -39,10 +41,26 @@ var ManagedAuthEnvVars = []string{
 	"GOOGLE_API_KEY",
 }
 
+type dotEnvEntry struct {
+	values map[string]string
+	exists bool
+}
+
 var (
 	envKeyPattern       = regexp.MustCompile(`^[A-Z0-9_]+$`)
 	googleAPIKeyPattern = regexp.MustCompile(`AIza[0-9A-Za-z_-]{10,}`)
+
+	dotEnvMu    sync.RWMutex
+	dotEnvStore = make(map[string]dotEnvEntry)
 )
+
+func cleanEnvPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Clean(trimmed)
+}
 
 const envTemplateContent = `# Game Studio AI Credentials
 # Explicit process environment variables override values in this file for CLI/CI runs.
@@ -62,7 +80,7 @@ const envTemplateContent = `# Game Studio AI Credentials
 // EnvFilePath returns the canonical Layer 1 .env path inside the plugin data directory.
 func EnvFilePath(dataDir string) string {
 	clean := strings.TrimSpace(dataDir)
-	if clean == "" {
+	if IsUnsetValue(clean) {
 		return ""
 	}
 	return filepath.Join(clean, ".env")
@@ -112,11 +130,10 @@ func ParseEnvFile(path string) (values map[string]string, exists bool, err error
 		}
 		key := strings.TrimSpace(line[:eqIdx])
 		rawVal := strings.TrimSpace(line[eqIdx+1:])
-		if len(rawVal) >= 2 {
-			if (rawVal[0] == '"' && rawVal[len(rawVal)-1] == '"') ||
-				(rawVal[0] == '\'' && rawVal[len(rawVal)-1] == '\'') {
-				rawVal = rawVal[1 : len(rawVal)-1]
-			}
+		if len(rawVal) >= 2 &&
+			((rawVal[0] == '"' && rawVal[len(rawVal)-1] == '"') ||
+				(rawVal[0] == '\'' && rawVal[len(rawVal)-1] == '\'')) {
+			rawVal = rawVal[1 : len(rawVal)-1]
 		} else if hashIdx := strings.Index(rawVal, " #"); hashIdx >= 0 {
 			rawVal = strings.TrimSpace(rawVal[:hashIdx])
 		}
@@ -166,26 +183,56 @@ func EnsureEnvTemplate(path string) (created bool, err error) {
 	return true, nil
 }
 
-// ReloadDotEnv clears all ManagedAuthEnvVars from process environment and reloads
-// key-value pairs from path. If path does not exist, process environment remains cleared
-// and ReloadDotEnv returns nil so removed keys take effect immediately.
+// ReloadDotEnv reloads key-value pairs from path into the mutex-guarded in-memory
+// credential store without mutating the process environment. If path does not exist,
+// an empty snapshot is recorded so removed keys take effect immediately.
 func ReloadDotEnv(path string) error {
-	for _, k := range ManagedAuthEnvVars {
-		_ = os.Unsetenv(k)
+	cleanPath := cleanEnvPath(path)
+	if cleanPath == "" {
+		return nil
 	}
-	values, exists, err := ParseEnvFile(path)
+	values, exists, err := ParseEnvFile(cleanPath)
 	if err != nil {
 		return err
 	}
-	if !exists {
-		return nil
-	}
+	snapshot := make(map[string]string, len(values))
 	for k, v := range values {
-		if err := os.Setenv(k, v); err != nil {
-			return fmt.Errorf("set env %q from %q: %w", k, path, err)
-		}
+		snapshot[k] = v
 	}
+	dotEnvMu.Lock()
+	dotEnvStore[cleanPath] = dotEnvEntry{
+		values: snapshot,
+		exists: exists,
+	}
+	dotEnvMu.Unlock()
 	return nil
+}
+
+// ResetDotEnvCache clears all in-memory reloaded .env snapshots.
+func ResetDotEnvCache() {
+	dotEnvMu.Lock()
+	clear(dotEnvStore)
+	dotEnvMu.Unlock()
+}
+
+func lookupReloadedDotEnv(path string) (values map[string]string, exists bool, reloaded bool) {
+	cleanPath := cleanEnvPath(path)
+	if cleanPath == "" {
+		return nil, false, false
+	}
+	dotEnvMu.RLock()
+	entry, ok := dotEnvStore[cleanPath]
+	if !ok {
+		dotEnvMu.RUnlock()
+		return nil, false, false
+	}
+	copied := make(map[string]string, len(entry.values))
+	for k, v := range entry.values {
+		copied[k] = v
+	}
+	exists = entry.exists
+	dotEnvMu.RUnlock()
+	return copied, exists, true
 }
 
 func envLineKey(line string) (string, bool) {
@@ -381,6 +428,12 @@ func RedactSecrets(msg string, extraSecrets ...string) string {
 	}
 	addCandidate(os.Getenv("GEMINI_API_KEY"))
 	addCandidate(os.Getenv("GOOGLE_API_KEY"))
+	dotEnvMu.RLock()
+	for _, entry := range dotEnvStore {
+		addCandidate(entry.values["GEMINI_API_KEY"])
+		addCandidate(entry.values["GOOGLE_API_KEY"])
+	}
+	dotEnvMu.RUnlock()
 
 	sort.Slice(candidates, func(i, j int) bool {
 		return len(candidates[i]) > len(candidates[j])

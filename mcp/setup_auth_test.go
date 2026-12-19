@@ -186,3 +186,47 @@ func TestSetupAuthCLI(t *testing.T) {
 		t.Fatalf("--set-secret blank value: expected exit code 1, got %d", code)
 	}
 }
+
+func TestSetupAuthRejectsUnexpandedPlaceholderDataDir(t *testing.T) {
+	clearSetupAuthEnv(t)
+	wantDefaultDir := defaultPluginDataDir()
+	wantDefaultEnvPath := media.EnvFilePath(wantDefaultDir)
+
+	// 1. Explicit --data-dir='${PLUGIN_DATA}' falls back to defaultPluginDataDir().
+	t.Setenv("PLUGIN_DATA", "")
+	var stdout, stderr bytes.Buffer
+	code := runSetupAuthWithDeps([]string{"--data-dir=${PLUGIN_DATA}", "--path"}, setupAuthDeps{
+		stdout:     &stdout,
+		stderr:     &stderr,
+		isTerminal: func(int) bool { return false },
+	})
+	if code != 0 || strings.TrimSpace(stdout.String()) != wantDefaultEnvPath {
+		t.Fatalf("--data-dir=${PLUGIN_DATA} --path: code=%d stdout=%q stderr=%q want=%q", code, stdout.String(), stderr.String(), wantDefaultEnvPath)
+	}
+	if strings.Contains(stdout.String(), "${PLUGIN_DATA}") {
+		t.Fatalf("--path must never emit unexpanded ${PLUGIN_DATA}: %q", stdout.String())
+	}
+
+	// 2. Unexpanded PLUGIN_DATA env var falls back to defaultPluginDataDir().
+	t.Setenv("PLUGIN_DATA", "${PLUGIN_DATA}")
+	stdout.Reset()
+	stderr.Reset()
+	code = runSetupAuthWithDeps([]string{"--path"}, setupAuthDeps{
+		stdout:     &stdout,
+		stderr:     &stderr,
+		isTerminal: func(int) bool { return false },
+	})
+	if code != 0 || strings.TrimSpace(stdout.String()) != wantDefaultEnvPath {
+		t.Fatalf("PLUGIN_DATA=${PLUGIN_DATA} --path: code=%d stdout=%q stderr=%q want=%q", code, stdout.String(), stderr.String(), wantDefaultEnvPath)
+	}
+
+	// 3. main.go resolvePluginDataDir also rejects unexpanded ${...} placeholders in flag and env.
+	if got := resolvePluginDataDir("${PLUGIN_DATA}"); got != wantDefaultDir {
+		t.Fatalf("resolvePluginDataDir(${PLUGIN_DATA}) = %q, want %q", got, wantDefaultDir)
+	}
+	validDir := t.TempDir()
+	t.Setenv("PLUGIN_DATA", validDir)
+	if got := resolvePluginDataDir("${PLUGIN_DATA}"); got != validDir {
+		t.Fatalf("resolvePluginDataDir(${PLUGIN_DATA}) with valid PLUGIN_DATA = %q, want %q", got, validDir)
+	}
+}

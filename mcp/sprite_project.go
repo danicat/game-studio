@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -81,12 +82,11 @@ type PlaytestSpriteProjectSaveInput struct {
 	Actions        []SpriteProjectActionSpec `json:"actions" jsonschema:"Ordered list of character actions and their references"`
 }
 
-// PlaytestSpriteProjectSaveOutput confirms the saved .spriteproj.json path and loopback download URL.
+// PlaytestSpriteProjectSaveOutput confirms the saved .spriteproj.json path on disk.
 type PlaytestSpriteProjectSaveOutput struct {
 	ProjectPath string `json:"projectPath"`
 	Dir         string `json:"dir"`
 	Filename    string `json:"filename"`
-	DownloadURL string `json:"downloadUrl"`
 	SavedAt     string `json:"savedAt"`
 }
 
@@ -154,111 +154,23 @@ func relativizeProjectPath(ws, rawPath string) string {
 	return trimmed
 }
 
-func resolveProjectAssetPath(ws, projectDir, savedWorkspaceRoot, storedPath string) string {
-	trimmed := strings.TrimSpace(storedPath)
+func confineWorkspacePath(svc *playtest.Service, ws, rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
-		return ""
+		return "", fmt.Errorf("missing or empty path")
 	}
-	if filepath.IsAbs(trimmed) {
-		return filepath.Clean(trimmed)
+	target := trimmed
+	if !filepath.IsAbs(target) &&
+		!strings.HasPrefix(target, "file://") &&
+		target != "~" &&
+		!strings.HasPrefix(target, "~/") &&
+		!strings.HasPrefix(target, "~\\") {
+		target = filepath.Join(ws, filepath.FromSlash(target))
 	}
-	rel := filepath.FromSlash(trimmed)
-
-	// 1. Resolve relative to the opened project's own directory and its ancestor workspace roots first.
-	//    This guarantees opening a project stored inside workspace B (e.g. <wsB>/assets/raw/hero/hero.spriteproj.json)
-	//    always resolves assets from workspace B even when workspace A is currently active in Playtest.
-	if pd := strings.TrimSpace(projectDir); pd != "" {
-		cur := filepath.Clean(pd)
-		for depth := 0; depth < 6; depth++ {
-			cand := filepath.Join(cur, rel)
-			if existingFilePath(cand) {
-				return cand
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur || filepath.Dir(parent) == parent {
-				break
-			}
-			cur = parent
-		}
-		// Fallback: sibling file placed right next to the .spriteproj.json (for moved/copied folders).
-		if base := filepath.Base(rel); base != "" && base != "." && base != string(filepath.Separator) {
-			sib := filepath.Join(pd, base)
-			if existingFilePath(sib) {
-				return sib
-			}
-		}
+	if svc != nil && strings.TrimSpace(svc.DataDir()) != "" {
+		return pathjail.ValidateSubpathAny(target, ws, svc.DataDir())
 	}
-
-	// 2. Resolve against the workspace root recorded inside the project file (covers projects saved outside the workspace).
-	if sw := strings.TrimSpace(savedWorkspaceRoot); sw != "" {
-		cand := filepath.Join(sw, rel)
-		if existingFilePath(cand) {
-			return cand
-		}
-	}
-
-	// 3. Only resolve against activeWS when the project had neither a disk projectDir nor a savedWorkspaceRoot
-	//    (for example, raw imported JSON text without workspace metadata). Never silently cross-contaminate workspaces.
-	if strings.TrimSpace(projectDir) == "" && strings.TrimSpace(savedWorkspaceRoot) == "" {
-		if activeWS := strings.TrimSpace(ws); activeWS != "" {
-			cand := filepath.Join(activeWS, rel)
-			if existingFilePath(cand) {
-				return cand
-			}
-		}
-	}
-	return trimmed
-}
-
-func inferProjectWorkspace(projectDir, savedWorkspaceRoot, activeWS string, sampleStoredPaths []string) string {
-	if pd := strings.TrimSpace(projectDir); pd != "" {
-		// Walk up from projectDir looking for an ancestor that resolves any relative asset path in the project.
-		cur := filepath.Clean(pd)
-		for depth := 0; depth < 6; depth++ {
-			for _, sp := range sampleStoredPaths {
-				trimmed := strings.TrimSpace(sp)
-				if trimmed == "" || filepath.IsAbs(trimmed) {
-					continue
-				}
-				if existingFilePath(filepath.Join(cur, filepath.FromSlash(trimmed))) {
-					return cur
-				}
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur || filepath.Dir(parent) == parent {
-				break
-			}
-			cur = parent
-		}
-
-		// Conventional layout fallback: <workspace>/assets/raw/<char> -> <workspace>.
-		slashed := filepath.ToSlash(filepath.Clean(pd))
-		if idx := strings.LastIndex(strings.ToLower(slashed), "/assets/raw/"); idx > 0 {
-			cand := filepath.FromSlash(slashed[:idx])
-			if info, err := os.Stat(cand); err == nil && info.IsDir() {
-				return cand
-			}
-		}
-
-		// Go module root fallback.
-		cur = filepath.Clean(pd)
-		for depth := 0; depth < 6; depth++ {
-			if existingFilePath(filepath.Join(cur, "go.mod")) {
-				return cur
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur || filepath.Dir(parent) == parent {
-				break
-			}
-			cur = parent
-		}
-	}
-	if sw := strings.TrimSpace(savedWorkspaceRoot); sw != "" {
-		if info, err := os.Stat(sw); err == nil && info.IsDir() {
-			return sw
-		}
-	}
-	return strings.TrimSpace(activeWS)
+	return pathjail.ValidateSubpathAny(target, ws)
 }
 
 func existingFilePath(p string) bool {
@@ -285,12 +197,12 @@ func makePlaytestSpriteProjectSaveHandler(svc *playtest.Service) mcp.ToolHandler
 		if targetPath == "" {
 			targetPath = filepath.Join(ws, "assets", "raw", charSlug, charSlug+".spriteproj.json")
 		}
-		safeTarget, err := pathjail.ValidatePath(targetPath, ws)
+		if !strings.HasSuffix(strings.ToLower(targetPath), ".json") {
+			targetPath += ".spriteproj.json"
+		}
+		safeTarget, err := pathjail.ValidateSubpath(ws, targetPath, svc.DataDir())
 		if err != nil {
 			return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("projectPath %q: %w", targetPath, err)
-		}
-		if !strings.HasSuffix(strings.ToLower(safeTarget), ".json") {
-			safeTarget += ".spriteproj.json"
 		}
 
 		actions := make([]SpriteProjectActionSpec, 0, len(in.Actions))
@@ -353,35 +265,55 @@ func makePlaytestSpriteProjectSaveHandler(svc *playtest.Service) mcp.ToolHandler
 		}
 		raw = append(raw, '\n')
 
-		if err := os.MkdirAll(filepath.Dir(safeTarget), 0o755); err != nil {
-			return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("create project directory: %w", err)
-		}
-		tmpFile, err := os.CreateTemp(filepath.Dir(safeTarget), ".spriteproj-*.tmp")
-		if err != nil {
-			return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("create temp project file: %w", err)
-		}
-		tmpPath := tmpFile.Name()
-		if _, err := tmpFile.Write(raw); err != nil {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-			return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("write temp project file: %w", err)
-		}
-		if err := tmpFile.Close(); err != nil {
-			_ = os.Remove(tmpPath)
-			return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("close temp project file: %w", err)
-		}
-		if err := os.Rename(tmpPath, safeTarget); err != nil {
-			_ = os.Remove(tmpPath)
-			return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("save sprite project: %w", err)
+		// Co-editing guard: skip writing to disk when existing file bytes are identical.
+		skipWrite := false
+		if existingRaw, readErr := os.ReadFile(safeTarget); readErr == nil {
+			if bytes.Equal(existingRaw, raw) {
+				skipWrite = true
+			} else {
+				var existingDoc SpriteProjectFile
+				if json.Unmarshal(existingRaw, &existingDoc) == nil && existingDoc.SavedAt != "" {
+					docSameTS := doc
+					docSameTS.SavedAt = existingDoc.SavedAt
+					if sameRaw, mErr := json.MarshalIndent(docSameTS, "", "  "); mErr == nil {
+						sameRaw = append(sameRaw, '\n')
+						if bytes.Equal(existingRaw, sameRaw) {
+							skipWrite = true
+							savedAt = existingDoc.SavedAt
+						}
+					}
+				}
+			}
 		}
 
-		_ = svc.SetWorkspaceSpriteProject(ws, safeTarget)
+		if !skipWrite {
+			if err := os.MkdirAll(filepath.Dir(safeTarget), 0o755); err != nil {
+				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("create project directory: %w", err)
+			}
+			tmpFile, err := os.CreateTemp(filepath.Dir(safeTarget), ".spriteproj-*.tmp")
+			if err != nil {
+				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("create temp project file: %w", err)
+			}
+			tmpPath := tmpFile.Name()
+			if _, err := tmpFile.Write(raw); err != nil {
+				_ = tmpFile.Close()
+				_ = os.Remove(tmpPath)
+				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("write temp project file: %w", err)
+			}
+			if err := tmpFile.Close(); err != nil {
+				_ = os.Remove(tmpPath)
+				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("close temp project file: %w", err)
+			}
+			if err := os.Rename(tmpPath, safeTarget); err != nil {
+				_ = os.Remove(tmpPath)
+				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("save sprite project: %w", err)
+			}
+		}
 
 		return nil, PlaytestSpriteProjectSaveOutput{
 			ProjectPath: safeTarget,
 			Dir:         filepath.Dir(safeTarget),
 			Filename:    filepath.Base(safeTarget),
-			DownloadURL: svc.SpriteImageURL(safeTarget),
 			SavedAt:     savedAt,
 		}, nil
 	}
@@ -389,7 +321,10 @@ func makePlaytestSpriteProjectSaveHandler(svc *playtest.Service) mcp.ToolHandler
 
 func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteProjectLoadInput, PlaytestSpriteProjectLoadOutput] {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestSpriteProjectLoadInput) (*mcp.CallToolResult, PlaytestSpriteProjectLoadOutput, error) {
-		ws, _ := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		if err != nil {
+			return nil, PlaytestSpriteProjectLoadOutput{}, err
+		}
 
 		var raw []byte
 		var projectPath string
@@ -403,13 +338,10 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 			}
 		} else {
 			reqPath := strings.TrimSpace(in.ProjectPath)
-			if reqPath == "" && ws != "" {
-				reqPath = strings.TrimSpace(svc.GetWorkspaceSpriteProject(ws))
-			}
 			if reqPath == "" {
 				return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("projectPath or projectJson is required to open a sprite project")
 			}
-			safePath, err := pathjail.ValidatePath(reqPath, "")
+			safePath, err := confineWorkspacePath(svc, ws, reqPath)
 			if err != nil {
 				return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("projectPath %q: %w", reqPath, err)
 			}
@@ -439,16 +371,10 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 			return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("file is not a valid Game Studio sprite project (.spriteproj.json)")
 		}
 
-		samplePaths := []string{doc.RefPath, doc.SourceRefPath, doc.AnchorPosePath, doc.AtlasPngPath}
-		for _, a := range doc.Actions {
-			samplePaths = append(samplePaths, a.VideoPath, a.ChromaPngPath, a.SpritePngPath)
-		}
-		projectWS := inferProjectWorkspace(projectDir, doc.WorkspaceRoot, ws, samplePaths)
-
 		charSlug := playtest.SanitizeCharacterSlug(doc.CharacterName, "hero")
-		if projectPath == "" && projectWS != "" {
+		if projectPath == "" {
 			// When opened via browser file dialog from disk, default future saves to workspace project path.
-			projectPath = filepath.Join(projectWS, "assets", "raw", charSlug, charSlug+".spriteproj.json")
+			projectPath = filepath.Join(ws, "assets", "raw", charSlug, charSlug+".spriteproj.json")
 		}
 
 		style := "2d-hd"
@@ -459,7 +385,7 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 		var missing []string
 		out := PlaytestSpriteProjectLoadOutput{
 			ProjectPath:      projectPath,
-			ProjectWorkspace: projectWS,
+			ProjectWorkspace: ws,
 			Dir:              projectDir,
 			Filename:         filename,
 			SavedAt:          doc.SavedAt,
@@ -471,30 +397,42 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 		}
 
 		if doc.SourceRefPath != "" {
-			resolved := resolveProjectAssetPath(projectWS, projectDir, doc.WorkspaceRoot, doc.SourceRefPath)
+			resolved, cErr := confineWorkspacePath(svc, ws, doc.SourceRefPath)
+			if cErr != nil {
+				return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("sourceRefPath %q: %w", doc.SourceRefPath, cErr)
+			}
 			if existingFilePath(resolved) {
 				out.SourceRefPath = resolved
 			}
 		}
 		if doc.RefPath != "" {
-			resolved := resolveProjectAssetPath(projectWS, projectDir, doc.WorkspaceRoot, doc.RefPath)
+			resolved, cErr := confineWorkspacePath(svc, ws, doc.RefPath)
+			if cErr != nil {
+				return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("refPath %q: %w", doc.RefPath, cErr)
+			}
 			if existingFilePath(resolved) {
 				out.RefPath = resolved
-				out.RefImageURL = svc.SpriteImageURL(resolved)
+				out.RefImageURL = svc.SpriteImageURL(ws, resolved)
 			} else {
 				missing = append(missing, "reference: "+doc.RefPath)
 			}
 		}
 		if doc.AnchorPosePath != "" {
-			resolved := resolveProjectAssetPath(projectWS, projectDir, doc.WorkspaceRoot, doc.AnchorPosePath)
+			resolved, cErr := confineWorkspacePath(svc, ws, doc.AnchorPosePath)
+			if cErr != nil {
+				return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("anchorPosePath %q: %w", doc.AnchorPosePath, cErr)
+			}
 			if existingFilePath(resolved) {
 				out.AnchorPosePath = resolved
 			}
 		}
 		if doc.AtlasPngPath != "" {
-			resolved := resolveProjectAssetPath(projectWS, projectDir, doc.WorkspaceRoot, doc.AtlasPngPath)
+			resolved, cErr := confineWorkspacePath(svc, ws, doc.AtlasPngPath)
+			if cErr != nil {
+				return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("atlasPngPath %q: %w", doc.AtlasPngPath, cErr)
+			}
 			if existingFilePath(resolved) {
-				if loaded, err := svc.LoadSpriteSheet(resolved); err == nil {
+				if loaded, err := svc.LoadSpriteSheet(ws, resolved); err == nil {
 					out.AtlasPngPath = loaded.PngPath
 					out.AtlasJsonPath = loaded.JsonPath
 					out.AtlasSprite = &loaded
@@ -529,10 +467,13 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 				ExcludedFrames: a.ExcludedFrames,
 			}
 			if a.VideoPath != "" {
-				resolved := resolveProjectAssetPath(projectWS, projectDir, doc.WorkspaceRoot, a.VideoPath)
+				resolved, cErr := confineWorkspacePath(svc, ws, a.VideoPath)
+				if cErr != nil {
+					return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("action %q videoPath %q: %w", name, a.VideoPath, cErr)
+				}
 				if existingFilePath(resolved) {
 					hyd.VideoPath = resolved
-					hyd.VideoURL = svc.SpriteImageURL(resolved)
+					hyd.VideoURL = svc.SpriteImageURL(ws, resolved)
 					if hyd.VideoFilename == "" {
 						hyd.VideoFilename = filepath.Base(resolved)
 					}
@@ -541,18 +482,24 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 				}
 			}
 			if a.ChromaPngPath != "" {
-				resolved := resolveProjectAssetPath(projectWS, projectDir, doc.WorkspaceRoot, a.ChromaPngPath)
+				resolved, cErr := confineWorkspacePath(svc, ws, a.ChromaPngPath)
+				if cErr != nil {
+					return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("action %q chromaPngPath %q: %w", name, a.ChromaPngPath, cErr)
+				}
 				if existingFilePath(resolved) {
 					hyd.ChromaPngPath = resolved
-					hyd.ChromaImageURL = svc.SpriteImageURL(resolved)
+					hyd.ChromaImageURL = svc.SpriteImageURL(ws, resolved)
 				} else {
 					missing = append(missing, fmt.Sprintf("%s chroma: %s", name, a.ChromaPngPath))
 				}
 			}
 			if a.SpritePngPath != "" {
-				resolved := resolveProjectAssetPath(projectWS, projectDir, doc.WorkspaceRoot, a.SpritePngPath)
+				resolved, cErr := confineWorkspacePath(svc, ws, a.SpritePngPath)
+				if cErr != nil {
+					return nil, PlaytestSpriteProjectLoadOutput{}, fmt.Errorf("action %q spritePngPath %q: %w", name, a.SpritePngPath, cErr)
+				}
 				if existingFilePath(resolved) {
-					if loaded, err := svc.LoadSpriteSheet(resolved); err == nil {
+					if loaded, err := svc.LoadSpriteSheet(ws, resolved); err == nil {
 						hyd.Sprite = &loaded
 					}
 				} else {
@@ -571,9 +518,6 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 		}
 		out.MissingAssets = missing
 
-		if projectPath != "" && existingFilePath(projectPath) {
-			_ = svc.SetWorkspaceSpriteProject(projectWS, projectPath)
-		}
 		if out.Dir == "" && projectPath != "" {
 			out.Dir = filepath.Dir(projectPath)
 		}
@@ -581,11 +525,6 @@ func makePlaytestSpriteProjectLoadHandler(svc *playtest.Service) mcp.ToolHandler
 		return nil, out, nil
 	}
 }
-
-var (
-	pickOpenFileFn = playtest.PickOpenFile
-	pickSaveFileFn = playtest.PickSaveFile
-)
 
 // SpriteProjectListItem describes one .spriteproj.json discovered strictly inside the active checkout.
 type SpriteProjectListItem struct {
@@ -648,9 +587,11 @@ func DiscoverWorkspaceSpriteProjects(svc *playtest.Service, workspace string) []
 			thumbURL := ""
 			if svc != nil {
 				for _, cand := range thumbCandidates {
-					resolved := resolveProjectAssetPath(cleanWS, charDir, doc.WorkspaceRoot, cand)
-					if existingFilePath(resolved) {
-						thumbURL = svc.SpriteImageURL(resolved)
+					if strings.TrimSpace(cand) == "" {
+						continue
+					}
+					if resolved, cErr := confineWorkspacePath(svc, cleanWS, cand); cErr == nil && existingFilePath(resolved) {
+						thumbURL = svc.SpriteImageURL(cleanWS, resolved)
 						break
 					}
 				}
@@ -688,71 +629,6 @@ func DiscoverWorkspaceSpriteProjects(svc *playtest.Service, workspace string) []
 	return items
 }
 
-// PlaytestResolveWorkspaceInput inspects a single explicit workspace directory (or linked git worktree) statelessly.
-type PlaytestResolveWorkspaceInput struct {
-	Workspace string `json:"workspace" jsonschema:"Directory path or file:// URI of the Go project or git worktree"`
-	Pkg       string `json:"pkg,omitempty" jsonschema:"Optional relative Go main package path"`
-}
-
-// PlaytestResolveWorkspaceOutput returns resolved packages, git metadata, and checkout-scoped sprite projects.
-type PlaytestResolveWorkspaceOutput struct {
-	Info           playtest.WorkspaceInfo  `json:"info"`
-	SpriteProjects []SpriteProjectListItem `json:"spriteProjects,omitempty"`
-}
-
-func makePlaytestResolveWorkspaceHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestResolveWorkspaceInput, PlaytestResolveWorkspaceOutput] {
-	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestResolveWorkspaceInput) (*mcp.CallToolResult, PlaytestResolveWorkspaceOutput, error) {
-		info, err := svc.ResolveWorkspace(in.Workspace, in.Pkg)
-		if err != nil {
-			return nil, PlaytestResolveWorkspaceOutput{}, err
-		}
-		return nil, PlaytestResolveWorkspaceOutput{
-			Info:           info,
-			SpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
-		}, nil
-	}
-}
-
-// PlaytestFsPickFileInput opens a native OS Open File dialog rooted at a deterministic folder.
-type PlaytestFsPickFileInput struct {
-	Kind          string `json:"kind" jsonschema:"File picker kind: project, image, or video"`
-	Workspace     string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName string `json:"characterName,omitempty" jsonschema:"Character slug used for default workspace folder and asset staging"`
-	Action        string `json:"action,omitempty" jsonschema:"Action slug used when importing a video reference"`
-	DefaultDir    string `json:"defaultDir,omitempty" jsonschema:"Optional preferred starting folder for the native Open File dialog"`
-	Title         string `json:"title,omitempty" jsonschema:"Optional dialog window prompt"`
-}
-
-// PlaytestFsPickFileOutput returns the chosen file path (and staged workspace URL for image/video) or cancelled=true.
-type PlaytestFsPickFileOutput struct {
-	Cancelled  bool   `json:"cancelled"`
-	Path       string `json:"path,omitempty"`
-	SourcePath string `json:"sourcePath,omitempty"`
-	Dir        string `json:"dir,omitempty"`
-	Filename   string `json:"filename,omitempty"`
-	URL        string `json:"url,omitempty"`
-	StartDir   string `json:"startDir,omitempty"`
-}
-
-// PlaytestFsSaveFileInput opens a native OS Save File dialog rooted at the shared project or export folder.
-type PlaytestFsSaveFileInput struct {
-	Kind          string `json:"kind" jsonschema:"Save dialog kind: project, aseprite, gif, or png"`
-	Workspace     string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName string `json:"characterName,omitempty" jsonschema:"Character slug used for default folder and filename"`
-	DefaultDir    string `json:"defaultDir,omitempty" jsonschema:"Optional preferred starting folder for the native Save File dialog"`
-	DefaultName   string `json:"defaultName,omitempty" jsonschema:"Optional default file name"`
-	Title         string `json:"title,omitempty" jsonschema:"Optional dialog window prompt"`
-}
-
-// PlaytestFsSaveFileOutput returns the target save path chosen in the native Save File dialog or cancelled=true.
-type PlaytestFsSaveFileOutput struct {
-	Cancelled bool   `json:"cancelled"`
-	Path      string `json:"path,omitempty"`
-	Dir       string `json:"dir,omitempty"`
-	Filename  string `json:"filename,omitempty"`
-	StartDir  string `json:"startDir,omitempty"`
-}
-
 func copyFileAtomic(src, dst string) error {
 	cleanSrc := filepath.Clean(src)
 	cleanDst := filepath.Clean(dst)
@@ -787,209 +663,4 @@ func copyFileAtomic(src, dst string) error {
 		return fmt.Errorf("move copied file to %q: %w", cleanDst, err)
 	}
 	return nil
-}
-
-func makePlaytestFsPickFileHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestFsPickFileInput, PlaytestFsPickFileOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestFsPickFileInput) (*mcp.CallToolResult, PlaytestFsPickFileOutput, error) {
-		kind := strings.ToLower(strings.TrimSpace(in.Kind))
-		if kind == "" {
-			kind = "project"
-		}
-		ws, _ := resolveActiveWorkspaceDir(svc, in.Workspace)
-		charSlug := playtest.SanitizeCharacterSlug(in.CharacterName, "hero")
-		wsLastProj := svc.GetWorkspaceSpriteProject(ws)
-		startDir := playtest.ResolveDialogStartDir(in.DefaultDir, wsLastProj, ws, charSlug, false)
-
-		opts := playtest.OpenDialogOptions{
-			Title:      strings.TrimSpace(in.Title),
-			DefaultDir: startDir,
-		}
-		switch kind {
-		case "project":
-			if opts.Title == "" {
-				opts.Title = "Open Sprite Project (.spriteproj.json)"
-			}
-			opts.Extensions = []string{"spriteproj.json"}
-		case "image":
-			if opts.Title == "" {
-				opts.Title = "Import Character Reference Image"
-			}
-			opts.Extensions = []string{"png", "jpg", "jpeg", "webp"}
-		case "video":
-			if opts.Title == "" {
-				opts.Title = "Open Action Video Reference"
-			}
-			opts.Extensions = []string{"mp4", "mov", "m4v", "webm"}
-		default:
-			return nil, PlaytestFsPickFileOutput{}, fmt.Errorf("unsupported file picker kind %q (supported: project, image, video)", in.Kind)
-		}
-
-		res, err := pickOpenFileFn(ctx, opts)
-		if err != nil {
-			return nil, PlaytestFsPickFileOutput{}, err
-		}
-		if res.Cancelled || strings.TrimSpace(res.Path) == "" {
-			return nil, PlaytestFsPickFileOutput{
-				Cancelled: true,
-				StartDir:  startDir,
-			}, nil
-		}
-
-		safePath, err := pathjail.ValidatePath(res.Path, "")
-		if err != nil {
-			return nil, PlaytestFsPickFileOutput{}, fmt.Errorf("selected path %q: %w", res.Path, err)
-		}
-		if !existingFilePath(safePath) {
-			return nil, PlaytestFsPickFileOutput{}, fmt.Errorf("selected file does not exist: %s", safePath)
-		}
-
-		out := PlaytestFsPickFileOutput{
-			Cancelled:  false,
-			Path:       safePath,
-			SourcePath: safePath,
-			Dir:        filepath.Dir(safePath),
-			Filename:   filepath.Base(safePath),
-			StartDir:   startDir,
-		}
-
-		if kind == "image" || kind == "video" {
-			if ws == "" {
-				return nil, PlaytestFsPickFileOutput{}, fmt.Errorf("select a Go project workspace before importing %s files", kind)
-			}
-			ext := strings.ToLower(filepath.Ext(safePath))
-			var destPath string
-			if kind == "image" {
-				switch ext {
-				case ".png", ".jpg", ".jpeg", ".webp":
-				default:
-					return nil, PlaytestFsPickFileOutput{}, fmt.Errorf("unsupported image extension %q (supported: .png, .jpg, .jpeg, .webp)", ext)
-				}
-				destPath = filepath.Join(ws, "assets", "raw", charSlug, "source_reference"+ext)
-			} else {
-				switch ext {
-				case ".mp4", ".mov", ".m4v", ".webm":
-				default:
-					return nil, PlaytestFsPickFileOutput{}, fmt.Errorf("unsupported video extension %q (supported: .mp4, .mov, .m4v, .webm)", ext)
-				}
-				actionSlug := playtest.SanitizeCharacterSlug(in.Action, "idle")
-				destPath = filepath.Join(ws, "assets", "raw", charSlug, actionSlug+"_video"+ext)
-			}
-			safeDest, err := pathjail.ValidatePath(destPath, ws)
-			if err != nil {
-				return nil, PlaytestFsPickFileOutput{}, err
-			}
-			if err := copyFileAtomic(safePath, safeDest); err != nil {
-				return nil, PlaytestFsPickFileOutput{}, err
-			}
-			out.Path = safeDest
-			out.URL = svc.SpriteImageURL(safeDest)
-		}
-
-		return nil, out, nil
-	}
-}
-
-func makePlaytestFsSaveFileHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestFsSaveFileInput, PlaytestFsSaveFileOutput] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestFsSaveFileInput) (*mcp.CallToolResult, PlaytestFsSaveFileOutput, error) {
-		kind := strings.ToLower(strings.TrimSpace(in.Kind))
-		if kind == "" {
-			kind = "project"
-		}
-		ws, _ := resolveActiveWorkspaceDir(svc, in.Workspace)
-		charSlug := playtest.SanitizeCharacterSlug(in.CharacterName, "hero")
-		wsLastProj := svc.GetWorkspaceSpriteProject(ws)
-
-		var startDir string
-		opts := playtest.SaveDialogOptions{
-			Title:       strings.TrimSpace(in.Title),
-			DefaultName: strings.TrimSpace(in.DefaultName),
-		}
-
-		switch kind {
-		case "project":
-			startDir = playtest.ResolveDialogStartDir(in.DefaultDir, wsLastProj, ws, charSlug, true)
-			if opts.Title == "" {
-				opts.Title = "Save Sprite Project"
-			}
-			if opts.DefaultName == "" {
-				opts.DefaultName = charSlug + ".spriteproj.json"
-			}
-			opts.Extensions = []string{"spriteproj.json"}
-		case "aseprite":
-			startDir = playtest.ResolveExportStartDir(in.DefaultDir, ws, true)
-			if opts.Title == "" {
-				opts.Title = "Export Aseprite Sprite"
-			}
-			if opts.DefaultName == "" {
-				opts.DefaultName = charSlug + ".aseprite"
-			}
-			opts.Extensions = []string{"aseprite"}
-		case "gif":
-			startDir = playtest.ResolveExportStartDir(in.DefaultDir, ws, true)
-			if opts.Title == "" {
-				opts.Title = "Export Animated GIF"
-			}
-			if opts.DefaultName == "" {
-				opts.DefaultName = charSlug + ".gif"
-			}
-			opts.Extensions = []string{"gif"}
-		case "png":
-			startDir = playtest.ResolveExportStartDir(in.DefaultDir, ws, true)
-			if opts.Title == "" {
-				opts.Title = "Export Sprite Sheet PNG + JSON"
-			}
-			if opts.DefaultName == "" {
-				opts.DefaultName = charSlug + ".png"
-			}
-			opts.Extensions = []string{"png"}
-		default:
-			return nil, PlaytestFsSaveFileOutput{}, fmt.Errorf("unsupported save dialog kind %q (supported: project, aseprite, gif, png)", in.Kind)
-		}
-		opts.DefaultDir = startDir
-
-		res, err := pickSaveFileFn(ctx, opts)
-		if err != nil {
-			return nil, PlaytestFsSaveFileOutput{}, err
-		}
-		if res.Cancelled || strings.TrimSpace(res.Path) == "" {
-			return nil, PlaytestFsSaveFileOutput{
-				Cancelled: true,
-				StartDir:  startDir,
-			}, nil
-		}
-
-		chosen := strings.TrimSpace(res.Path)
-		lower := strings.ToLower(chosen)
-		switch kind {
-		case "project":
-			if !strings.HasSuffix(lower, ".json") {
-				chosen += ".spriteproj.json"
-			}
-		case "aseprite":
-			if !strings.HasSuffix(lower, ".aseprite") {
-				chosen += ".aseprite"
-			}
-		case "gif":
-			if !strings.HasSuffix(lower, ".gif") {
-				chosen += ".gif"
-			}
-		case "png":
-			if !strings.HasSuffix(lower, ".png") {
-				chosen += ".png"
-			}
-		}
-
-		safePath, err := pathjail.ValidatePath(chosen, "")
-		if err != nil {
-			return nil, PlaytestFsSaveFileOutput{}, fmt.Errorf("save path %q: %w", chosen, err)
-		}
-
-		return nil, PlaytestFsSaveFileOutput{
-			Cancelled: false,
-			Path:      safePath,
-			Dir:       filepath.Dir(safePath),
-			Filename:  filepath.Base(safePath),
-			StartDir:  startDir,
-		}, nil
-	}
 }

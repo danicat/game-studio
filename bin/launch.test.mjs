@@ -405,7 +405,7 @@ describe('HTTP download, SHA-256 verification, caching, races, and pruning', () 
     }
   });
 
-  test('cleans up temp file and refuses installation on SHA-256 mismatch', async () => {
+  test('refuses to write any file to disk on SHA-256 mismatch', async () => {
     const { os: targetOs, arch: targetArch, ext } = resolvePlatform(process.platform, process.arch);
     const version = '0.9.6';
     const assetName = `${BINARY_BASE_NAME}-${targetOs}-${targetArch}${ext}`;
@@ -420,6 +420,8 @@ describe('HTTP download, SHA-256 verification, caching, races, and pruning', () 
     const tmpRoot = makeTempDir('gs-mismatch-root-');
     const dataDir = makeTempDir('gs-mismatch-data-');
     const stderrChunks = [];
+    const writeCalls = [];
+    const renameCalls = [];
     try {
       fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version }));
 
@@ -430,10 +432,22 @@ describe('HTTP download, SHA-256 verification, caching, races, and pruning', () 
             env: { PLUGIN_DATA: dataDir, GAME_STUDIO_RELEASE_BASE_URL: server.url },
             argv: [],
             stderr: { write: (s) => stderrChunks.push(s) },
+            fsOps: {
+              writeFileSync(filePath, data, opts) {
+                writeCalls.push(filePath);
+                return fs.writeFileSync(filePath, data, opts);
+              },
+              renameSync(src, dst) {
+                renameCalls.push([src, dst]);
+                return fs.renameSync(src, dst);
+              },
+            },
           }),
         /SHA-256 mismatch.*npm run build:mcp/,
       );
 
+      assert.deepEqual(writeCalls, [], 'unverified bytes must never be written to disk');
+      assert.deepEqual(renameCalls, [], 'rename must never run on SHA-256 mismatch');
       const cacheDir = path.join(dataDir, 'bin');
       assert.deepEqual(fs.readdirSync(cacheDir), []);
       assert.ok(stderrChunks.length > 0);

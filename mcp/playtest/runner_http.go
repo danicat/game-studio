@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -52,23 +53,78 @@ func (s *Service) httpHandler() http.Handler {
 			writeJSONError(w, http.StatusForbidden, "Forbidden: invalid Host header")
 			return
 		}
+		if !isAllowedLoopbackOrigin(r.Header.Get("Origin"), s.origin) {
+			writeJSONError(w, http.StatusForbidden, "Forbidden: invalid Origin header")
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
 
 func (s *Service) isAllowedLoopbackHost(host string) bool {
 	trimmed := strings.TrimSpace(host)
-	if trimmed == "" || s.listenHost == "" {
+	if trimmed == "" {
+		return false
+	}
+	if s.listenHost != "" && strings.EqualFold(trimmed, s.listenHost) {
 		return true
 	}
-	return strings.EqualFold(trimmed, s.listenHost)
+	h, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		if strings.Contains(trimmed, ":") {
+			return false
+		}
+		h = trimmed
+		port = ""
+	} else if port != "" {
+		if _, pErr := strconv.Atoi(port); pErr != nil {
+			return false
+		}
+		if s.listenHost != "" {
+			if _, listenPort, lErr := net.SplitHostPort(s.listenHost); lErr == nil && port != listenPort {
+				return false
+			}
+		}
+	}
+	lower := strings.ToLower(h)
+	return lower == "127.0.0.1" || lower == "localhost"
+}
+
+func isAllowedLoopbackOrigin(origin, expectedOrigin string) bool {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" {
+		return true
+	}
+	if trimmed == "null" {
+		return true
+	}
+	expTrimmed := strings.TrimSpace(expectedOrigin)
+	if expTrimmed != "" && strings.EqualFold(trimmed, expTrimmed) {
+		return true
+	}
+	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme == "http" && parsed.Path == "" && parsed.RawQuery == "" && parsed.Fragment == "" {
+		if exp, expErr := url.Parse(expTrimmed); expErr == nil && exp.Scheme == "http" {
+			host := strings.ToLower(parsed.Hostname())
+			if (host == "127.0.0.1" || host == "localhost") && parsed.Port() != "" && parsed.Port() == exp.Port() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func setLoopbackCORSHeaders(w http.ResponseWriter, r *http.Request, methods string) {
+	w.Header().Add("Vary", "Origin")
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+	}
+	w.Header().Set("Access-Control-Allow-Methods", methods)
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Playtest-Token")
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 func (s *Service) handleRefTemplate(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Playtest-Token")
-	w.Header().Set("Cache-Control", "no-store")
+	setLoopbackCORSHeaders(w, r, "GET, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -92,10 +148,7 @@ func (s *Service) handleRefTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Playtest-Token")
-	w.Header().Set("Cache-Control", "no-store")
+	setLoopbackCORSHeaders(w, r, "GET, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -109,12 +162,31 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid sprite token")
 		return
 	}
-	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	q := r.URL.Query()
+	rawWS := strings.TrimSpace(q.Get("workspace"))
+	if rawWS == "" {
+		writeJSONError(w, http.StatusBadRequest, "Missing workspace query parameter")
+		return
+	}
+	ws, err := s.ValidateWorkspacePath(rawWS)
+	if err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	rawPath := strings.TrimSpace(q.Get("path"))
 	if rawPath == "" {
 		writeJSONError(w, http.StatusBadRequest, "Missing path query parameter")
 		return
 	}
-	safePath, err := pathjail.ValidatePath(rawPath, "")
+	targetPath := rawPath
+	if !filepath.IsAbs(targetPath) &&
+		!strings.HasPrefix(targetPath, "file://") &&
+		targetPath != "~" &&
+		!strings.HasPrefix(targetPath, "~/") &&
+		!strings.HasPrefix(targetPath, "~\\") {
+		targetPath = filepath.Join(ws, filepath.FromSlash(targetPath))
+	}
+	safePath, err := pathjail.ValidateSubpathAny(targetPath, ws, s.dataDir)
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
@@ -145,8 +217,6 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 	case ".aseprite":
 		ct = "application/octet-stream"
 		maxBytes = 64 * 1024 * 1024
-	case ".json":
-		ct = "application/json; charset=utf-8"
 	default:
 		writeJSONError(w, http.StatusBadRequest, "Unsupported media file extension")
 		return
@@ -173,7 +243,7 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 // file picker (<input type="file"> or drag-and-drop) into <checkout>/assets/raw/<character>/ with
 // zero osascript subprocess lag.
 func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
-	setCaptureCORSHeaders(w)
+	setLoopbackCORSHeaders(w, r, "POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -193,7 +263,7 @@ func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Missing workspace query parameter")
 		return
 	}
-	safeWS, err := pathjail.ValidatePath(rawWS, "")
+	safeWS, err := s.ValidateWorkspacePath(rawWS)
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
@@ -234,7 +304,7 @@ func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
 		dstName = fmt.Sprintf("%s_%s_video%s", charSlug, actionSlug, ext)
 	}
 	dstPath := filepath.Join(dstDir, dstName)
-	safeDst, err := pathjail.ValidatePath(dstPath, safeWS)
+	safeDst, err := pathjail.ValidateSubpath(safeWS, dstPath, s.dataDir)
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
@@ -286,15 +356,8 @@ func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"path":     safeDst,
 		"filename": filepath.Base(safeDst),
-		"url":      s.SpriteImageURL(safeDst),
+		"url":      s.SpriteImageURL(safeWS, safeDst),
 	})
-}
-
-func setCaptureCORSHeaders(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Playtest-Token")
-	w.Header().Set("Cache-Control", "no-store")
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
@@ -308,7 +371,7 @@ func (s *Service) hasValidToken(provided string) bool {
 }
 
 func (s *Service) handleCaptureUpload(w http.ResponseWriter, r *http.Request) {
-	setCaptureCORSHeaders(w)
+	setLoopbackCORSHeaders(w, r, "POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -478,7 +541,7 @@ func (s *Service) handleWasmBinary(w http.ResponseWriter, r *http.Request) {
 	rec, err := s.resolveCompiledWasm(buildID)
 	if err != nil {
 		status := http.StatusNotFound
-		if strings.Contains(err.Error(), "invalid buildId") {
+		if strings.Contains(err.Error(), "invalid buildId") || strings.Contains(err.Error(), "missing buildId") {
 			status = http.StatusBadRequest
 		}
 		http.Error(w, err.Error(), status)

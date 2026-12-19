@@ -41,7 +41,7 @@ const (
 	playtestCapturePattern = "playtest://captures/{captureId}/{filename}"
 )
 
-var version = "0.8.0"
+var version = "0.9.0"
 
 // MusicSynthesizeInput defines arguments for the music_synthesize tool.
 type MusicSynthesizeInput struct {
@@ -167,6 +167,7 @@ type OpenPlaytestInput struct {
 // the iframe fetches them via the app-only playtest_get_state tool (gated on io.modelcontextprotocol/ui).
 type OpenPlaytestOutput struct {
 	Workspace               string                     `json:"workspace"`
+	NeedsWorkspace          bool                       `json:"needsWorkspace,omitempty"`
 	Pkg                     string                     `json:"pkg"`
 	Packages                []string                   `json:"packages"`
 	HasGoMod                bool                       `json:"hasGoMod"`
@@ -188,18 +189,8 @@ type PlaytestAwaitBindInput struct {
 // PlaytestAwaitBindOutput returns whether open_playtest fulfilled the matching single-use bind_token,
 // along with the resolved OpenPlaytestOutput payload when bound.
 type PlaytestAwaitBindOutput struct {
-	Bound                   bool                       `json:"bound"`
-	Workspace               string                     `json:"workspace,omitempty"`
-	Pkg                     string                     `json:"pkg,omitempty"`
-	Packages                []string                   `json:"packages,omitempty"`
-	HasGoMod                bool                       `json:"hasGoMod,omitempty"`
-	Git                     *playtest.GitWorkspaceMeta `json:"git,omitempty"`
-	WorkspaceSpriteProjects []SpriteProjectListItem    `json:"workspaceSpriteProjects,omitempty"`
-	AutoBuild               bool                       `json:"autoBuild,omitempty"`
-	Muted                   bool                       `json:"muted,omitempty"`
-	DvrDurationSec          int                        `json:"dvrDurationSec,omitempty"`
-	Theme                   string                     `json:"theme,omitempty"`
-	RunnerOrigin            string                     `json:"runnerOrigin,omitempty"`
+	Bound bool `json:"bound"`
+	OpenPlaytestOutput
 }
 
 // PlaytestGetStateInput defines arguments for the app-only playtest_get_state tool.
@@ -208,24 +199,12 @@ type PlaytestGetStateInput struct {
 	Pkg       string `json:"pkg,omitempty" jsonschema:"Optional explicit relative Go main package path inside workspace"`
 }
 
-// PlaytestStateOutput delivers current Playtest state, MCP configuration (non-secret), env diagnostics, and loopback capture upload credentials strictly to MCP Apps UI clients.
+// PlaytestStateOutput delivers current Playtest state, MCP configuration (non-secret), settings diagnostics, and loopback capture upload credentials strictly to MCP Apps UI clients.
 type PlaytestStateOutput struct {
-	Workspace               string                     `json:"workspace"`
-	Pkg                     string                     `json:"pkg"`
-	Packages                []string                   `json:"packages"`
-	HasGoMod                bool                       `json:"hasGoMod"`
-	Git                     *playtest.GitWorkspaceMeta `json:"git,omitempty"`
-	WorkspaceSpriteProjects []SpriteProjectListItem    `json:"workspaceSpriteProjects,omitempty"`
-	Muted                   bool                       `json:"muted"`
-	DvrDurationSec          int                        `json:"dvrDurationSec"`
-	Theme                   string                     `json:"theme"`
-	PreferencesPath         string                     `json:"preferencesPath,omitempty"`
-	RunnerOrigin            string                     `json:"runnerOrigin"`
-	CaptureUploadURL        string                     `json:"captureUploadUrl"`
-	RefTemplateURL          string                     `json:"refTemplateUrl"`
-	UploadToken             string                     `json:"uploadToken"`
-	EnvStatus               playtest.EnvStatus         `json:"envStatus"`
-	ReloadedAt              string                     `json:"reloadedAt,omitempty"`
+	OpenPlaytestOutput
+	CaptureUploadURL string                     `json:"captureUploadUrl"`
+	UploadToken      string                     `json:"uploadToken"`
+	Settings         playtest.AppSettingsOutput `json:"settings"`
 }
 
 // PlaytestBuildInput defines arguments for the app-only playtest_build tool.
@@ -241,26 +220,6 @@ type PlaytestSetPreferencesInput struct {
 	Theme          *string `json:"theme,omitempty" jsonschema:"UI appearance preference (host, light, or dark)"`
 }
 
-// AppAuthStatus summarizes read-only AI authentication state for standardized app_* settings tools.
-type AppAuthStatus struct {
-	Configured bool   `json:"configured"`
-	Backend    string `json:"backend"` // "gemini_enterprise" | "gemini_api" | "none"
-	Source     string `json:"source"`
-	Project    string `json:"project"`
-	Location   string `json:"location"`
-	Detail     string `json:"detail"`
-}
-
-// AppSettingsOutput is the standardized wire payload returned by app_get_settings,
-// app_configure_enterprise_auth, and app_refresh_auth.
-type AppSettingsOutput struct {
-	EnvPath     string        `json:"env_path"`
-	EnvExists   bool          `json:"env_exists"`
-	Auth        AppAuthStatus `json:"auth"`
-	GoToolchain string        `json:"go_toolchain,omitempty"`
-	WasmReady   bool          `json:"wasm_ready"`
-}
-
 // AppGetSettingsInput defines arguments for the app-only app_get_settings tool.
 type AppGetSettingsInput struct{}
 
@@ -273,11 +232,6 @@ type AppConfigureEnterpriseAuthInput struct {
 // AppRefreshAuthInput defines arguments for the app-only app_refresh_auth tool.
 type AppRefreshAuthInput struct {
 	ExpectedBackend string `json:"expected_backend,omitempty" jsonschema:"Optional expected backend id (gemini_enterprise or gemini_api)"`
-}
-
-// PlaytestSpriteLoadInput defines arguments for the app-only playtest_sprite_load tool.
-type PlaytestSpriteLoadInput struct {
-	Path string `json:"path" jsonschema:"Absolute path to a PNG sprite sheet or Aseprite JSON manifest"`
 }
 
 // PlaytestSpriteGenerateRefInput generates or normalizes a Character Reference sheet with Nano Banana 3.
@@ -402,6 +356,24 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 	return NewServerWithConfig(playtestSvc, ServerConfig{})
 }
 
+var appOnlyMeta = mcp.Meta{
+	"ui": map[string]any{
+		"visibility": []string{"app"},
+	},
+}
+
+func addAppTool[In, Out any](server *mcp.Server, tool *mcp.Tool, handler mcp.ToolHandlerFor[In, Out]) {
+	tool.Meta = appOnlyMeta
+	toolName := tool.Name
+	mcp.AddTool(server, tool, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+		if !clientAdvertisesMCPUI(req) {
+			var zero Out
+			return nil, zero, fmt.Errorf("%s requires an MCP Apps UI host advertising io.modelcontextprotocol/ui", toolName)
+		}
+		return handler(ctx, req, in)
+	})
+}
+
 // NewServerWithConfig constructs the Game Studio MCP server with explicit ServerConfig hooks.
 func NewServerWithConfig(playtestSvc *playtest.Service, cfg ServerConfig) *mcp.Server {
 	if playtestSvc == nil {
@@ -417,7 +389,7 @@ func NewServerWithConfig(playtestSvc *playtest.Service, cfg ServerConfig) *mcp.S
 		Version: version,
 	}, nil)
 
-	playtestSvc.SetEnvInspector(inspectEnvStatus)
+	playtestSvc.SetSettingsInspectorIfUnset(inspectAppSettings)
 
 	appUIMeta := mcp.Meta{
 		"ui": map[string]any{
@@ -426,11 +398,6 @@ func NewServerWithConfig(playtestSvc *playtest.Service, cfg ServerConfig) *mcp.S
 				"frameDomains":   []string{playtestSvc.Origin()},
 				"connectDomains": []string{playtestSvc.Origin()},
 			},
-		},
-	}
-	appOnlyMeta := mcp.Meta{
-		"ui": map[string]any{
-			"visibility": []string{"app"},
 		},
 	}
 	modelOnlyMeta := mcp.Meta{
@@ -563,124 +530,84 @@ func NewServerWithConfig(playtestSvc *playtest.Service, cfg ServerConfig) *mcp.S
 		Meta:        playtestEntryMeta,
 	}, makeOpenPlaytestHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_get_state",
 		Description: "App-only: return current Playtest session state and loopback capture upload credentials",
-		Meta:        appOnlyMeta,
 	}, makePlaytestGetStateHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_await_bind",
 		Description: "App-only: wait for open_playtest to fulfill a single-use bind_token for the requesting tab",
-		Meta:        appOnlyMeta,
 	}, makePlaytestAwaitBindHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_build",
 		Description: "App-only: compile a Go Ebitengine workspace package to WASM for live Playtest execution",
-		Meta:        appOnlyMeta,
 	}, makePlaytestBuildHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_set_preferences",
 		Description: "App-only: eagerly persist Layer 3 UI ergonomics (audio mute, DVR duration, theme) to preferences.json",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSetPreferencesHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "app_get_settings",
 		Description: "App-only: return secret-free AI authentication settings, .env path, and Go WebAssembly toolchain status",
-		Meta:        appOnlyMeta,
 	}, makeAppGetSettingsHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "app_configure_enterprise_auth",
 		Description: "App-only: write Vertex AI / Gemini Enterprise project and location to .env and hot-reload process env without running a live network probe",
-		Meta:        appOnlyMeta,
 	}, makeAppConfigureEnterpriseAuthHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "app_refresh_auth",
 		Description: "App-only: hot-reload .env credentials, verify the expected backend, and run a 15-second live credential probe",
-		Meta:        appOnlyMeta,
 	}, makeAppRefreshAuthHandler(playtestSvc, authProbe))
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "playtest_fs_pick_file",
-		Description: "App-only: open a native OS Open File dialog rooted at the shared project folder for Sprite Studio projects, images, or videos",
-		Meta:        appOnlyMeta,
-	}, makePlaytestFsPickFileHandler(playtestSvc))
-
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "playtest_fs_save_file",
-		Description: "App-only: open a native OS Save File dialog rooted at the shared project or export folder",
-		Meta:        appOnlyMeta,
-	}, makePlaytestFsSaveFileHandler(playtestSvc))
-
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "playtest_resolve_workspace",
-		Description: "App-only: inspect a single explicit Go project directory or linked git worktree, discovering runnable main packages, git metadata, and checkout sprite projects",
-		Meta:        appOnlyMeta,
-	}, makePlaytestResolveWorkspaceHandler(playtestSvc))
-
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "playtest_sprite_load",
-		Description: "App-only: load a sprite sheet's frame grid, animation tags, and loopback preview URL",
-		Meta:        appOnlyMeta,
-	}, makePlaytestSpriteLoadHandler(playtestSvc))
-
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_generate_ref",
 		Description: "App-only: generate a Nano Banana 3 Character Reference turnaround sheet for the Sprite Studio",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpriteGenerateRefHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_mask_edit",
 		Description: "App-only: apply a full-sheet Nano Banana 3 binary mask edit directly on Layer 2 (opaque chroma-key sheet) and cascade automatically to Layer 3 transparent sprite",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpriteMaskEditHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_generate_video",
 		Description: "App-only: generate a 3s 720p Gemini Omni 1.2 Flash motion video reference for an action using a cached Nano Banana 3 chroma anchor pose",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpriteGenerateVideoHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_extract_action",
 		Description: "App-only: extract a chosen number of frames from an Omni or imported motion video, pack Layer 2 chroma sheet, and cascade to Layer 3 transparent sprite",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpriteExtractActionHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_export",
 		Description: "App-only: export a Master Sprite Sheet or action sprite to native binary .aseprite, animated .gif, or PNG+JSON",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpriteExportHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_project_save",
 		Description: "App-only: save the current Sprite Studio session (character reference, actions, prompts, videos, frame counts, and master sheet) to a .spriteproj.json project file",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpriteProjectSaveHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_project_load",
 		Description: "App-only: open and hydrate a saved .spriteproj.json sprite project from disk or imported JSON text",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpriteProjectLoadHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_pack_atlas",
 		Description: "App-only: cascade all active Layer 2 chroma sheets into a single uniform-scale Layer 3 Master Atlas PNG and Aseprite JSON manifest",
-		Meta:        appOnlyMeta,
 	}, makePlaytestSpritePackAtlasHandler(playtestSvc))
 
-	mcp.AddTool(server, &mcp.Tool{
+	addAppTool(server, &mcp.Tool{
 		Name:        "playtest_pixel_process",
 		Description: "App-only: run native-pitch pixel extraction, optional Mega Drive RGB333 quantization and Bayer dithering, and Gait QC on a Sprite Studio action strip",
-		Meta:        appOnlyMeta,
 	}, makePlaytestPixelProcessHandler(playtestSvc))
 
 	return server
@@ -711,7 +638,13 @@ func handleMusicSynthesize(_ context.Context, _ *mcp.CallToolRequest, in MusicSy
 			Content: []mcp.Content{&mcp.TextContent{Text: errMsg}},
 		}, rep, nil
 	}
-	return nil, rep, nil
+	summary := fmt.Sprintf("Synthesized music %q (%.1fs, %d tracks, peak %.1f dBFS)", rep.Title, rep.DurationSec, len(rep.Tracks), rep.PeakDBFS)
+	if rep.WavPath != "" {
+		summary += fmt.Sprintf(" -> %s", rep.WavPath)
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+	}, rep, nil
 }
 
 func handleSFXSynthesize(_ context.Context, _ *mcp.CallToolRequest, in SFXSynthesizeInput) (*mcp.CallToolResult, sfx.SynthReport, error) {
@@ -734,7 +667,21 @@ func handleSFXSynthesize(_ context.Context, _ *mcp.CallToolRequest, in SFXSynthe
 			Content: []mcp.Content{&mcp.TextContent{Text: errMsg}},
 		}, rep, nil
 	}
-	return nil, rep, nil
+	var summary string
+	if len(rep.Cues) > 0 {
+		summary = fmt.Sprintf("Synthesized SFX bank %q (%d cues)", rep.Title, len(rep.Cues))
+		if strings.TrimSpace(in.OutDir) != "" {
+			summary += fmt.Sprintf(" -> %s", strings.TrimSpace(in.OutDir))
+		}
+	} else {
+		summary = fmt.Sprintf("Synthesized SFX %q (%.2fs, peak %.1f dBFS)", rep.Title, rep.DurationSec, rep.PeakDBFS)
+		if rep.WavPath != "" {
+			summary += fmt.Sprintf(" -> %s", rep.WavPath)
+		}
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+	}, rep, nil
 }
 
 func handleSpriteCompile(_ context.Context, _ *mcp.CallToolRequest, in SpriteCompileInput) (*mcp.CallToolResult, sprite.SynthReport, error) {
@@ -753,7 +700,13 @@ func handleSpriteCompile(_ context.Context, _ *mcp.CallToolRequest, in SpriteCom
 	if err != nil {
 		return nil, sprite.SynthReport{}, err
 	}
-	return nil, rep, nil
+	summary := fmt.Sprintf("Compiled sprite %q (%dx%d, %d frames, %dx%d sheet)", rep.Title, rep.Width, rep.Height, rep.TotalFrames, rep.SheetWidth, rep.SheetHeight)
+	if rep.PNGPath != "" {
+		summary += fmt.Sprintf(" -> %s", rep.PNGPath)
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+	}, rep, nil
 }
 
 func handleSpriteNormalize(_ context.Context, _ *mcp.CallToolRequest, in SpriteNormalizeInput) (*mcp.CallToolResult, SpriteNormalizeOutput, error) {
@@ -833,13 +786,20 @@ func handleSpriteNormalize(_ context.Context, _ *mcp.CallToolRequest, in SpriteN
 	if err != nil {
 		return nil, SpriteNormalizeOutput{}, err
 	}
-	return nil, SpriteNormalizeOutput{
+	out := SpriteNormalizeOutput{
 		SynthReport:     res.Report,
 		GaitQC:          res.GaitQC,
 		StabilizeResult: res.StabilizeResult,
 		Directions:      res.Directions,
 		MirroredFrom:    res.MirroredFrom,
-	}, nil
+	}
+	summary := fmt.Sprintf("Normalized sprite (%dx%d, %d frames, %dx%d sheet)", out.Width, out.Height, out.TotalFrames, out.SheetWidth, out.SheetHeight)
+	if out.PNGPath != "" {
+		summary += fmt.Sprintf(" -> %s", out.PNGPath)
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+	}, out, nil
 }
 
 func reportToolProgress(ctx context.Context, req *mcp.CallToolRequest, progress, total float64, message string) {
@@ -858,24 +818,28 @@ func reportToolProgress(ctx context.Context, req *mcp.CallToolRequest, progress,
 	})
 }
 
-func inspectEnvStatus(ctx context.Context, envPath string) playtest.EnvStatus {
+func inspectAppSettings(ctx context.Context, envPath string) playtest.AppSettingsOutput {
 	authSt := media.InspectAuthStatusWithOptions(ctx, media.AuthOptions{
 		EnvFilePath: envPath,
 	})
+	backend := strings.TrimSpace(authSt.BackendID)
+	if backend == "" {
+		backend = "none"
+	}
 	goToolchain, wasmReady := playtest.InspectGoToolchain(ctx)
-	return playtest.EnvStatus{
-		GenAIMode:       authSt.Mode,
-		GenAIBackend:    authSt.Backend,
-		GenAIBackendID:  authSt.BackendID,
-		GenAISource:     authSt.Source,
-		GenAIProject:    authSt.Project,
-		GenAILocation:   authSt.Location,
-		GenAIEnvPath:    authSt.EnvPath,
-		GenAIEnvExists:  authSt.EnvExists,
-		GenAIConfigured: authSt.Configured,
-		GenAIDetail:     authSt.Detail,
-		GoToolchain:     goToolchain,
-		WasmReady:       wasmReady,
+	return playtest.AppSettingsOutput{
+		EnvPath:   authSt.EnvPath,
+		EnvExists: authSt.EnvExists,
+		Auth: playtest.AppAuthStatus{
+			Configured: authSt.Configured,
+			Backend:    backend,
+			Source:     authSt.Source,
+			Project:    authSt.Project,
+			Location:   authSt.Location,
+			Detail:     authSt.Detail,
+		},
+		GoToolchain: goToolchain,
+		WasmReady:   wasmReady,
 	}
 }
 
@@ -918,7 +882,13 @@ func makeImageGenerateHandler(svc *playtest.Service) mcp.ToolHandlerFor[ImageGen
 			}, err
 		}
 		reportToolProgress(ctx, req, 2, 2, "Image generation complete")
-		return nil, rep, nil
+		summary := fmt.Sprintf("Generated %dx%d image (%s, %d bytes) -> %s", rep.Width, rep.Height, rep.Model, rep.BytesWritten, rep.OutPath)
+		if len(rep.OutPaths) > 1 {
+			summary = fmt.Sprintf("Generated %d images (%s, primary %dx%d) -> %s", len(rep.OutPaths), rep.Model, rep.Width, rep.Height, rep.OutPath)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+		}, rep, nil
 	}
 }
 
@@ -939,7 +909,10 @@ func makeMusicGenerateHandler(svc *playtest.Service) mcp.ToolHandlerFor[MusicGen
 			return nil, media.MusicGenerateReport{}, err
 		}
 		reportToolProgress(ctx, req, 2, 2, "Music generation complete")
-		return nil, rep, nil
+		summary := fmt.Sprintf("Generated %s music (%s, %d bytes) -> %s", rep.Format, rep.Model, rep.BytesWritten, rep.OutPath)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+		}, rep, nil
 	}
 }
 
@@ -997,6 +970,10 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 			}
 		}
 
+		if out.Workspace == "" {
+			out.NeedsWorkspace = true
+		}
+
 		summary := "Opened Game Studio Playtest UI (unbound; ask the agent to call open_playtest with this conversation's workspace path)."
 		if out.Workspace != "" {
 			if out.Git != nil && out.Git.IsWorktree {
@@ -1014,19 +991,18 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 	}
 }
 
-func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st playtest.PersistedState, workspace, pkg, reloadedAt string, forceRefreshEnv bool) PlaytestStateOutput {
-	envStatus := svc.GetEnvStatus(ctx, forceRefreshEnv)
+func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st playtest.PersistedState, workspace, pkg string, forceRefreshSettings bool) PlaytestStateOutput {
+	settings := svc.GetAppSettings(ctx, forceRefreshSettings)
 	out := PlaytestStateOutput{
-		Muted:            st.Muted,
-		DvrDurationSec:   playtest.ClampDvrDurationSec(st.DvrDurationSec),
-		Theme:            playtest.NormalizeTheme(st.Theme),
-		PreferencesPath:  svc.PreferencesFilePath(),
-		RunnerOrigin:     svc.Origin(),
+		OpenPlaytestOutput: OpenPlaytestOutput{
+			Muted:          st.Muted,
+			DvrDurationSec: playtest.ClampDvrDurationSec(st.DvrDurationSec),
+			Theme:          playtest.NormalizeTheme(st.Theme),
+			RunnerOrigin:   svc.Origin(),
+		},
 		CaptureUploadURL: svc.CaptureUploadURL(),
-		RefTemplateURL:   svc.RefTemplateURL(),
 		UploadToken:      svc.Token(),
-		EnvStatus:        envStatus,
-		ReloadedAt:       reloadedAt,
+		Settings:         settings,
 	}
 
 	if ws := strings.TrimSpace(workspace); ws != "" {
@@ -1044,20 +1020,14 @@ func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st pla
 }
 
 func makePlaytestGetStateHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestGetStateInput, PlaytestStateOutput] {
-	return func(ctx context.Context, req *mcp.CallToolRequest, in PlaytestGetStateInput) (*mcp.CallToolResult, PlaytestStateOutput, error) {
-		if !clientAdvertisesMCPUI(req) {
-			return nil, PlaytestStateOutput{}, fmt.Errorf("playtest_get_state requires an MCP Apps UI host advertising io.modelcontextprotocol/ui")
-		}
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestGetStateInput) (*mcp.CallToolResult, PlaytestStateOutput, error) {
 		st := svc.GetState()
-		return nil, buildPlaytestStateOutput(ctx, svc, st, in.Workspace, in.Pkg, "", false), nil
+		return nil, buildPlaytestStateOutput(ctx, svc, st, in.Workspace, in.Pkg, false), nil
 	}
 }
 
 func makePlaytestAwaitBindHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestAwaitBindInput, PlaytestAwaitBindOutput] {
-	return func(ctx context.Context, req *mcp.CallToolRequest, in PlaytestAwaitBindInput) (*mcp.CallToolResult, PlaytestAwaitBindOutput, error) {
-		if !clientAdvertisesMCPUI(req) {
-			return nil, PlaytestAwaitBindOutput{}, fmt.Errorf("playtest_await_bind requires an MCP Apps UI host advertising io.modelcontextprotocol/ui")
-		}
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestAwaitBindInput) (*mcp.CallToolResult, PlaytestAwaitBindOutput, error) {
 		wait := time.Duration(in.TimeoutMs) * time.Millisecond
 		res, bound, err := svc.AwaitBind(ctx, in.BindToken, wait)
 		if err != nil {
@@ -1072,18 +1042,20 @@ func makePlaytestAwaitBindHandler(svc *playtest.Service) mcp.ToolHandlerFor[Play
 		}
 		st := svc.GetState()
 		return nil, PlaytestAwaitBindOutput{
-			Bound:                   true,
-			Workspace:               info.Workspace,
-			Pkg:                     info.Pkg,
-			Packages:                info.Packages,
-			HasGoMod:                info.HasGoMod,
-			Git:                     info.Git,
-			WorkspaceSpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
-			AutoBuild:               res.AutoBuild,
-			Muted:                   st.Muted,
-			DvrDurationSec:          playtest.ClampDvrDurationSec(st.DvrDurationSec),
-			Theme:                   playtest.NormalizeTheme(st.Theme),
-			RunnerOrigin:            svc.Origin(),
+			Bound: true,
+			OpenPlaytestOutput: OpenPlaytestOutput{
+				Workspace:               info.Workspace,
+				Pkg:                     info.Pkg,
+				Packages:                info.Packages,
+				HasGoMod:                info.HasGoMod,
+				Git:                     info.Git,
+				WorkspaceSpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
+				AutoBuild:               res.AutoBuild,
+				Muted:                   st.Muted,
+				DvrDurationSec:          playtest.ClampDvrDurationSec(st.DvrDurationSec),
+				Theme:                   playtest.NormalizeTheme(st.Theme),
+				RunnerOrigin:            svc.Origin(),
+			},
 		}, nil
 	}
 }
@@ -1138,44 +1110,24 @@ func makePlaytestSetPreferencesHandler(svc *playtest.Service) mcp.ToolHandlerFor
 	}
 }
 
-func buildAppSettingsOutput(envStatus playtest.EnvStatus) AppSettingsOutput {
-	backend := strings.TrimSpace(envStatus.GenAIBackendID)
-	if backend == "" {
-		backend = "none"
-	}
-	return AppSettingsOutput{
-		EnvPath:   envStatus.GenAIEnvPath,
-		EnvExists: envStatus.GenAIEnvExists,
-		Auth: AppAuthStatus{
-			Configured: envStatus.GenAIConfigured,
-			Backend:    backend,
-			Source:     envStatus.GenAISource,
-			Project:    envStatus.GenAIProject,
-			Location:   envStatus.GenAILocation,
-			Detail:     envStatus.GenAIDetail,
-		},
-		GoToolchain: envStatus.GoToolchain,
-		WasmReady:   envStatus.WasmReady,
+func makeAppGetSettingsHandler(svc *playtest.Service) mcp.ToolHandlerFor[AppGetSettingsInput, playtest.AppSettingsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, _ AppGetSettingsInput) (*mcp.CallToolResult, playtest.AppSettingsOutput, error) {
+		if envPath := svc.EnvFilePath(); envPath != "" {
+			if info, err := os.Stat(envPath); err == nil && !info.IsDir() {
+				if err := media.ReloadDotEnv(envPath); err != nil {
+					return nil, playtest.AppSettingsOutput{}, fmt.Errorf("reload credentials: %s", media.RedactSecrets(err.Error()))
+				}
+			}
+		}
+		return nil, svc.GetAppSettings(ctx, true), nil
 	}
 }
 
-func makeAppGetSettingsHandler(svc *playtest.Service) mcp.ToolHandlerFor[AppGetSettingsInput, AppSettingsOutput] {
-	return func(ctx context.Context, req *mcp.CallToolRequest, _ AppGetSettingsInput) (*mcp.CallToolResult, AppSettingsOutput, error) {
-		if !clientAdvertisesMCPUI(req) {
-			return nil, AppSettingsOutput{}, fmt.Errorf("app_get_settings requires an MCP Apps UI host advertising io.modelcontextprotocol/ui")
-		}
-		return nil, buildAppSettingsOutput(svc.GetEnvStatus(ctx, false)), nil
-	}
-}
-
-func makeAppConfigureEnterpriseAuthHandler(svc *playtest.Service) mcp.ToolHandlerFor[AppConfigureEnterpriseAuthInput, AppSettingsOutput] {
-	return func(ctx context.Context, req *mcp.CallToolRequest, in AppConfigureEnterpriseAuthInput) (*mcp.CallToolResult, AppSettingsOutput, error) {
-		if !clientAdvertisesMCPUI(req) {
-			return nil, AppSettingsOutput{}, fmt.Errorf("app_configure_enterprise_auth requires an MCP Apps UI host advertising io.modelcontextprotocol/ui")
-		}
+func makeAppConfigureEnterpriseAuthHandler(svc *playtest.Service) mcp.ToolHandlerFor[AppConfigureEnterpriseAuthInput, playtest.AppSettingsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in AppConfigureEnterpriseAuthInput) (*mcp.CallToolResult, playtest.AppSettingsOutput, error) {
 		project := strings.TrimSpace(in.Project)
 		if project == "" {
-			return nil, AppSettingsOutput{}, fmt.Errorf("Google Cloud Project ID is required")
+			return nil, playtest.AppSettingsOutput{}, fmt.Errorf("Google Cloud Project ID is required")
 		}
 		location := strings.TrimSpace(in.Location)
 		if location == "" {
@@ -1183,49 +1135,43 @@ func makeAppConfigureEnterpriseAuthHandler(svc *playtest.Service) mcp.ToolHandle
 		}
 		envPath := svc.EnvFilePath()
 		if err := media.WriteEnterpriseEnv(envPath, project, location); err != nil {
-			return nil, AppSettingsOutput{}, err
+			return nil, playtest.AppSettingsOutput{}, err
 		}
 		if err := media.ReloadDotEnv(envPath); err != nil {
-			return nil, AppSettingsOutput{}, fmt.Errorf("reload credentials: %s", media.RedactSecrets(err.Error()))
+			return nil, playtest.AppSettingsOutput{}, fmt.Errorf("reload credentials: %s", media.RedactSecrets(err.Error()))
 		}
-		return nil, buildAppSettingsOutput(svc.GetEnvStatus(ctx, true)), nil
+		return nil, svc.GetAppSettings(ctx, true), nil
 	}
 }
 
-func makeAppRefreshAuthHandler(svc *playtest.Service, probe func(ctx context.Context, opts media.AuthOptions) error) mcp.ToolHandlerFor[AppRefreshAuthInput, AppSettingsOutput] {
-	return func(ctx context.Context, req *mcp.CallToolRequest, in AppRefreshAuthInput) (*mcp.CallToolResult, AppSettingsOutput, error) {
-		if !clientAdvertisesMCPUI(req) {
-			return nil, AppSettingsOutput{}, fmt.Errorf("app_refresh_auth requires an MCP Apps UI host advertising io.modelcontextprotocol/ui")
-		}
+func makeAppRefreshAuthHandler(svc *playtest.Service, probe func(ctx context.Context, opts media.AuthOptions) error) mcp.ToolHandlerFor[AppRefreshAuthInput, playtest.AppSettingsOutput] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in AppRefreshAuthInput) (*mcp.CallToolResult, playtest.AppSettingsOutput, error) {
 		envPath := svc.EnvFilePath()
 		info, statErr := os.Stat(envPath)
 		if statErr != nil {
 			if errors.Is(statErr, os.ErrNotExist) {
-				return nil, AppSettingsOutput{}, fmt.Errorf("credentials file %q does not exist yet; save your settings or create the file first", envPath)
+				return nil, playtest.AppSettingsOutput{}, fmt.Errorf("credentials file %q does not exist yet; save your settings or create the file first", envPath)
 			}
-			return nil, AppSettingsOutput{}, fmt.Errorf("inspect credentials file %q: %w", envPath, statErr)
+			return nil, playtest.AppSettingsOutput{}, fmt.Errorf("inspect credentials file %q: %w", envPath, statErr)
 		}
 		if info.IsDir() {
-			return nil, AppSettingsOutput{}, fmt.Errorf("credentials path %q is a directory", envPath)
+			return nil, playtest.AppSettingsOutput{}, fmt.Errorf("credentials path %q is a directory", envPath)
 		}
 
 		if err := media.ReloadDotEnv(envPath); err != nil {
-			return nil, AppSettingsOutput{}, fmt.Errorf("reload credentials: %s", media.RedactSecrets(err.Error()))
+			return nil, playtest.AppSettingsOutput{}, fmt.Errorf("reload credentials: %s", media.RedactSecrets(err.Error()))
 		}
-		if _, err := svc.ReloadState(); err != nil {
-			return nil, AppSettingsOutput{}, err
-		}
-		out := buildAppSettingsOutput(svc.GetEnvStatus(ctx, true))
+		out := svc.GetAppSettings(ctx, true)
 
 		if expected := strings.TrimSpace(in.ExpectedBackend); expected != "" && out.Auth.Backend != expected {
-			return nil, AppSettingsOutput{}, fmt.Errorf("expected backend %q, but loaded %q", expected, out.Auth.Backend)
+			return nil, playtest.AppSettingsOutput{}, fmt.Errorf("expected backend %q, but loaded %q", expected, out.Auth.Backend)
 		}
 		if !out.Auth.Configured {
 			detail := media.RedactSecrets(strings.TrimSpace(out.Auth.Detail))
 			if detail == "" {
 				detail = "AI credentials are not configured"
 			}
-			return nil, AppSettingsOutput{}, errors.New(detail)
+			return nil, playtest.AppSettingsOutput{}, errors.New(detail)
 		}
 
 		probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -1234,19 +1180,9 @@ func makeAppRefreshAuthHandler(svc *playtest.Service, probe func(ctx context.Con
 			EnvFilePath: envPath,
 			Enterprise:  out.Auth.Backend == "gemini_enterprise",
 		}); err != nil {
-			return nil, AppSettingsOutput{}, fmt.Errorf("AI credential test failed: %s", media.RedactSecrets(err.Error()))
+			return nil, playtest.AppSettingsOutput{}, fmt.Errorf("AI credential test failed: %s", media.RedactSecrets(err.Error()))
 		}
 		return nil, out, nil
-	}
-}
-
-func makePlaytestSpriteLoadHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteLoadInput, playtest.SpriteSheetData] {
-	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestSpriteLoadInput) (*mcp.CallToolResult, playtest.SpriteSheetData, error) {
-		res, err := svc.LoadSpriteSheet(in.Path)
-		if err != nil {
-			return nil, playtest.SpriteSheetData{}, err
-		}
-		return nil, res, nil
 	}
 }
 
@@ -1265,25 +1201,6 @@ func stylePromptCue(style string) (cue string, frameSize int, isPixel bool) {
 	return "Hand-drawn 2D HD arcade game art with clean linework, vibrant cel-shading, and crisp readable silhouette", 256, false
 }
 
-func actionMotionGuidance(action string, frames int) (string, int) {
-	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "idle":
-		return fmt.Sprintf("a smooth %d-frame looping side-view idle breathing cycle (Frame 1: relaxed neutral stance; Frame 2: gentle inhale with slight torso lift; Frame 3: peak breath with subtle cloth/hair sway; Frame 4: smooth exhale returning toward Frame 1)", frames), 140
-	case "run", "walk":
-		return fmt.Sprintf("a smooth %d-frame looping side-view running cycle progressing sequentially in motion order (Frame 1: right-foot forward contact; Frame 2: low squash passing stride; Frame 3: explosive push-off airborne extension; Frame 4: opposite-foot forward contact; Frame 5: opposite low passing stride; Frame 6: opposite push-off returning seamlessly to Frame 1)", frames), 90
-	case "jump":
-		return fmt.Sprintf("a continuous %d-frame side-view jump sequence (Frame 1: anticipation crouch; Frame 2: upward launch with body stretched; Frame 3: mid-air apex tuck; Frame 4: braced landing pose), keeping the character's lowest point aligned near the bottom of each cell", frames), 110
-	case "attack":
-		return fmt.Sprintf("a continuous %d-frame side-view combat attack arc (Frame 1: windup anticipation; Frame 2: forward lunge; Frame 3: peak strike extension; Frame 4: follow-through arc; Frame 5: crisp recovery back to guard stance)", frames), 80
-	case "hit", "hurt":
-		return fmt.Sprintf("a crisp %d-frame side-view hit-recoil sequence (Frame 1: impact flinch leaning back; Frame 2: peak stagger recoil; Frame 3: steady recovery stance)", frames), 95
-	case "death":
-		return fmt.Sprintf("a continuous %d-frame side-view defeat sequence (Frame 1: stagger backward; Frame 2: knees buckling; Frame 3: falling sideways; Frame 4: hitting the ground; Frame 5: resting flat on the bottom baseline)", frames), 120
-	default:
-		return fmt.Sprintf("a continuous %d-frame sequential side-view %s animation cycle progressing smoothly from pose 1 to pose %d", frames, strings.TrimSpace(action), frames), 100
-	}
-}
-
 func chromaKeyLabel(hex string) string {
 	switch strings.ToUpper(strings.TrimSpace(hex)) {
 	case "#00FF00":
@@ -1295,7 +1212,7 @@ func chromaKeyLabel(hex string) string {
 	}
 }
 
-func cascadeChromaToTransparent(svc *playtest.Service, chromaPngPath, outPngPath, outJsonPath, actionSlug, chromaKey string, cols, rows, frameSize, durationMs int, isPixel bool) (playtest.SpriteSheetData, error) {
+func cascadeChromaToTransparent(svc *playtest.Service, ws, chromaPngPath, outPngPath, outJsonPath, actionSlug, chromaKey string, cols, rows, frameSize, durationMs int, isPixel bool) (playtest.SpriteSheetData, error) {
 	if durationMs <= 0 {
 		durationMs = 100
 	}
@@ -1327,7 +1244,7 @@ func cascadeChromaToTransparent(svc *playtest.Service, chromaPngPath, outPngPath
 	if err != nil {
 		return playtest.SpriteSheetData{}, fmt.Errorf("cascade chroma sheet %q to transparent sprite: %w", chromaPngPath, err)
 	}
-	return svc.LoadSpriteSheet(outPngPath)
+	return svc.LoadSpriteSheet(ws, outPngPath)
 }
 
 func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteGenerateRefInput, PlaytestSpriteGenerateRefOutput] {
@@ -1359,7 +1276,7 @@ func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandler
 		inputImages := []string{tplPath}
 		var fullPrompt string
 		if srcImg != "" {
-			safeSrc, srcErr := pathjail.ValidatePath(srcImg, "")
+			safeSrc, srcErr := confineWorkspacePath(svc, ws, srcImg)
 			if srcErr != nil {
 				return nil, PlaytestSpriteGenerateRefOutput{}, fmt.Errorf("sourceImagePath %q: %w", srcImg, srcErr)
 			}
@@ -1401,7 +1318,7 @@ func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandler
 		return nil, PlaytestSpriteGenerateRefOutput{
 			CharacterName: charSlug,
 			RefPath:       rep.OutPath,
-			ImageURL:      svc.SpriteImageURL(rep.OutPath),
+			ImageURL:      svc.SpriteImageURL(ws, rep.OutPath),
 			Width:         rep.Width,
 			Height:        rep.Height,
 		}, nil
@@ -1410,13 +1327,35 @@ func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandler
 
 func makePlaytestSpriteMaskEditHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteMaskEditInput, PlaytestSpriteGenerateActionOutput] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestSpriteMaskEditInput) (*mcp.CallToolResult, PlaytestSpriteGenerateActionOutput, error) {
+		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		if err != nil {
+			return nil, PlaytestSpriteGenerateActionOutput{}, err
+		}
 		prompt := strings.TrimSpace(in.Prompt)
 		if prompt == "" {
 			return nil, PlaytestSpriteGenerateActionOutput{}, fmt.Errorf("describe what to fix inside the painted area")
 		}
-		safeChroma, err := pathjail.ValidatePath(strings.TrimSpace(in.ChromaPngPath), "")
+		safeChroma, err := pathjail.ValidateSubpath(ws, strings.TrimSpace(in.ChromaPngPath), svc.DataDir())
 		if err != nil {
-			return nil, PlaytestSpriteGenerateActionOutput{}, err
+			return nil, PlaytestSpriteGenerateActionOutput{}, fmt.Errorf("chromaPngPath %q: %w", in.ChromaPngPath, err)
+		}
+		var refInputs []string
+		if ref := strings.TrimSpace(in.RefPath); ref != "" {
+			safeRef, refErr := pathjail.ValidateSubpath(ws, ref, svc.DataDir())
+			if refErr != nil {
+				return nil, PlaytestSpriteGenerateActionOutput{}, fmt.Errorf("refPath %q: %w", ref, refErr)
+			}
+			refInputs = []string{safeRef}
+		}
+		actionSlug := playtest.SanitizeCharacterSlug(in.Action, "idle")
+		outPng := strings.TrimSpace(in.OutPngPath)
+		if outPng == "" {
+			charSlug := playtest.SanitizeCharacterSlug(in.CharacterName, "hero")
+			outPng = filepath.Join(ws, "assets", "raw", charSlug, fmt.Sprintf("%s.png", actionSlug))
+		}
+		safeOutPng, err := pathjail.ValidateSubpath(ws, outPng, svc.DataDir())
+		if err != nil {
+			return nil, PlaytestSpriteGenerateActionOutput{}, fmt.Errorf("outPngPath %q: %w", outPng, err)
 		}
 		cols := max(1, in.Cols)
 		rows := max(1, in.Rows)
@@ -1436,11 +1375,6 @@ func makePlaytestSpriteMaskEditHandler(svc *playtest.Service) mcp.ToolHandlerFor
 		chromaKey := strings.ToUpper(strings.TrimSpace(in.ChromaKey))
 		if chromaKey == "" {
 			chromaKey = playtest.DetectChromaKeyForFile(safeChroma)
-		}
-
-		var refInputs []string
-		if ref := strings.TrimSpace(in.RefPath); ref != "" {
-			refInputs = []string{ref}
 		}
 
 		bgDesc := "the flat solid background color"
@@ -1479,28 +1413,14 @@ func makePlaytestSpriteMaskEditHandler(svc *playtest.Service) mcp.ToolHandlerFor
 		}
 
 		// Cascade updated Layer 2 chroma sheet -> Layer 3 transparent animated sprite!
-		actionSlug := playtest.SanitizeCharacterSlug(in.Action, "idle")
-		outPng := strings.TrimSpace(in.OutPngPath)
-		if outPng == "" {
-			ws, wsErr := resolveActiveWorkspaceDir(svc, in.Workspace)
-			if wsErr == nil {
-				charSlug := playtest.SanitizeCharacterSlug(in.CharacterName, "hero")
-				outPng = filepath.Join(ws, "assets", "raw", charSlug, fmt.Sprintf("%s.png", actionSlug))
-			} else {
-				outPng = strings.TrimSuffix(safeChroma, "_chroma.png") + ".png"
-				if outPng == safeChroma {
-					outPng = strings.TrimSuffix(safeChroma, filepath.Ext(safeChroma)) + "_sprite.png"
-				}
-			}
-		}
-		outJson := strings.TrimSuffix(outPng, filepath.Ext(outPng)) + ".json"
+		outJson := strings.TrimSuffix(safeOutPng, filepath.Ext(safeOutPng)) + ".json"
 		_, frameSize, isPixel := stylePromptCue(in.Style)
 		dur := in.DurationMs
 		if dur <= 0 {
-			_, dur = actionMotionGuidance(actionSlug, cols*rows)
+			dur = defaultDurationMsForAction(actionSlug, false)
 		}
 
-		loaded, err := cascadeChromaToTransparent(svc, safeChroma, outPng, outJson, actionSlug, chromaKey, cols, rows, frameSize, dur, isPixel)
+		loaded, err := cascadeChromaToTransparent(svc, ws, safeChroma, safeOutPng, outJson, actionSlug, chromaKey, cols, rows, frameSize, dur, isPixel)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, err
 		}
@@ -1512,7 +1432,7 @@ func makePlaytestSpriteMaskEditHandler(svc *playtest.Service) mcp.ToolHandlerFor
 		return nil, PlaytestSpriteGenerateActionOutput{
 			Action:         actionSlug,
 			ChromaPngPath:  safeChroma,
-			ChromaImageURL: svc.SpriteImageURL(safeChroma),
+			ChromaImageURL: svc.SpriteImageURL(ws, safeChroma),
 			ChromaKey:      chromaKey,
 			Cols:           cols,
 			Rows:           rows,
@@ -1550,7 +1470,10 @@ func makePlaytestSpritePackAtlasHandler(svc *playtest.Service) mcp.ToolHandlerFo
 		for i, act := range in.Actions {
 			cols := max(1, act.Cols)
 			rows := max(1, act.Rows)
-			srcPath := strings.TrimSpace(act.Path)
+			srcPath, pathErr := pathjail.ValidateSubpath(ws, strings.TrimSpace(act.Path), svc.DataDir())
+			if pathErr != nil {
+				return nil, PlaytestSpritePackAtlasOutput{}, fmt.Errorf("action %d path %q: %w", i, act.Path, pathErr)
+			}
 			if chromaKey == "" {
 				if k := strings.ToUpper(strings.TrimSpace(act.ChromaKey)); k != "" {
 					chromaKey = k
@@ -1610,7 +1533,7 @@ func makePlaytestSpritePackAtlasHandler(svc *playtest.Service) mcp.ToolHandlerFo
 			return nil, PlaytestSpritePackAtlasOutput{}, err
 		}
 
-		loaded, err := svc.LoadSpriteSheet(atlasPng)
+		loaded, err := svc.LoadSpriteSheet(ws, atlasPng)
 		if err != nil {
 			return nil, PlaytestSpritePackAtlasOutput{}, err
 		}
@@ -1655,35 +1578,35 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 		if strings.TrimSpace(in.FilePath) == "" {
 			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("filePath is required for playtest_pixel_process")
 		}
-		var baseDir string
-		if strings.TrimSpace(in.Workspace) != "" {
-			ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
-			if err != nil {
-				return nil, PlaytestPixelProcessOutput{}, err
-			}
-			baseDir = ws
+		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		if err != nil {
+			return nil, PlaytestPixelProcessOutput{}, err
 		}
 
-		safeIn, err := pathjail.ValidatePath(in.FilePath, baseDir)
+		safeIn, err := confineWorkspacePath(svc, ws, in.FilePath)
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("invalid filePath: %w", err)
 		}
 
 		outPng := strings.TrimSpace(in.OutPngPath)
 		if outPng == "" {
-			if baseDir != "" {
-				charSlug := playtest.SanitizeCharacterSlug(in.CharacterName, "hero")
-				actionSlug := playtest.SanitizeCharacterSlug(in.Action, "idle")
-				outPng = filepath.Join(baseDir, "assets", "raw", charSlug, fmt.Sprintf("%s.png", actionSlug))
-			} else {
-				ext := filepath.Ext(safeIn)
-				outPng = strings.TrimSuffix(safeIn, ext) + "_pixel.png"
-			}
+			charSlug := playtest.SanitizeCharacterSlug(in.CharacterName, "hero")
+			actionSlug := playtest.SanitizeCharacterSlug(in.Action, "idle")
+			outPng = filepath.Join(ws, "assets", "raw", charSlug, fmt.Sprintf("%s.png", actionSlug))
 		}
+		safeOutPng, err := confineWorkspacePath(svc, ws, outPng)
+		if err != nil {
+			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("invalid outPngPath: %w", err)
+		}
+
 		outJson := strings.TrimSpace(in.OutJsonPath)
 		if outJson == "" {
-			ext := filepath.Ext(outPng)
-			outJson = strings.TrimSuffix(outPng, ext) + ".json"
+			ext := filepath.Ext(safeOutPng)
+			outJson = strings.TrimSuffix(safeOutPng, ext) + ".json"
+		}
+		safeOutJson, err := confineWorkspacePath(svc, ws, outJson)
+		if err != nil {
+			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("invalid outJsonPath: %w", err)
 		}
 
 		slotCols := in.SlotCols
@@ -1698,7 +1621,7 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 		extractFlag := in.TargetCellW > 0 || in.TargetCellH > 0 || slotCols > 1 || slotRows > 1
 		_, pxOut, err := baseHandler(ctx, req, PixelProcessInput{
 			FilePath:        safeIn,
-			BaseDir:         baseDir,
+			BaseDir:         ws,
 			Extract:         &extractFlag,
 			SlotCols:        slotCols,
 			SlotRows:        slotRows,
@@ -1709,8 +1632,8 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 			Dither:          in.Dither,
 			MaxColors:       in.MaxColors,
 			FrameDurationMs: in.DurationMs,
-			OutPngPath:      outPng,
-			OutJsonPath:     outJson,
+			OutPngPath:      safeOutPng,
+			OutJsonPath:     safeOutJson,
 		})
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, err
@@ -1756,7 +1679,7 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 			}
 		}
 
-		loaded, err := svc.LoadSpriteSheet(pxOut.OutPngPath)
+		loaded, err := svc.LoadSpriteSheet(ws, pxOut.OutPngPath)
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, err
 		}

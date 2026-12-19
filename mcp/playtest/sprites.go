@@ -115,11 +115,13 @@ type asepriteManifest struct {
 }
 
 // SpriteImageURL returns the token-free loopback HTTP GET URL for loading a sprite image or video via X-Playtest-Token.
-func (s *Service) SpriteImageURL(pngPath string) string {
-	if s.origin == "" || strings.TrimSpace(pngPath) == "" {
+func (s *Service) SpriteImageURL(workspace, assetPath string) string {
+	ws := strings.TrimSpace(workspace)
+	ap := strings.TrimSpace(assetPath)
+	if s.origin == "" || ws == "" || ap == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s/playtest/sprite-image?path=%s", s.origin, url.QueryEscape(pngPath))
+	return fmt.Sprintf("%s/playtest/sprite-image?workspace=%s&path=%s", s.origin, url.QueryEscape(ws), url.QueryEscape(ap))
 }
 
 // RefTemplateURL returns the loopback HTTP GET URL for the built-in 1920x1080 Character Reference Template PNG.
@@ -243,8 +245,30 @@ func normalizeTagDirection(dir string) string {
 }
 
 // LoadSpriteSheet reads a PNG sprite sheet and its Aseprite JSON manifest (or infers a default grid).
-func (s *Service) LoadSpriteSheet(rawPath string) (SpriteSheetData, error) {
-	safePath, err := pathjail.ValidatePath(rawPath, "")
+// When workspace is non-empty, asset paths are strictly confined inside workspace or Service.DataDir().
+func (s *Service) LoadSpriteSheet(workspace, rawPath string) (SpriteSheetData, error) {
+	ws := strings.TrimSpace(workspace)
+	validateAsset := func(p, base string) (string, error) {
+		trimmed := strings.TrimSpace(p)
+		if ws != "" {
+			target := trimmed
+			if !filepath.IsAbs(target) &&
+				!strings.HasPrefix(target, "file://") &&
+				target != "~" &&
+				!strings.HasPrefix(target, "~/") &&
+				!strings.HasPrefix(target, "~\\") {
+				if base != "" {
+					target = filepath.Join(base, filepath.FromSlash(target))
+				} else {
+					target = filepath.Join(ws, filepath.FromSlash(target))
+				}
+			}
+			return pathjail.ValidateSubpathAny(target, ws, s.dataDir)
+		}
+		return pathjail.ValidatePath(trimmed, base, s.dataDir)
+	}
+
+	safePath, err := validateAsset(rawPath, "")
 	if err != nil {
 		return SpriteSheetData{}, err
 	}
@@ -266,7 +290,7 @@ func (s *Service) LoadSpriteSheet(rawPath string) (SpriteSheetData, error) {
 		} else {
 			pngPath = strings.TrimSuffix(jsonPath, filepath.Ext(jsonPath)) + ".png"
 		}
-		pngPath, err = pathjail.ValidatePath(pngPath, filepath.Dir(jsonPath))
+		pngPath, err = validateAsset(pngPath, filepath.Dir(jsonPath))
 		if err != nil {
 			return SpriteSheetData{}, err
 		}
@@ -339,7 +363,7 @@ func (s *Service) LoadSpriteSheet(rawPath string) (SpriteSheetData, error) {
 		PngPath:     pngPath,
 		JsonPath:    jsonPath,
 		HasJson:     hasJson,
-		ImageURL:    s.SpriteImageURL(pngPath),
+		ImageURL:    s.SpriteImageURL(ws, pngPath),
 		SheetWidth:  w,
 		SheetHeight: h,
 		FrameWidth:  frameW,

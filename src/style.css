@@ -2128,7 +2128,8 @@ dialog.studio-dialog::backdrop {
 
 .settings-tabs-bar {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   gap: 4px;
   padding: 6px 14px 0;
   border-bottom: 1px solid var(--ui-outline-subtle);

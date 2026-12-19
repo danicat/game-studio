@@ -29,7 +29,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/danicat/game-studio/mcp/media"
 	"github.com/danicat/game-studio/mcp/pixel"
@@ -111,6 +113,19 @@ func callToolErrorText(t *testing.T, res *mcp.CallToolResult) string {
 	return strings.Join(parts, "\n")
 }
 
+func assertHasTextContent(t *testing.T, toolName string, res *mcp.CallToolResult) {
+	t.Helper()
+	if res == nil || len(res.Content) == 0 {
+		t.Fatalf("%s returned empty Content; expected concise plain-text summary", toolName)
+	}
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok && strings.TrimSpace(tc.Text) != "" {
+			return
+		}
+	}
+	t.Fatalf("%s Content missing non-empty TextContent: %+v", toolName, res.Content)
+}
+
 func makeMinimalPNG(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -160,10 +175,6 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"app_get_settings",
 		"app_configure_enterprise_auth",
 		"app_refresh_auth",
-		"playtest_fs_pick_file",
-		"playtest_fs_save_file",
-		"playtest_resolve_workspace",
-		"playtest_sprite_load",
 		"playtest_sprite_generate_ref",
 		"playtest_sprite_generate_video",
 		"playtest_sprite_extract_action",
@@ -173,6 +184,11 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"playtest_sprite_project_save",
 		"playtest_sprite_project_load",
 		"playtest_pixel_process",
+	}
+	for _, removed := range []string{"playtest_resolve_workspace", "playtest_sprite_load"} {
+		if _, exists := byName[removed]; exists {
+			t.Fatalf("removed tool %q must not be registered", removed)
+		}
 	}
 	wantTools := append(append([]string{}, modelOnlyTools...), "open_playtest")
 	wantTools = append(wantTools, appOnlyTools...)
@@ -270,6 +286,7 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 	if sfxReport["passed"] != true {
 		t.Fatalf("expected laser_arcade.sfx to pass, got %+v", sfxReport)
 	}
+	assertHasTextContent(t, "sfx_synthesize", sfxRes)
 
 	badSfxRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "sfx_synthesize",
@@ -319,6 +336,7 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	if musicReport["passed"] != true {
 		t.Fatalf("expected music_synthesize to pass, got %+v", musicReport)
 	}
+	assertHasTextContent(t, "music_synthesize", musicRes)
 
 	valRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "music_synthesize",
@@ -355,6 +373,7 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	if compReport["passed"] != true {
 		t.Fatalf("expected sprite_compile to pass, got %+v", compReport)
 	}
+	assertHasTextContent(t, "sprite_compile", compRes)
 
 	// 7. sprite_normalize
 	normPng := filepath.Join(tmpDir, "normalized.png")
@@ -377,6 +396,7 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	if normReport["totalFrames"] != float64(32) {
 		t.Fatalf("expected 32 frames from black_cat_anime.png, got %v", normReport["totalFrames"])
 	}
+	assertHasTextContent(t, "sprite_normalize", normRes)
 
 	// 6. image_generate & music_generate fail-fast validation and auth errors
 	for _, key := range []string{
@@ -559,6 +579,7 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	if imgReport["width"] != float64(8) || imgReport["height"] != float64(6) {
 		t.Fatalf("unexpected image dimensions in report: %+v", imgReport)
 	}
+	assertHasTextContent(t, "image_generate", imgCallRes)
 	sourcesSlice, ok := imgReport["groundingSources"].([]any)
 	if !ok || len(sourcesSlice) != 0 {
 		t.Fatalf("expected non-nil empty groundingSources array, got %#v", imgReport["groundingSources"])
@@ -579,6 +600,7 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	if musReport["format"] != "mp3" || musReport["bytesWritten"] != float64(len(mp3Data)) {
 		t.Fatalf("unexpected music report: %+v", musReport)
 	}
+	assertHasTextContent(t, "music_generate", musCallRes)
 }
 
 func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
@@ -666,18 +688,18 @@ func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
 		t.Fatalf("open_playtest structuredContent must never leak loopback token or upload URL: %s", string(rawOpenJSON))
 	}
 	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
-	if openOut.RunnerOrigin != svc.Origin() || openOut.Workspace != "" || openOut.Pkg != "" {
-		t.Fatalf("expected unbound open_playtest({}) output, got: %+v", openOut)
+	if openOut.RunnerOrigin != svc.Origin() || openOut.Workspace != "" || openOut.Pkg != "" || !openOut.NeedsWorkspace {
+		t.Fatalf("expected unbound open_playtest({}) output with needsWorkspace=true, got: %+v", openOut)
 	}
 
-	// Verify app-only playtest_get_state delivers token-free upload URL, UploadToken, Theme, and read-only EnvStatus
+	// Verify app-only playtest_get_state delivers token-free upload URL, UploadToken, Theme, and read-only Settings
 	// resolved via media.InspectAuthStatus without leaking secret API keys.
 	t.Setenv("GEMINI_API_KEY", "AIzaSy-SUPER-SECRET-TEST-KEY-99999")
 	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "")
 	t.Setenv("GOOGLE_GENAI_USE_VERTEXAI", "")
 	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
 	t.Setenv("GCP_PROJECT", "")
-	svc.RefreshEnvStatus(ctx)
+	svc.RefreshAppSettings(ctx)
 	stateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "playtest_get_state",
 		Arguments: map[string]any{},
@@ -691,11 +713,11 @@ func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
 		strings.Contains(stateOut.CaptureUploadURL, "token=") ||
 		stateOut.UploadToken != svc.Token() ||
 		stateOut.Theme != playtest.DefaultTheme ||
-		!stateOut.EnvStatus.GenAIConfigured ||
-		stateOut.EnvStatus.GenAIMode != "Gemini API key" ||
-		strings.Contains(stateOut.EnvStatus.GenAIDetail, "SUPER-SECRET") ||
-		strings.Contains(stateOut.EnvStatus.GenAIDetail, "AIzaSy") ||
-		stateOut.EnvStatus.GoToolchain == "" {
+		!stateOut.Settings.Auth.Configured ||
+		stateOut.Settings.Auth.Backend != "gemini_api" ||
+		strings.Contains(stateOut.Settings.Auth.Detail, "SUPER-SECRET") ||
+		strings.Contains(stateOut.Settings.Auth.Detail, "AIzaSy") ||
+		stateOut.Settings.GoToolchain == "" {
 		t.Fatalf("unexpected playtest_get_state({}) output: %+v", stateOut)
 	}
 
@@ -773,8 +795,8 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		t.Fatalf("open_playtest(workspace) failed: %v", err)
 	}
 	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
-	if openOut.Workspace != gameWS || openOut.Pkg != "./examples/demo" || !openOut.HasGoMod {
-		t.Fatalf("expected open_playtest(workspace) to discover ./examples/demo, got %+v", openOut)
+	if openOut.Workspace != gameWS || openOut.Pkg != "./examples/demo" || !openOut.HasGoMod || openOut.NeedsWorkspace {
+		t.Fatalf("expected open_playtest(workspace) to discover ./examples/demo with needsWorkspace=false, got %+v", openOut)
 	}
 
 	// 1b. Explicit missing pkg must fail fast rather than silently falling back.
@@ -798,11 +820,11 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		t.Fatalf("open_playtest({}) failed: %v", err)
 	}
 	emptyOut := decodeStructured[OpenPlaytestOutput](t, emptyRes)
-	if emptyOut.Workspace != "" {
-		t.Fatalf("expected open_playtest({}) to stay strictly unbound (no global workspace leak), got %q", emptyOut.Workspace)
+	if emptyOut.Workspace != "" || !emptyOut.NeedsWorkspace {
+		t.Fatalf("expected open_playtest({}) to stay strictly unbound with needsWorkspace=true, got %+v", emptyOut)
 	}
 
-	// 3. CLI clients that do not advertise io.modelcontextprotocol/ui MUST be denied playtest_get_state, playtest_await_bind, and all three app_* auth tools.
+	// 3. CLI clients that do not advertise io.modelcontextprotocol/ui MUST be denied EVERY app-only tool.
 	cliSession, _ := connectInMemoryMCPWithCaps(t, false)
 	for _, tc := range []struct {
 		name string
@@ -810,9 +832,20 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 	}{
 		{name: "playtest_get_state", args: map[string]any{}},
 		{name: "playtest_await_bind", args: map[string]any{"bind_token": "tok-cli-denied-1234"}},
+		{name: "playtest_build", args: map[string]any{"workspace": gameWS, "pkg": "./examples/demo"}},
+		{name: "playtest_set_preferences", args: map[string]any{"theme": "dark"}},
 		{name: "app_get_settings", args: map[string]any{}},
 		{name: "app_configure_enterprise_auth", args: map[string]any{"project": "cli-denied-proj"}},
 		{name: "app_refresh_auth", args: map[string]any{}},
+		{name: "playtest_sprite_generate_ref", args: map[string]any{"workspace": gameWS, "characterName": "hero", "prompt": "cat"}},
+		{name: "playtest_sprite_mask_edit", args: map[string]any{"workspace": gameWS, "chromaPngPath": filepath.Join(gameWS, "c.png"), "cols": 1, "rows": 1, "frameIndex": 0, "maskPngBase64": "x", "prompt": "fix"}},
+		{name: "playtest_sprite_generate_video", args: map[string]any{"workspace": gameWS, "characterName": "hero", "refPath": filepath.Join(gameWS, "r.png"), "action": "idle"}},
+		{name: "playtest_sprite_extract_action", args: map[string]any{"workspace": gameWS, "characterName": "hero", "action": "idle", "videoPath": filepath.Join(gameWS, "v.mp4")}},
+		{name: "playtest_sprite_export", args: map[string]any{"workspace": gameWS, "characterName": "hero", "spritePngPath": filepath.Join(gameWS, "s.png"), "format": "aseprite"}},
+		{name: "playtest_sprite_project_save", args: map[string]any{"workspace": gameWS, "characterName": "hero", "actions": []map[string]any{{"name": "idle", "framesCount": 4, "fps": 8}}}},
+		{name: "playtest_sprite_project_load", args: map[string]any{"workspace": gameWS, "projectPath": filepath.Join(gameWS, "hero.spriteproj.json")}},
+		{name: "playtest_sprite_pack_atlas", args: map[string]any{"workspace": gameWS, "characterName": "hero", "actions": []map[string]any{{"path": filepath.Join(gameWS, "c.png"), "cols": 1, "tag": "idle"}}}},
+		{name: "playtest_pixel_process", args: map[string]any{"workspace": gameWS, "filePath": filepath.Join(gameWS, "s.png")}},
 	} {
 		res, callErr := cliSession.CallTool(ctx, &mcp.CallToolParams{
 			Name:      tc.name,
@@ -964,7 +997,10 @@ func TestPlaytestBuildEmitsProgressNotifications(t *testing.T) {
 
 	var progressEvents []*mcp.ProgressNotificationParams
 	server := NewServer(svc)
+	progressCaps := &mcp.ClientCapabilities{}
+	progressCaps.AddExtension("io.modelcontextprotocol/ui", map[string]any{})
 	client := mcp.NewClient(&mcp.Implementation{Name: "progress-client", Version: "0.1.0"}, &mcp.ClientOptions{
+		Capabilities: progressCaps,
 		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
 			if req != nil && req.Params != nil {
 				progressEvents = append(progressEvents, req.Params)
@@ -1057,7 +1093,7 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("app_get_settings failed: %v", err)
 	}
-	initSettings := decodeStructured[AppSettingsOutput](t, initRes)
+	initSettings := decodeStructured[playtest.AppSettingsOutput](t, initRes)
 	if initSettings.EnvPath != envPath || initSettings.EnvExists || initSettings.Auth.Configured || initSettings.Auth.Backend != "none" {
 		t.Fatalf("unexpected initial app_get_settings output: %+v", initSettings)
 	}
@@ -1097,7 +1133,7 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("app_configure_enterprise_auth failed: %v", err)
 	}
-	cfgEnt := decodeStructured[AppSettingsOutput](t, cfgEntRes)
+	cfgEnt := decodeStructured[playtest.AppSettingsOutput](t, cfgEntRes)
 	if !cfgEnt.EnvExists || cfgEnt.Auth.Backend != "gemini_enterprise" || cfgEnt.Auth.Project != "studio-vertex-proj" || cfgEnt.Auth.Location != "global" {
 		t.Fatalf("unexpected app_configure_enterprise_auth output: %+v", cfgEnt)
 	}
@@ -1151,7 +1187,7 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("app_refresh_auth enterprise failed: %v", err)
 	}
-	entRefreshed := decodeStructured[AppSettingsOutput](t, entRefreshRes)
+	entRefreshed := decodeStructured[playtest.AppSettingsOutput](t, entRefreshRes)
 	if !entRefreshed.Auth.Configured || entRefreshed.Auth.Backend != "gemini_enterprise" || entRefreshed.Auth.Project != "studio-vertex-proj" {
 		t.Fatalf("unexpected enterprise refresh output: %+v", entRefreshed)
 	}
@@ -1190,7 +1226,7 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	if strings.Contains(string(rawRefreshJSON), secretKey) {
 		t.Fatalf("app_refresh_auth leaked raw GEMINI_API_KEY: %s", string(rawRefreshJSON))
 	}
-	apiRefreshed := decodeStructured[AppSettingsOutput](t, apiRefreshRes)
+	apiRefreshed := decodeStructured[playtest.AppSettingsOutput](t, apiRefreshRes)
 	if !apiRefreshed.Auth.Configured || apiRefreshed.Auth.Backend != "gemini_api" || apiRefreshed.Auth.Source != envPath {
 		t.Fatalf("expected gemini_api configured from .env, got %+v", apiRefreshed)
 	}
@@ -1210,8 +1246,8 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 		t.Fatalf("playtest_get_state leaked raw GEMINI_API_KEY: %s", string(raw))
 	}
 	stateOut := decodeStructured[PlaytestStateOutput](t, getRes)
-	if stateOut.EnvStatus.GenAIBackendID != "gemini_api" {
-		t.Fatalf("expected playtest_get_state EnvStatus.GenAIBackendID=gemini_api, got %+v", stateOut.EnvStatus)
+	if stateOut.Settings.Auth.Backend != "gemini_api" {
+		t.Fatalf("expected playtest_get_state Settings.Auth.Backend=gemini_api, got %+v", stateOut.Settings)
 	}
 
 	prefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -1295,27 +1331,61 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 		t.Fatalf("expected x-goog-api-key=%q from .env, got %q", secretKey, sawAPIKeyHeader)
 	}
 
-	// 10. External edits to preferences.json are picked up by app_refresh_auth({}).
-	prefsPath := filepath.Join(svc.DataDir(), "preferences.json")
-	rawOnDisk, err := os.ReadFile(prefsPath)
-	if err != nil {
-		t.Fatalf("read preferences.json: %v", err)
+	// 10. External edits to .env (e.g. from `setup auth` CLI) appear immediately in app_get_settings
+	//     without invoking the live network AuthProbe!
+	probesBefore := probeCalls
+	// Clear process env keys that app_refresh_auth previously loaded so external .env changes take precedence.
+	for _, key := range media.ManagedAuthEnvVars {
+		t.Setenv(key, "")
 	}
-	if strings.Contains(string(rawOnDisk), secretKey) {
-		t.Fatalf("preferences.json must never persist API keys")
+	if err := media.WriteEnterpriseEnv(envPath, "external-cli-project", "global"); err != nil {
+		t.Fatalf("WriteEnterpriseEnv external edit failed: %v", err)
 	}
-	updatedOnDisk := strings.Replace(string(rawOnDisk), `"dark"`, `"light"`, 1)
-	if err := os.WriteFile(prefsPath, []byte(updatedOnDisk), 0o600); err != nil {
-		t.Fatalf("write preferences.json: %v", err)
-	}
-	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "app_refresh_auth",
+	extGetRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_get_settings",
 		Arguments: map[string]any{},
-	}); err != nil {
-		t.Fatalf("app_refresh_auth({}) failed: %v", err)
+	})
+	if err != nil {
+		t.Fatalf("app_get_settings after external .env edit failed: %v", err)
 	}
-	if svc.GetState().Theme != "light" {
-		t.Fatalf("expected app_refresh_auth to reload preferences.json theme light, got %+v", svc.GetState().Theme)
+	extSettings := decodeStructured[playtest.AppSettingsOutput](t, extGetRes)
+	if extSettings.Auth.Backend != "gemini_enterprise" || extSettings.Auth.Project != "external-cli-project" || !extSettings.Auth.Configured {
+		t.Fatalf("expected app_get_settings to re-parse external .env edit immediately, got %+v", extSettings)
+	}
+	if probeCalls != probesBefore {
+		t.Fatalf("app_get_settings must not run network AuthProbe (before=%d after=%d)", probesBefore, probeCalls)
+	}
+}
+
+func TestSingleStartupSettingsProbeNoDuplicate(t *testing.T) {
+	var inspectorCalls atomic.Int32
+	done := make(chan struct{}, 4)
+	svc, err := playtest.NewService(playtest.Config{
+		DataDir: t.TempDir(),
+		SettingsInspector: func(ctx context.Context, envPath string) playtest.AppSettingsOutput {
+			inspectorCalls.Add(1)
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+			return inspectAppSettings(ctx, envPath)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	_ = NewServerWithConfig(svc, ServerConfig{})
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for startup SettingsInspector")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := inspectorCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 startup settings probe across NewService + NewServerWithConfig, got %d", got)
 	}
 }
 
@@ -1347,17 +1417,13 @@ func TestSpriteEditorMCPToolsAndHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Load raw strip via playtest_sprite_load (auto-detects 4x1 of 32x32)
-	loadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_sprite_load",
-		Arguments: map[string]any{"path": pngPath},
-	})
+	// 1. Load raw strip via Service.LoadSpriteSheet confined to wsDir (auto-detects 4x1 of 32x32)
+	loaded, err := svc.LoadSpriteSheet(wsDir, pngPath)
 	if err != nil {
-		t.Fatalf("playtest_sprite_load failed: %v", err)
+		t.Fatalf("LoadSpriteSheet failed: %v", err)
 	}
-	loaded := decodeStructured[playtest.SpriteSheetData](t, loadRes)
-	if loaded.Cols != 4 || loaded.Rows != 1 || loaded.FrameWidth != 32 || len(loaded.Frames) != 4 {
-		t.Fatalf("unexpected playtest_sprite_load geometry: %+v", loaded)
+	if loaded.Cols != 4 || loaded.Rows != 1 || loaded.FrameWidth != 32 || len(loaded.Frames) != 4 || !strings.Contains(loaded.ImageURL, "workspace=") {
+		t.Fatalf("unexpected LoadSpriteSheet geometry/url: %+v", loaded)
 	}
 
 	// 2. Verify loopback HTTP sprite image endpoint requires X-Playtest-Token
@@ -1672,14 +1738,11 @@ func TestSpriteEditorMCPToolsAndHTTP(t *testing.T) {
 		t.Fatalf("playtest_sprite_project_save failed: %v", err)
 	}
 	savedProj := decodeStructured[PlaytestSpriteProjectSaveOutput](t, saveProjRes)
-	if !strings.HasSuffix(savedProj.ProjectPath, "knight.spriteproj.json") || savedProj.DownloadURL == "" {
+	if !strings.HasSuffix(savedProj.ProjectPath, "knight.spriteproj.json") || savedProj.Filename != "knight.spriteproj.json" {
 		t.Fatalf("unexpected saved project output: %+v", savedProj)
 	}
-	if svc.GetWorkspaceSpriteProject(wsDir) != savedProj.ProjectPath {
-		t.Fatalf("expected workspace-scoped sprite project %q, got %q", savedProj.ProjectPath, svc.GetWorkspaceSpriteProject(wsDir))
-	}
-	if other := svc.GetWorkspaceSpriteProject(t.TempDir()); other != "" {
-		t.Fatalf("expected unrelated workspace to have no leaked sprite project, got %q", other)
+	if rawSaveJSON, _ := json.Marshal(saveProjRes.StructuredContent); strings.Contains(string(rawSaveJSON), "downloadUrl") {
+		t.Fatalf("playtest_sprite_project_save must not emit downloadUrl for .spriteproj.json: %s", string(rawSaveJSON))
 	}
 
 	// Reopen via persisted disk path
@@ -1807,124 +1870,289 @@ func TestSpriteAnimateGridSpecsAndValidation(t *testing.T) {
 	}
 }
 
-func TestNativeFileDialogsShareSaveAndOpenFolder(t *testing.T) {
+func TestWorkspaceConfinementAndCoEditingGuard(t *testing.T) {
 	ctx := context.Background()
 	session, _ := connectInMemoryMCP(t)
+
 	wsDir := t.TempDir()
-	customSaveDir := filepath.Join(t.TempDir(), "my-paprika-sprites")
-	if err := os.MkdirAll(customSaveDir, 0o755); err != nil {
-		t.Fatalf("mkdir customSaveDir: %v", err)
+	outsideDir := t.TempDir()
+
+	// Seed valid files inside wsDir and outsideDir.
+	inSprite := filepath.Join(wsDir, "assets", "raw", "hero", "idle.png")
+	inChroma := filepath.Join(wsDir, "assets", "raw", "hero", "idle_chroma.png")
+	outSprite := filepath.Join(outsideDir, "escaped.png")
+	if err := os.MkdirAll(filepath.Dir(inSprite), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	chosenProjectPath := filepath.Join(customSaveDir, "paprika.spriteproj.json")
-
-	origOpen := pickOpenFileFn
-	origSave := pickSaveFileFn
-	t.Cleanup(func() {
-		pickOpenFileFn = origOpen
-		pickSaveFileFn = origSave
-	})
-
-	var observedSaveDir string
-	pickSaveFileFn = func(_ context.Context, opts playtest.SaveDialogOptions) (playtest.DialogResult, error) {
-		observedSaveDir = opts.DefaultDir
-		return playtest.DialogResult{Path: chosenProjectPath}, nil
+	pngData := makeMinimalPNG(t, 32, 32)
+	for _, p := range []string{inSprite, inChroma, outSprite} {
+		if err := os.WriteFile(p, pngData, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	var observedOpenDir string
-	pickOpenFileFn = func(_ context.Context, opts playtest.OpenDialogOptions) (playtest.DialogResult, error) {
-		observedOpenDir = opts.DefaultDir
-		return playtest.DialogResult{Path: chosenProjectPath}, nil
-	}
-
-	// 1. First Save As opens in <ws>/assets/raw/paprika and returns user's chosen custom folder path.
-	saveDlgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_fs_save_file",
-		Arguments: map[string]any{
-			"kind":          "project",
-			"workspace":     wsDir,
-			"characterName": "paprika",
-		},
-	})
-	if err != nil {
-		t.Fatalf("playtest_fs_save_file failed: %v", err)
-	}
-	saveDlg := decodeStructured[PlaytestFsSaveFileOutput](t, saveDlgRes)
-	wantInitialDir := filepath.Join(wsDir, "assets", "raw", "paprika")
-	if observedSaveDir != wantInitialDir || saveDlg.StartDir != wantInitialDir {
-		t.Fatalf("expected initial save dialog dir %q, got observed=%q startDir=%q", wantInitialDir, observedSaveDir, saveDlg.StartDir)
-	}
-	if saveDlg.Cancelled || saveDlg.Path != chosenProjectPath || saveDlg.Dir != customSaveDir {
-		t.Fatalf("unexpected save dialog output: %+v", saveDlg)
-	}
-
-	// 2. Saving project writes to customSaveDir and persists LastSpriteProject.
-	saveProjRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+	// 1. playtest_sprite_project_save: reject escaping path, accept relative and absolute paths inside wsDir.
+	escSaveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "playtest_sprite_project_save",
 		Arguments: map[string]any{
 			"workspace":     wsDir,
-			"projectPath":   saveDlg.Path,
-			"characterName": "paprika",
+			"projectPath":   filepath.Join(outsideDir, "escape.spriteproj.json"),
+			"characterName": "hero",
+			"actions":       []map[string]any{{"name": "idle", "framesCount": 6, "fps": 8}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_project_save transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, escSaveRes); !strings.Contains(errTxt, "escapes base directory") {
+		t.Fatalf("expected workspace escape error on project_save, got %q", errTxt)
+	}
+
+	relSaveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_save",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"projectPath":   "assets/raw/hero/rel_hero.spriteproj.json",
+			"characterName": "hero",
 			"style":         "2d-hd",
-			"actions": []map[string]any{
-				{"name": "idle", "framesCount": 6, "fps": 8},
+			"actions":       []map[string]any{{"name": "idle", "framesCount": 6, "fps": 8}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("relative playtest_sprite_project_save failed: %v", err)
+	}
+	relSaved := decodeStructured[PlaytestSpriteProjectSaveOutput](t, relSaveRes)
+	wantRel := filepath.Join(wsDir, "assets", "raw", "hero", "rel_hero.spriteproj.json")
+	if relSaved.ProjectPath != wantRel {
+		t.Fatalf("expected saved path %q, got %q", wantRel, relSaved.ProjectPath)
+	}
+
+	// Co-editing guard: re-saving identical content (even via absolute path inside wsDir) skips rewriting on disk.
+	beforeInfo, err := os.Stat(wantRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absSaveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_save",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"projectPath":   wantRel,
+			"characterName": "hero",
+			"style":         "2d-hd",
+			"actions":       []map[string]any{{"name": "idle", "framesCount": 6, "fps": 8}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("identical playtest_sprite_project_save failed: %v", err)
+	}
+	absSaved := decodeStructured[PlaytestSpriteProjectSaveOutput](t, absSaveRes)
+	if absSaved.SavedAt != relSaved.SavedAt {
+		t.Fatalf("expected co-editing guard to preserve SavedAt %q on identical save, got %q", relSaved.SavedAt, absSaved.SavedAt)
+	}
+	afterInfo, err := os.Stat(wantRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatalf("expected co-editing guard to skip rewriting identical file (inode/mtime changed)")
+	}
+
+	// 2. playtest_sprite_export: reject escaping outPath and escaping spritePngPath.
+	escExpOut, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_export",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "hero",
+			"spritePngPath": inSprite,
+			"format":        "png-json",
+			"outPath":       filepath.Join(outsideDir, "escape.png"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_export transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, escExpOut); !strings.Contains(errTxt, "escapes base directory") {
+		t.Fatalf("expected workspace escape error on export outPath, got %q", errTxt)
+	}
+
+	// Relative and absolute outPath inside wsDir succeed.
+	okExpRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_export",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "hero",
+			"spritePngPath": inSprite,
+			"format":        "png-json",
+			"outPath":       "internal/assets/hero_export.png",
+		},
+	})
+	if err != nil {
+		t.Fatalf("relative playtest_sprite_export failed: %v", err)
+	}
+	okExp := decodeStructured[PlaytestSpriteExportOutput](t, okExpRes)
+	if okExp.FilePath != filepath.Join(wsDir, "internal", "assets", "hero_export.png") {
+		t.Fatalf("unexpected export output: %+v", okExp)
+	}
+
+	// 3. playtest_sprite_mask_edit: reject escaping chromaPngPath, refPath, and outPngPath.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "chromaPngPath",
+			args: map[string]any{"workspace": wsDir, "chromaPngPath": outSprite, "cols": 1, "rows": 1, "frameIndex": 0, "maskPngBase64": "x", "prompt": "fix"},
+		},
+		{
+			name: "refPath",
+			args: map[string]any{"workspace": wsDir, "chromaPngPath": inChroma, "refPath": outSprite, "cols": 1, "rows": 1, "frameIndex": 0, "maskPngBase64": "x", "prompt": "fix"},
+		},
+		{
+			name: "outPngPath",
+			args: map[string]any{"workspace": wsDir, "chromaPngPath": inChroma, "outPngPath": outSprite, "cols": 1, "rows": 1, "frameIndex": 0, "maskPngBase64": "x", "prompt": "fix"},
+		},
+	} {
+		res, callErr := session.CallTool(ctx, &mcp.CallToolParams{Name: "playtest_sprite_mask_edit", Arguments: tc.args})
+		if callErr != nil {
+			t.Fatalf("mask_edit(%s) transport error: %v", tc.name, callErr)
+		}
+		if errTxt := callToolErrorText(t, res); !strings.Contains(errTxt, "escapes base directory") {
+			t.Fatalf("expected workspace escape error on mask_edit %s, got %q", tc.name, errTxt)
+		}
+	}
+
+	// 4. playtest_sprite_pack_atlas: reject escaping action path.
+	escPackRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_pack_atlas",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "hero",
+			"actions":       []map[string]any{{"path": outSprite, "cols": 1, "rows": 1, "tag": "idle"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_pack_atlas transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, escPackRes); !strings.Contains(errTxt, "escapes base directory") {
+		t.Fatalf("expected workspace escape error on pack_atlas, got %q", errTxt)
+	}
+
+	// 5. All remaining sprite tools MUST reject out-of-workspace paths:
+	outVideo := filepath.Join(outsideDir, "escaped.mp4")
+	if err := os.WriteFile(outVideo, []byte("ftypmp42"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outProj := filepath.Join(outsideDir, "escaped.spriteproj.json")
+	if err := os.WriteFile(outProj, []byte(`{"version":1,"characterName":"hero","actions":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		label string
+		tool  string
+		args  map[string]any
+	}{
+		{
+			label: "generate_ref sourceImagePath",
+			tool:  "playtest_sprite_generate_ref",
+			args:  map[string]any{"workspace": wsDir, "characterName": "hero", "prompt": "cat", "sourceImagePath": outSprite},
+		},
+		{
+			label: "generate_video refPath",
+			tool:  "playtest_sprite_generate_video",
+			args:  map[string]any{"workspace": wsDir, "characterName": "hero", "action": "idle", "refPath": outSprite},
+		},
+		{
+			label: "generate_video anchorPosePath",
+			tool:  "playtest_sprite_generate_video",
+			args:  map[string]any{"workspace": wsDir, "characterName": "hero", "action": "idle", "refPath": inSprite, "anchorPosePath": outSprite},
+		},
+		{
+			label: "extract_action videoPath",
+			tool:  "playtest_sprite_extract_action",
+			args:  map[string]any{"workspace": wsDir, "characterName": "hero", "action": "idle", "videoPath": outVideo},
+		},
+		{
+			label: "project_load projectPath",
+			tool:  "playtest_sprite_project_load",
+			args:  map[string]any{"workspace": wsDir, "projectPath": outProj},
+		},
+		{
+			label: "project_load hydrated refPath",
+			tool:  "playtest_sprite_project_load",
+			args: map[string]any{
+				"workspace":   wsDir,
+				"projectJson": `{"version":1,"characterName":"hero","refPath":` + jsonQuote(t, outSprite) + `,"actions":[]}`,
 			},
 		},
-	})
-	if err != nil {
-		t.Fatalf("playtest_sprite_project_save failed: %v", err)
-	}
-	saved := decodeStructured[PlaytestSpriteProjectSaveOutput](t, saveProjRes)
-	if saved.ProjectPath != chosenProjectPath || saved.Dir != customSaveDir {
-		t.Fatalf("unexpected saved project output: %+v", saved)
+		{
+			label: "project_load hydrated atlasPngPath",
+			tool:  "playtest_sprite_project_load",
+			args: map[string]any{
+				"workspace":   wsDir,
+				"projectJson": `{"version":1,"characterName":"hero","atlasPngPath":` + jsonQuote(t, outSprite) + `,"actions":[]}`,
+			},
+		},
+		{
+			label: "project_load hydrated action videoPath",
+			tool:  "playtest_sprite_project_load",
+			args: map[string]any{
+				"workspace":   wsDir,
+				"projectJson": `{"version":1,"characterName":"hero","actions":[{"name":"idle","framesCount":4,"fps":8,"videoPath":` + jsonQuote(t, outVideo) + `}]}`,
+			},
+		},
+		{
+			label: "project_load hydrated action chromaPngPath",
+			tool:  "playtest_sprite_project_load",
+			args: map[string]any{
+				"workspace":   wsDir,
+				"projectJson": `{"version":1,"characterName":"hero","actions":[{"name":"idle","framesCount":4,"fps":8,"chromaPngPath":` + jsonQuote(t, outSprite) + `}]}`,
+			},
+		},
+		{
+			label: "pixel_process filePath",
+			tool:  "playtest_pixel_process",
+			args:  map[string]any{"workspace": wsDir, "filePath": outSprite},
+		},
+		{
+			label: "pixel_process outPngPath",
+			tool:  "playtest_pixel_process",
+			args:  map[string]any{"workspace": wsDir, "filePath": inSprite, "outPngPath": filepath.Join(outsideDir, "out.png")},
+		},
+		{
+			label: "pixel_process outJsonPath",
+			tool:  "playtest_pixel_process",
+			args:  map[string]any{"workspace": wsDir, "filePath": inSprite, "outJsonPath": filepath.Join(outsideDir, "out.json")},
+		},
+		{
+			label: "sprite_export spritePngPath",
+			tool:  "playtest_sprite_export",
+			args:  map[string]any{"workspace": wsDir, "characterName": "hero", "spritePngPath": outSprite, "format": "png-json"},
+		},
+	} {
+		res, callErr := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+		if callErr != nil {
+			t.Fatalf("%s transport error: %v", tc.label, callErr)
+		}
+		errTxt := callToolErrorText(t, res)
+		if !strings.Contains(errTxt, "outside the active workspace") && !strings.Contains(errTxt, "access denied") && !strings.Contains(errTxt, "escapes") {
+			t.Fatalf("expected confinement error for %s, got %q", tc.label, errTxt)
+		}
 	}
 
-	// 3. Clicking Open... (even without explicit defaultDir!) starts in the EXACT folder where Save saved.
-	openDlgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_fs_pick_file",
-		Arguments: map[string]any{
-			"kind":          "project",
-			"workspace":     wsDir,
-			"characterName": "paprika",
-		},
-	})
-	if err != nil {
-		t.Fatalf("playtest_fs_pick_file failed: %v", err)
+	// Verify png-json export never emits jsonUrl.
+	if rawExpJSON, _ := json.Marshal(okExpRes.StructuredContent); strings.Contains(string(rawExpJSON), "jsonUrl") {
+		t.Fatalf("playtest_sprite_export must not emit jsonUrl: %s", string(rawExpJSON))
 	}
-	openDlg := decodeStructured[PlaytestFsPickFileOutput](t, openDlgRes)
-	if observedOpenDir != customSaveDir || openDlg.StartDir != customSaveDir {
-		t.Fatalf("expected Open dialog to start in exact saved folder %q, got observed=%q startDir=%q", customSaveDir, observedOpenDir, openDlg.StartDir)
-	}
-	if openDlg.Cancelled || openDlg.Path != chosenProjectPath {
-		t.Fatalf("unexpected open dialog output: %+v", openDlg)
-	}
+}
 
-	// 4. Verify image pick copies cleanly into workspace assets/raw/<char>/source_reference.png.
-	srcImg := filepath.Join(customSaveDir, "paprika_sheet.png")
-	if err := os.WriteFile(srcImg, makeMinimalPNG(t, 32, 32), 0o644); err != nil {
-		t.Fatalf("write srcImg: %v", err)
-	}
-	pickOpenFileFn = func(_ context.Context, opts playtest.OpenDialogOptions) (playtest.DialogResult, error) {
-		return playtest.DialogResult{Path: srcImg}, nil
-	}
-	imgDlgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_fs_pick_file",
-		Arguments: map[string]any{
-			"kind":          "image",
-			"workspace":     wsDir,
-			"characterName": "paprika",
-		},
-	})
+func jsonQuote(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
 	if err != nil {
-		t.Fatalf("playtest_fs_pick_file (image) failed: %v", err)
+		t.Fatal(err)
 	}
-	imgDlg := decodeStructured[PlaytestFsPickFileOutput](t, imgDlgRes)
-	wantStaged := filepath.Join(wsDir, "assets", "raw", "paprika", "source_reference.png")
-	if imgDlg.Cancelled || imgDlg.Path != wantStaged || imgDlg.URL == "" {
-		t.Fatalf("expected staged image at %q with URL, got %+v", wantStaged, imgDlg)
-	}
-	if _, err := os.Stat(wantStaged); err != nil {
-		t.Fatalf("expected staged image file on disk: %v", err)
-	}
+	return string(b)
 }
 
 func TestSpriteProjectLoadCrossWorkspaceResolvesAllAssets(t *testing.T) {
@@ -1985,11 +2213,26 @@ func TestSpriteProjectLoadCrossWorkspaceResolvesAllAssets(t *testing.T) {
 		t.Fatalf("write projFile: %v", err)
 	}
 
-	// Open the project from wsB while active workspace is wsA.
-	loadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+	// Opening wsB's project while bound to wsA MUST be rejected (strict workspace confinement).
+	crossRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "playtest_sprite_project_load",
 		Arguments: map[string]any{
 			"workspace":   wsA,
+			"projectPath": projFile,
+		},
+	})
+	if err != nil {
+		t.Fatalf("cross-workspace playtest_sprite_project_load transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, crossRes); !strings.Contains(errTxt, "outside the active workspace") && !strings.Contains(errTxt, "access denied") && !strings.Contains(errTxt, "escapes") {
+		t.Fatalf("expected cross-workspace confinement error, got: %s", errTxt)
+	}
+
+	// Opening wsB's project while bound to wsB resolves all relative assets strictly inside wsB.
+	loadRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_project_load",
+		Arguments: map[string]any{
+			"workspace":   wsB,
 			"projectPath": projFile,
 		},
 	})
@@ -1998,18 +2241,18 @@ func TestSpriteProjectLoadCrossWorkspaceResolvesAllAssets(t *testing.T) {
 	}
 	loaded := decodeStructured[PlaytestSpriteProjectLoadOutput](t, loadRes)
 	if len(loaded.MissingAssets) != 0 {
-		t.Fatalf("expected 0 missing assets across workspaces, got: %v", loaded.MissingAssets)
+		t.Fatalf("expected 0 missing assets inside wsB, got: %v", loaded.MissingAssets)
 	}
 	if loaded.ProjectWorkspace != wsB {
-		t.Fatalf("expected inferred projectWorkspace %q, got %q", wsB, loaded.ProjectWorkspace)
+		t.Fatalf("expected projectWorkspace %q, got %q", wsB, loaded.ProjectWorkspace)
 	}
-	if loaded.RefPath != refFile || loaded.RefImageURL == "" {
-		t.Fatalf("expected resolved refPath %q with URL, got path=%q url=%q", refFile, loaded.RefPath, loaded.RefImageURL)
+	if loaded.RefPath != refFile || !strings.Contains(loaded.RefImageURL, "workspace=") {
+		t.Fatalf("expected resolved refPath %q with workspace-scoped URL, got path=%q url=%q", refFile, loaded.RefPath, loaded.RefImageURL)
 	}
 	if loaded.SourceRefPath != srcFile || loaded.AnchorPosePath != anchorFile {
 		t.Fatalf("expected source/anchor paths resolved in wsB, got source=%q anchor=%q", loaded.SourceRefPath, loaded.AnchorPosePath)
 	}
-	if len(loaded.Actions) != 1 || loaded.Actions[0].VideoPath != videoFile || loaded.Actions[0].VideoURL == "" {
+	if len(loaded.Actions) != 1 || loaded.Actions[0].VideoPath != videoFile || !strings.Contains(loaded.Actions[0].VideoURL, "workspace=") {
 		t.Fatalf("expected action video resolved in wsB, got %+v", loaded.Actions)
 	}
 	if loaded.Actions[0].ChromaPngPath != chromaFile || loaded.Actions[0].Sprite == nil || loaded.Actions[0].Sprite.PngPath != spriteFile {
@@ -2024,7 +2267,7 @@ func TestSpriteProjectLoadCrossWorkspaceResolvesAllAssets(t *testing.T) {
 	badRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "playtest_sprite_project_load",
 		Arguments: map[string]any{
-			"workspace":   wsA,
+			"workspace":   wsB,
 			"projectPath": aseManifest,
 		},
 	})
@@ -2129,19 +2372,19 @@ func TestColdStartIsolationAndNativeDirectoryPicker(t *testing.T) {
 		t.Fatalf("expected cold open_playtest({}) to start clean without stale workspace, got %q", coldOut.Workspace)
 	}
 
-	// Verify stateless playtest_resolve_workspace inspects wsB without mutating global server state.
+	// Verify stateless playtest_get_state(wsB) inspects wsB without mutating global server state.
 	resB, err := sess2.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_resolve_workspace",
+		Name: "playtest_get_state",
 		Arguments: map[string]any{
 			"workspace": wsB,
 		},
 	})
 	if err != nil {
-		t.Fatalf("playtest_resolve_workspace failed: %v", err)
+		t.Fatalf("playtest_get_state(wsB) failed: %v", err)
 	}
-	resBOut := decodeStructured[PlaytestResolveWorkspaceOutput](t, resB)
-	if resBOut.Info.Workspace != wsB || !resBOut.Info.HasGoMod {
-		t.Fatalf("unexpected playtest_resolve_workspace output: %+v", resBOut)
+	resBOut := decodeStructured[PlaytestStateOutput](t, resB)
+	if resBOut.Workspace != wsB || !resBOut.HasGoMod {
+		t.Fatalf("unexpected playtest_get_state(wsB) output: %+v", resBOut)
 	}
 	getStateEmpty, err := sess2.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "playtest_get_state",
@@ -2280,6 +2523,7 @@ func TestVisualCraftEnginesAndSpriteNormalizeEndToEnd(t *testing.T) {
 	if pxOut.Width != 128 || pxOut.Height != 32 || pxOut.QA.OpaquePixels == 0 || len(pxOut.Palette) == 0 {
 		t.Fatalf("unexpected pixel_process output: %+v", pxOut)
 	}
+	assertHasTextContent(t, "pixel_process", pxRes)
 	for _, hexCol := range pxOut.Palette {
 		c, parseErr := pixel.ParseHexColor(hexCol)
 		if parseErr != nil || !pixel.IsRGB333(c) {
@@ -2369,12 +2613,16 @@ func TestVisualCraftEnginesAndSpriteNormalizeEndToEnd(t *testing.T) {
 		t.Fatalf("expected unknown perspective error, got %q", errTxt)
 	}
 
-	// 4. App-only Sprite Studio wrapper: playtest_pixel_process.
+	// 4. App-only Sprite Studio wrapper: playtest_pixel_process (strictly confined to gameWS).
 	gameWS := filepath.Join(tmpDir, "game-ws")
-	if err := os.MkdirAll(gameWS, 0o755); err != nil {
+	wsStrip := filepath.Join(gameWS, "assets", "raw", "hero", "virtual_strip_10x.png")
+	if err := os.MkdirAll(filepath.Dir(wsStrip), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(gameWS, "go.mod"), []byte("module example.com/pixelgame\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsStrip, makeVirtualPixelChromaStripPNG(t, 32, 32, 4, 10), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2384,7 +2632,7 @@ func TestVisualCraftEnginesAndSpriteNormalizeEndToEnd(t *testing.T) {
 			"workspace":     gameWS,
 			"characterName": "hero",
 			"action":        "walk",
-			"filePath":      hiResStrip,
+			"filePath":      wsStrip,
 			"slotCols":      4,
 			"slotRows":      1,
 			"targetCellW":   32,

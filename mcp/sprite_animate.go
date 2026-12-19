@@ -385,7 +385,11 @@ func runOmniMotionPipeline(ctx context.Context, svc *playtest.Service, p omniSpr
 	if durMs <= 0 {
 		durMs = defaultDurationMsForAction(p.ActionSlug, true)
 	}
-	loaded, err := cascadeChromaToTransparent(svc, safeChromaOut, p.OutPngPath, p.OutJsonPath, p.ActionSlug, chromaKey, cols, rows, frameSize, durMs, isPixel)
+	loadWS := strings.TrimSpace(p.BaseDir)
+	if loadWS == "" {
+		loadWS = filepath.Dir(p.OutPngPath)
+	}
+	loaded, err := cascadeChromaToTransparent(svc, loadWS, safeChromaOut, p.OutPngPath, p.OutJsonPath, p.ActionSlug, chromaKey, cols, rows, frameSize, durMs, isPixel)
 	if err != nil {
 		return omniSpriteRunResult{}, err
 	}
@@ -468,7 +472,7 @@ func makeSpriteAnimateHandler(svc *playtest.Service) mcp.ToolHandlerFor[SpriteAn
 			return nil, SpriteAnimateOutput{}, err
 		}
 
-		return nil, SpriteAnimateOutput{
+		out := SpriteAnimateOutput{
 			Action:         actionSlug,
 			Model:          "gemini-omni-1.2-flash",
 			AnchorPosePath: res.AnchorPosePath,
@@ -483,7 +487,11 @@ func makeSpriteAnimateHandler(svc *playtest.Service) mcp.ToolHandlerFor[SpriteAn
 			FrameWidth:     res.Sprite.FrameWidth,
 			FrameHeight:    res.Sprite.FrameHeight,
 			SampledIndices: res.SampledIndices,
-		}, nil
+		}
+		summary := fmt.Sprintf("Animated %q (%d frames, %dx%d, chroma %s) -> %s", out.Action, out.FrameCount, out.FrameWidth, out.FrameHeight, out.ChromaKey, out.OutPngPath)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: summary}},
+		}, out, nil
 	}
 }
 
@@ -542,7 +550,6 @@ type PlaytestSpriteExportOutput struct {
 	Filename     string `json:"filename"`
 	MimeType     string `json:"mimeType"`
 	DownloadURL  string `json:"downloadUrl"`
-	JsonURL      string `json:"jsonUrl,omitempty"`
 	BytesWritten int    `json:"bytesWritten"`
 }
 
@@ -556,25 +563,35 @@ func makePlaytestSpriteGenerateVideoHandler(svc *playtest.Service) mcp.ToolHandl
 		if refPath == "" {
 			return nil, PlaytestSpriteGenerateVideoOutput{}, fmt.Errorf("import or generate a Character Reference in Step 1 first")
 		}
+		safeRef, err := confineWorkspacePath(svc, ws, refPath)
+		if err != nil {
+			return nil, PlaytestSpriteGenerateVideoOutput{}, fmt.Errorf("refPath %q: %w", refPath, err)
+		}
 		charSlug := playtest.SanitizeCharacterSlug(in.CharacterName, "hero")
 		actionSlug := playtest.SanitizeCharacterSlug(in.Action, "idle")
 		styleCue, _, _ := stylePromptCue(in.Style)
 
 		chromaKey := strings.ToUpper(strings.TrimSpace(in.ChromaKey))
 		if chromaKey == "" {
-			chromaKey = playtest.PickSafeChromaKeyForFile(refPath)
+			chromaKey = playtest.PickSafeChromaKeyForFile(safeRef)
 		}
 
 		rawDir := filepath.Join(ws, "assets", "raw", charSlug)
 		anchorTarget := strings.TrimSpace(in.AnchorPosePath)
 		if anchorTarget == "" {
-			anchorTarget = hashedAnchorPosePath(rawDir, refPath, styleCue, chromaKey)
+			anchorTarget = hashedAnchorPosePath(rawDir, safeRef, styleCue, chromaKey)
+		} else {
+			safeAnchor, anchorErr := confineWorkspacePath(svc, ws, anchorTarget)
+			if anchorErr != nil {
+				return nil, PlaytestSpriteGenerateVideoOutput{}, fmt.Errorf("anchorPosePath %q: %w", anchorTarget, anchorErr)
+			}
+			anchorTarget = safeAnchor
 		}
 		videoOut := filepath.Join(rawDir, fmt.Sprintf("%s_omni.mp4", actionSlug))
 		authOpts := mcpAuthOptions(svc, false)
 
 		reportToolProgress(ctx, req, 1, 3, "Preparing 1280x720 chroma anchor pose (Nano Banana 3)...")
-		anchorPath, err := ensureCharacterAnchorPose(ctx, ws, refPath, anchorTarget, styleCue, chromaKey, authOpts)
+		anchorPath, err := ensureCharacterAnchorPose(ctx, ws, safeRef, anchorTarget, styleCue, chromaKey, authOpts)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateVideoOutput{}, err
 		}
@@ -609,7 +626,7 @@ func makePlaytestSpriteGenerateVideoHandler(svc *playtest.Service) mcp.ToolHandl
 			Action:         actionSlug,
 			AnchorPosePath: anchorPath,
 			VideoPath:      vidRep.OutPath,
-			VideoURL:       svc.SpriteImageURL(vidRep.OutPath),
+			VideoURL:       svc.SpriteImageURL(ws, vidRep.OutPath),
 			ChromaKey:      chromaKey,
 			BytesWritten:   vidRep.BytesWritten,
 			DurationSec:    vidRep.DurationSec,
@@ -623,7 +640,7 @@ func makePlaytestSpriteExtractActionHandler(svc *playtest.Service) mcp.ToolHandl
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, err
 		}
-		safeVideo, err := pathjail.ValidatePath(strings.TrimSpace(in.VideoPath), "")
+		safeVideo, err := confineWorkspacePath(svc, ws, in.VideoPath)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, fmt.Errorf("videoPath %q: %w", in.VideoPath, err)
 		}
@@ -682,7 +699,7 @@ func makePlaytestSpriteExtractActionHandler(svc *playtest.Service) mcp.ToolHandl
 		if durMs <= 0 {
 			durMs = defaultDurationMsForAction(actionSlug, true)
 		}
-		loaded, err := cascadeChromaToTransparent(svc, chromaPath, normPng, normJson, actionSlug, chromaKey, cols, rows, frameSize, durMs, isPixel)
+		loaded, err := cascadeChromaToTransparent(svc, ws, chromaPath, normPng, normJson, actionSlug, chromaKey, cols, rows, frameSize, durMs, isPixel)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, err
 		}
@@ -693,7 +710,7 @@ func makePlaytestSpriteExtractActionHandler(svc *playtest.Service) mcp.ToolHandl
 			VideoPath:      safeVideo,
 			SampledIndices: indices,
 			ChromaPngPath:  chromaPath,
-			ChromaImageURL: svc.SpriteImageURL(chromaPath),
+			ChromaImageURL: svc.SpriteImageURL(ws, chromaPath),
 			ChromaKey:      chromaKey,
 			Cols:           cols,
 			Rows:           rows,
@@ -712,7 +729,11 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 		if pngPath == "" {
 			return nil, PlaytestSpriteExportOutput{}, fmt.Errorf("generate a Master Sprite Sheet (Step 3) before exporting")
 		}
-		sheet, err := svc.LoadSpriteSheet(pngPath)
+		safePngPath, err := confineWorkspacePath(svc, ws, pngPath)
+		if err != nil {
+			return nil, PlaytestSpriteExportOutput{}, fmt.Errorf("spritePngPath %q: %w", pngPath, err)
+		}
+		sheet, err := svc.LoadSpriteSheet(ws, safePngPath)
 		if err != nil {
 			return nil, PlaytestSpriteExportOutput{}, err
 		}
@@ -730,7 +751,7 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 				if !strings.HasSuffix(strings.ToLower(customOut), ".png") {
 					customOut += ".png"
 				}
-				safeOut, err := pathjail.ValidatePath(customOut, ws)
+				safeOut, err := pathjail.ValidateSubpath(ws, customOut, svc.DataDir())
 				if err != nil {
 					return nil, PlaytestSpriteExportOutput{}, fmt.Errorf("outPath %q: %w", in.OutPath, err)
 				}
@@ -755,12 +776,11 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 				FilePath:     destPng,
 				Filename:     filepath.Base(destPng),
 				MimeType:     "image/png",
-				DownloadURL:  svc.SpriteImageURL(destPng),
+				DownloadURL:  svc.SpriteImageURL(ws, destPng),
 				BytesWritten: int(info.Size()),
 			}
 			if sheet.HasJson && destJson != "" {
 				out.JsonPath = destJson
-				out.JsonURL = svc.SpriteImageURL(destJson)
 			}
 			return nil, out, nil
 
@@ -776,7 +796,7 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 					if !strings.HasSuffix(strings.ToLower(customOut), ".aseprite") {
 						customOut += ".aseprite"
 					}
-					safeOut, err := pathjail.ValidatePath(customOut, ws)
+					safeOut, err := pathjail.ValidateSubpath(ws, customOut, svc.DataDir())
 					if err != nil {
 						return nil, PlaytestSpriteExportOutput{}, fmt.Errorf("outPath %q: %w", in.OutPath, err)
 					}
@@ -797,7 +817,7 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 					FilePath:     outPath,
 					Filename:     filepath.Base(outPath),
 					MimeType:     "application/octet-stream",
-					DownloadURL:  svc.SpriteImageURL(outPath),
+					DownloadURL:  svc.SpriteImageURL(ws, outPath),
 					BytesWritten: int(info.Size()),
 				}, nil
 			}
@@ -808,7 +828,7 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 				if !strings.HasSuffix(strings.ToLower(customOut), ".gif") {
 					customOut += ".gif"
 				}
-				safeOut, err := pathjail.ValidatePath(customOut, ws)
+				safeOut, err := pathjail.ValidateSubpath(ws, customOut, svc.DataDir())
 				if err != nil {
 					return nil, PlaytestSpriteExportOutput{}, fmt.Errorf("outPath %q: %w", in.OutPath, err)
 				}
@@ -829,7 +849,7 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 				FilePath:     outPath,
 				Filename:     filepath.Base(outPath),
 				MimeType:     "image/gif",
-				DownloadURL:  svc.SpriteImageURL(outPath),
+				DownloadURL:  svc.SpriteImageURL(ws, outPath),
 				BytesWritten: int(info.Size()),
 			}, nil
 

@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -279,6 +280,15 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("expected valid WASM magic header from /playtest/wasm, got %d bytes", recWasm.Body.Len())
 	}
 
+	// Verify /playtest/wasm rejects missing buildId (no global latestBuildID fallback)
+	reqWasmMissing := newLoopbackReq(http.MethodGet, "/playtest/wasm", nil)
+	reqWasmMissing.Header.Set("X-Playtest-Token", svc.Token())
+	recWasmMissing := httptest.NewRecorder()
+	handler.ServeHTTP(recWasmMissing, reqWasmMissing)
+	if recWasmMissing.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on /playtest/wasm without buildId, got %d (%s)", recWasmMissing.Code, recWasmMissing.Body.String())
+	}
+
 	// Verify removed /playtest/wasm_exec.js endpoint returns 404
 	reqLegacyExec := newLoopbackReq(http.MethodGet, "/playtest/wasm_exec.js?token="+svc.Token(), nil)
 	recLegacyExec := httptest.NewRecorder()
@@ -287,12 +297,15 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("expected 404 on removed /playtest/wasm_exec.js endpoint, got %d", recLegacyExec.Code)
 	}
 
-	// Verify HTTP binary capture upload endpoint supports CORS preflight, X-Playtest-Token header auth, and raw MP4 POST
+	// Verify HTTP binary capture upload endpoint supports CORS preflight with validated Origin (never *),
+	// X-Playtest-Token header auth, and raw MP4 POST.
 	reqPreflight := newLoopbackReq(http.MethodOptions, "/playtest/captures", nil)
+	reqPreflight.Header.Set("Origin", "null")
 	recPreflight := httptest.NewRecorder()
 	handler.ServeHTTP(recPreflight, reqPreflight)
 	if recPreflight.Code != http.StatusNoContent ||
-		recPreflight.Header().Get("Access-Control-Allow-Origin") != "*" ||
+		recPreflight.Header().Get("Access-Control-Allow-Origin") != "null" ||
+		recPreflight.Header().Get("Vary") != "Origin" ||
 		!strings.Contains(recPreflight.Header().Get("Access-Control-Allow-Headers"), "X-Playtest-Token") {
 		t.Fatalf("unexpected OPTIONS /playtest/captures response: code=%d headers=%+v", recPreflight.Code, recPreflight.Header())
 	}
@@ -320,11 +333,12 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		strings.NewReader(string(mp4HttpStub)),
 	)
 	reqUpload.Header.Set("Content-Type", "video/mp4")
+	reqUpload.Header.Set("Origin", svc.Origin())
 	reqUpload.Header.Set("X-Playtest-Token", svc.Token())
 	recUpload := httptest.NewRecorder()
 	handler.ServeHTTP(recUpload, reqUpload)
-	if recUpload.Code != http.StatusOK || recUpload.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("expected 200 + CORS on POST /playtest/captures, got %d (%s)", recUpload.Code, recUpload.Body.String())
+	if recUpload.Code != http.StatusOK || recUpload.Header().Get("Access-Control-Allow-Origin") != svc.Origin() || recUpload.Header().Get("Vary") != "Origin" {
+		t.Fatalf("expected 200 + echoed Origin CORS on POST /playtest/captures, got %d headers=%+v (%s)", recUpload.Code, recUpload.Header(), recUpload.Body.String())
 	}
 	var uploadOut SaveCaptureOutput
 	if err := json.Unmarshal(recUpload.Body.Bytes(), &uploadOut); err != nil {
@@ -353,7 +367,6 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 		}
 	}
 
-	projectDir := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
 
 	svc, err := NewService(Config{
@@ -381,55 +394,72 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 		filepath.Join(fakeHome, ".config", "gcloud"),
 		"/etc",
 	} {
-		if _, err := svc.ListDir(blocked); err == nil {
-			t.Fatalf("expected FS jail to block ListDir(%q), but it succeeded", blocked)
+		if _, err := svc.ValidateWorkspacePath(blocked); err == nil {
+			t.Fatalf("expected FS jail to block ValidateWorkspacePath(%q), but it succeeded", blocked)
 		}
 	}
 
-	// Before any workspace is persisted, GetFsInfo defaults to a safe non-$HOME subfolder (e.g. ~/projects)
-	initialInfo := svc.GetFsInfo("")
-	if initialInfo.DefaultDir != safeProjectsDir || initialInfo.WorkspaceDir != "" || initialInfo.HomeDir != "" {
-		t.Fatalf("expected initial DefaultDir=%q WorkspaceDir=\"\" HomeDir=\"\", got %+v", safeProjectsDir, initialInfo)
-	}
-	// ParentDir of ~/projects must be nil so "Up" cannot climb into bare $HOME
-	projectsListed, err := svc.ListDir(safeProjectsDir)
-	if err != nil {
-		t.Fatalf("ListDir(%q) failed: %v", safeProjectsDir, err)
-	}
-	if projectsListed.ParentDir != nil {
-		t.Fatalf("expected nil ParentDir for %q so user cannot traverse into bare $HOME, got %q", safeProjectsDir, *projectsListed.ParentDir)
+	// Verify loopback Host header validation rejects non-loopback and empty Host headers (DNS rebinding guard)
+	for _, badHost := range []string{"", "   ", "evil.example.com", "127.0.0.1:1"} {
+		badHostReq := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/ref-template", nil)
+		badHostReq.Host = badHost
+		badHostReq.Header.Set("X-Playtest-Token", svc.Token())
+		badHostRec := httptest.NewRecorder()
+		svc.httpHandler().ServeHTTP(badHostRec, badHostReq)
+		if badHostRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for Host %q, got %d", badHost, badHostRec.Code)
+		}
 	}
 
-	// Explicit workspace starts at that project directory
-	fsInfo := svc.GetFsInfo(projectDir)
-	if fsInfo.DefaultDir != projectDir || fsInfo.WorkspaceDir != projectDir {
-		t.Fatalf("expected DefaultDir=%q WorkspaceDir=%q, got DefaultDir=%q WorkspaceDir=%q", projectDir, projectDir, fsInfo.DefaultDir, fsInfo.WorkspaceDir)
+	// Verify strict Origin validation rejects malicious origins on every route and never emits ACAO: *.
+	for _, route := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/playtest/ref-template"},
+		{http.MethodOptions, "/playtest/captures"},
+		{http.MethodPost, "/playtest/captures?filename=evil.png"},
+		{http.MethodGet, "/playtest/runner?demo=1&token=" + svc.Token()},
+		{http.MethodGet, "/playtest/sprite-image?path=/tmp/foo.png"},
+	} {
+		evilReq := httptest.NewRequest(route.method, svc.Origin()+route.path, nil)
+		evilReq.Header.Set("Origin", "https://evil.example.com")
+		evilReq.Header.Set("X-Playtest-Token", svc.Token())
+		evilRec := httptest.NewRecorder()
+		svc.httpHandler().ServeHTTP(evilRec, evilReq)
+		if evilRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for malicious Origin on %s %s, got %d", route.method, route.path, evilRec.Code)
+		}
+		if acao := evilRec.Header().Get("Access-Control-Allow-Origin"); acao == "*" {
+			t.Fatalf("must never emit Access-Control-Allow-Origin: * on %s %s", route.method, route.path)
+		}
 	}
 
-	// If an explicit workspace points to a missing directory, fall back to safeProjectsDir (never bare $HOME)
-	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
-	fsMissing := svc.GetFsInfo(missingDir)
-	if fsMissing.DefaultDir != safeProjectsDir || fsMissing.WorkspaceDir != "" {
-		t.Fatalf("expected missing workspace to fall back to %q, got DefaultDir=%q WorkspaceDir=%q", safeProjectsDir, fsMissing.DefaultDir, fsMissing.WorkspaceDir)
-	}
-
-	// Verify loopback Host header validation rejects non-loopback Host headers (DNS rebinding guard)
-	badHostReq := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/ref-template", nil)
-	badHostReq.Host = "evil.example.com"
-	badHostReq.Header.Set("X-Playtest-Token", svc.Token())
-	badHostRec := httptest.NewRecorder()
-	svc.httpHandler().ServeHTTP(badHostRec, badHostReq)
-	if badHostRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden for invalid Host header, got %d", badHostRec.Code)
-	}
-
-	// ListDir returns subdirectories and package defaults without legacy filter/files fields
-	listed, err := svc.ListDir(projectDir)
-	if err != nil {
-		t.Fatalf("ListDir(%q) failed: %v", projectDir, err)
-	}
-	if listed.DefaultPkg != "." || len(listed.Packages) == 0 {
-		t.Fatalf("unexpected ListDir result: %+v", listed)
+	// Verify "null", svc.Origin(), and empty Origin are accepted and never emit ACAO: *.
+	for _, tc := range []struct {
+		origin   string
+		wantACAO string
+	}{
+		{origin: "null", wantACAO: "null"},
+		{origin: svc.Origin(), wantACAO: svc.Origin()},
+		{origin: "", wantACAO: ""},
+	} {
+		req := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/ref-template", nil)
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		req.Header.Set("X-Playtest-Token", svc.Token())
+		rec := httptest.NewRecorder()
+		svc.httpHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for Origin %q, got %d (%s)", tc.origin, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != tc.wantACAO || got == "*" {
+			t.Fatalf("Origin %q: expected ACAO=%q (never *), got %q", tc.origin, tc.wantACAO, got)
+		}
+		if rec.Header().Get("Vary") != "Origin" {
+			t.Fatalf("Origin %q: expected Vary: Origin, got %q", tc.origin, rec.Header().Get("Vary"))
+		}
 	}
 
 	// Antigravity git worktrees and arbitrary project folders under $HOME work without hardcoded allowlist blocks
@@ -442,13 +472,6 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(worktreeDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
-	}
-	wtListed, err := svc.ListDir(worktreeDir)
-	if err != nil {
-		t.Fatalf("expected ListDir on Antigravity worktree %q to succeed, got: %v", worktreeDir, err)
-	}
-	if !wtListed.HasGoMod || wtListed.DefaultPkg != "." {
-		t.Fatalf("unexpected worktree ListDir result: %+v", wtListed)
 	}
 	wtResolved, err := svc.ResolveWorkspace(worktreeDir, "")
 	if err != nil {
@@ -478,25 +501,51 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 	}
 }
 
+func TestDefaultDataDirUsesUserCacheDir(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(fakeHome, ".cache"))
+
+	wantCacheDir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatalf("os.UserCacheDir failed: %v", err)
+	}
+	wantDataDir := filepath.Join(wantCacheDir, "game-studio")
+
+	svc, err := NewService(Config{})
+	if err != nil {
+		t.Fatalf("NewService(Config{}) failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	if svc.DataDir() != wantDataDir {
+		t.Fatalf("expected default DataDir %q, got %q", wantDataDir, svc.DataDir())
+	}
+}
+
 func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "prefs-data")
-	probeDone := make(chan struct{}, 1)
+	var probeCalls atomic.Int32
+	probeDone := make(chan struct{}, 4)
 	svc, err := NewService(Config{
 		DataDir:      dataDir,
 		BuildTimeout: 30 * time.Second,
-		EnvInspector: func(_ context.Context, envPath string) EnvStatus {
+		SettingsInspector: func(_ context.Context, envPath string) AppSettingsOutput {
+			probeCalls.Add(1)
 			select {
 			case probeDone <- struct{}{}:
 			default:
 			}
-			return EnvStatus{
-				GenAIMode:       "Gemini API key",
-				GenAIBackend:    "Gemini Developer API",
-				GenAISource:     envPath,
-				GenAIEnvPath:    envPath,
-				GenAIConfigured: true,
-				GoToolchain:     "go1.26",
-				WasmReady:       true,
+			return AppSettingsOutput{
+				EnvPath:   envPath,
+				EnvExists: true,
+				Auth: AppAuthStatus{
+					Configured: true,
+					Backend:    "gemini_api",
+					Source:     envPath,
+				},
+				GoToolchain: "go1.26",
+				WasmReady:   true,
 			}
 		},
 	})
@@ -505,15 +554,26 @@ func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
 	}
 	defer func() { _ = svc.Close() }()
 
-	// Verify background startup probe warms EnvStatus asynchronously.
+	// Verify background startup probe warms AppSettingsOutput asynchronously exactly once.
 	select {
 	case <-probeDone:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("expected background EnvInspector probe to run at service startup")
+		t.Fatalf("expected background SettingsInspector probe to run at service startup")
 	}
-	envSt := svc.GetEnvStatus(context.Background(), false)
-	if !envSt.GenAIConfigured || envSt.GenAIEnvPath != svc.EnvFilePath() {
-		t.Fatalf("unexpected warmed EnvStatus: %+v", envSt)
+
+	// SetSettingsInspectorIfUnset must NOT overwrite the existing inspector or spawn a second startup probe.
+	svc.SetSettingsInspectorIfUnset(func(_ context.Context, envPath string) AppSettingsOutput {
+		probeCalls.Add(100)
+		return AppSettingsOutput{EnvPath: envPath}
+	})
+	time.Sleep(50 * time.Millisecond)
+	if got := probeCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 startup probe (SetSettingsInspectorIfUnset must be a no-op when set), got %d", got)
+	}
+
+	appSt := svc.GetAppSettings(context.Background(), false)
+	if !appSt.Auth.Configured || appSt.EnvPath != svc.EnvFilePath() || appSt.Auth.Backend != "gemini_api" {
+		t.Fatalf("unexpected warmed AppSettingsOutput: %+v", appSt)
 	}
 
 	muted := true
@@ -608,11 +668,86 @@ func TestSpriteImportHTTPStreamsToCanonicalCheckoutDir(t *testing.T) {
 		t.Fatalf("decode sprite-import response: %v", err)
 	}
 	wantPath := filepath.Join(wsDir, "assets", "raw", "paprika", "paprika_reference_import.png")
-	if out.Path != wantPath || out.Filename != "paprika_reference_import.png" || !strings.Contains(out.URL, "/playtest/sprite-image") {
+	if out.Path != wantPath || out.Filename != "paprika_reference_import.png" || !strings.Contains(out.URL, "/playtest/sprite-image?workspace=") {
 		t.Fatalf("unexpected sprite-import output: %+v (want path %q)", out, wantPath)
 	}
 	diskBytes, err := os.ReadFile(wantPath)
 	if err != nil || !bytes.Equal(diskBytes, pngStub) {
 		t.Fatalf("imported bytes mismatch on disk: err=%v len=%d", err, len(diskBytes))
+	}
+}
+
+func TestSpriteImageHTTPConfinementAndRejectsJSON(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "img-data")
+	wsDir := filepath.Join(t.TempDir(), "game-ws")
+	outsideDir := filepath.Join(t.TempDir(), "outside")
+	for _, d := range []string{wsDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc, err := NewService(Config{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	pngStub := []byte("\x89PNG\r\n\x1a\nsprite")
+	wsPng := filepath.Join(wsDir, "hero.png")
+	wsJson := filepath.Join(wsDir, "hero.json")
+	dataPng := filepath.Join(dataDir, "cached.png")
+	outsidePng := filepath.Join(outsideDir, "secret.png")
+	for _, f := range []struct {
+		p string
+		b []byte
+	}{
+		{wsPng, pngStub},
+		{wsJson, []byte(`{"secret":true}`)},
+		{dataPng, pngStub},
+		{outsidePng, pngStub},
+	} {
+		if err := os.WriteFile(f.p, f.b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	handler := svc.httpHandler()
+	doGet := func(rawURL string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, rawURL, nil)
+		req.Header.Set("X-Playtest-Token", svc.Token())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Missing workspace query param -> 400
+	if rec := doGet(svc.Origin() + "/playtest/sprite-image?path=" + url.QueryEscape(wsPng)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 without workspace param, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. JSON file inside workspace -> 400 (never serve .json via sprite-image)
+	if rec := doGet(svc.SpriteImageURL(wsDir, wsJson)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for .json file on /playtest/sprite-image, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. PNG outside workspace and dataDir -> 403
+	if rec := doGet(svc.SpriteImageURL(wsDir, outsidePng)); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for out-of-workspace PNG, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. Relative traversal escaping workspace -> 403
+	if rec := doGet(svc.SpriteImageURL(wsDir, "../outside/secret.png")); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for traversal path, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 5. Valid PNG inside workspace -> 200 image/png
+	if rec := doGet(svc.SpriteImageURL(wsDir, wsPng)); rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("expected 200 image/png for workspace PNG, got %d ct=%q (%s)", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+
+	// 6. Valid PNG inside dataDir -> 200 image/png
+	if rec := doGet(svc.SpriteImageURL(wsDir, dataPng)); rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("expected 200 image/png for dataDir PNG, got %d ct=%q (%s)", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
 	}
 }

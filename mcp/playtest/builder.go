@@ -200,7 +200,6 @@ func (s *Service) CompileGoWasm(ctx context.Context, workspace, pkg string) (Bui
 	s.buildsMu.Lock()
 	s.builds[buildID] = rec
 	s.buildOrder = append(s.buildOrder, buildID)
-	s.latestBuildID = buildID
 	for len(s.buildOrder) > maxWasmBuilds {
 		oldest := s.buildOrder[0]
 		s.buildOrder = s.buildOrder[1:]
@@ -230,37 +229,27 @@ func (s *Service) CompileGoWasm(ctx context.Context, workspace, pkg string) (Bui
 
 func (s *Service) resolveCompiledWasm(buildID string) (wasmBuildRecord, error) {
 	id := strings.TrimSpace(strings.ToLower(buildID))
-	if id != "" {
-		if !buildIDRegex.MatchString(id) {
-			return wasmBuildRecord{}, fmt.Errorf("invalid buildId %q: must be a valid UUID", buildID)
-		}
-		s.buildsMu.RLock()
-		rec, ok := s.builds[id]
-		s.buildsMu.RUnlock()
-		if ok {
-			if _, err := os.Stat(rec.wasmPath); err == nil {
-				return rec, nil
-			}
-		}
-		diskPath := filepath.Join(s.dataDir, "wasm-cache", id+".wasm")
-		if st, err := os.Stat(diskPath); err == nil && !st.IsDir() {
-			return wasmBuildRecord{
-				buildID:   id,
-				wasmPath:  diskPath,
-				wasmBytes: st.Size(),
-			}, nil
-		}
-		return wasmBuildRecord{}, fmt.Errorf("compiled WASM binary not found for buildId %q", buildID)
+	if id == "" {
+		return wasmBuildRecord{}, fmt.Errorf("missing buildId query parameter")
 	}
-
+	if !buildIDRegex.MatchString(id) {
+		return wasmBuildRecord{}, fmt.Errorf("invalid buildId %q: must be a valid UUID", buildID)
+	}
 	s.buildsMu.RLock()
-	latest := s.latestBuildID
-	rec, ok := s.builds[latest]
+	rec, ok := s.builds[id]
 	s.buildsMu.RUnlock()
 	if ok {
 		if _, err := os.Stat(rec.wasmPath); err == nil {
 			return rec, nil
 		}
 	}
-	return wasmBuildRecord{}, fmt.Errorf("no compiled WASM binary available; run playtest_build first")
+	diskPath := filepath.Join(s.dataDir, "wasm-cache", id+".wasm")
+	if st, err := os.Stat(diskPath); err == nil && !st.IsDir() {
+		return wasmBuildRecord{
+			buildID:   id,
+			wasmPath:  diskPath,
+			wasmBytes: st.Size(),
+		}, nil
+	}
+	return wasmBuildRecord{}, fmt.Errorf("compiled WASM binary not found for buildId %q", buildID)
 }
