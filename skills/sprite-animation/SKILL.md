@@ -12,7 +12,7 @@ metadata:
   category: game-dev
   tags: "animation, sprites, sprite-animate, sprite-normalize, pixel-process, gait-qc, pixel-art, 2d-hd, creatures, props"
   author: Daniela Petruzalek (daniela@danicat.dev)
-  version: "0.9.0"
+  version: "0.9.1"
 ---
 
 # Sprite Animation for Characters, Creatures, and Props (`sprite-animation`)

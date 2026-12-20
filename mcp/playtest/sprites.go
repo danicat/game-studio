@@ -33,6 +33,7 @@ import (
 	"strings"
 
 	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/mcp-app-kit/pathguard"
 	_ "golang.org/x/image/webp"
 )
 
@@ -766,25 +767,7 @@ func (s *Service) SpliceChromaSheetCell(chromaPngPath string, cellRect image.Rec
 	if err := png.Encode(&outBuf, canvas); err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(safeChroma), ".chroma-splice-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(outBuf.Bytes()); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, safeChroma); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return pathguard.WriteFileAtomic(safeChroma, outBuf.Bytes(), 0o644)
 }
 
 // CompactStripExcludingFrames copies only non-excluded cells from a grid PNG into outPath and returns the remaining column count.

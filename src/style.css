@@ -27,8 +27,9 @@
  * - All blends use color-mix(in oklab, ...) to avoid neutral hue artifacts.
  * ========================================================================== */
 
-:root {
-  color-scheme: light dark;
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
 
   --ui-font-sans: var(
     --font-sans,
@@ -77,15 +78,12 @@
   --ui-danger: var(--color-ring-danger, #BE123C);
 
   /* Strict Opaque Elevation Ramp (derived from opaque --ui-surface, never translucent tertiary) */
-  --ui-surface-lowest: var(--ui-bg-base);
-  --ui-surface: var(--ui-bg-elevated);
   --ui-surface-container: color-mix(in oklab, var(--ui-surface) 95%, var(--cv-plum));
   --ui-surface-high: color-mix(in oklab, var(--ui-surface) 90%, var(--cv-plum));
   --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 97%, var(--cv-cream));
 
   /* Cat-Verse Studio Mat & Artboard Frame (Light: warm airy paper + subtle dot grid) */
   --ui-stage-mat: color-mix(in oklab, var(--ui-bg-base) 88%, var(--cv-cream));
-  --ui-stage-bg: var(--ui-stage-mat);
   --ui-stage-dot: color-mix(in oklab, var(--cv-plum) 11%, transparent);
   --ui-artboard-bg: var(--ui-surface);
   --ui-artboard-border: color-mix(in oklab, var(--cv-plum) 16%, var(--ui-border-strong-base));
@@ -127,13 +125,14 @@
   --ui-danger-border: color-mix(in oklab, var(--ui-danger) 40%, var(--ui-outline-subtle));
   --ui-danger-fg: #9F1239;
 
-  /* Soft Shadows & Radii */
+  /* Soft Shadows, Radii & Backdrop */
   --ui-shadow-sm: var(--shadow-sm, 0 1px 2px rgba(74, 53, 94, 0.06));
   --ui-shadow-md: var(--shadow-md, 0 4px 14px rgba(74, 53, 94, 0.1));
   --ui-shadow-lg: var(--shadow-lg, 0 14px 32px rgba(74, 53, 94, 0.18));
   --ui-radius-sm: 6px;
   --ui-radius-md: 9px;
   --ui-radius-lg: 14px;
+  --ui-backdrop: rgba(24, 18, 36, 0.45);
 
   /* Scrollbars & Form Accent */
   --ui-scrollbar-track: transparent;
@@ -144,9 +143,9 @@
   user-select: none;
 }
 
-/* Dark host theme */
-html[data-theme="dark"],
-html.dark {
+/* Dark host theme (specificity 0,2,0 matches kit tokens.css and wins by source order) */
+:root[data-theme="dark"],
+:root.dark {
   color-scheme: dark;
   --ui-bg-base: var(--color-background-primary, #11131B);
   --ui-bg-elevated: var(--color-background-secondary, #181B26);
@@ -163,15 +162,12 @@ html.dark {
   --ui-danger: var(--color-ring-danger, #FB7185);
 
   /* Opaque Dark Elevation Ramp (derived from opaque --ui-surface) */
-  --ui-surface-lowest: var(--ui-bg-base);
-  --ui-surface: var(--ui-bg-elevated);
   --ui-surface-container: color-mix(in oklab, var(--ui-surface) 93%, var(--cv-periwinkle));
   --ui-surface-high: color-mix(in oklab, var(--ui-surface) 86%, var(--cv-periwinkle));
   --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 90%, #FFFFFF);
 
   /* Dark Studio Mat & Artboard Frame */
   --ui-stage-mat: color-mix(in oklab, var(--ui-bg-base) 93%, #1E182E);
-  --ui-stage-bg: var(--ui-stage-mat);
   --ui-stage-dot: color-mix(in oklab, var(--cv-periwinkle) 10%, transparent);
   --ui-artboard-bg: color-mix(in oklab, var(--ui-surface) 92%, #0B0D14);
   --ui-artboard-border: color-mix(in oklab, var(--cv-periwinkle) 18%, var(--ui-border-strong-base));
@@ -210,14 +206,81 @@ html.dark {
   --ui-danger-border: color-mix(in oklab, var(--cv-strawberry) 42%, transparent);
   --ui-danger-fg: var(--cv-strawberry);
 
+  --ui-backdrop: rgba(8, 10, 18, 0.68);
   --ui-shadow-sm: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.32));
   --ui-shadow-md: var(--shadow-md, 0 6px 16px rgba(0, 0, 0, 0.42));
   --ui-shadow-lg: var(--shadow-lg, 0 14px 32px rgba(0, 0, 0, 0.56));
   --ui-scrollbar-thumb: color-mix(in oklab, var(--cv-periwinkle) 28%, transparent);
 }
 
+/* OS dark-mode first paint before ui/initialize resolves data-theme (matches kit tokens.css 0,2,0) */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --ui-bg-base: var(--color-background-primary, #11131B);
+    --ui-bg-elevated: var(--color-background-secondary, #181B26);
+    --ui-fg: var(--color-text-primary, #F4F1F8);
+    --ui-fg-secondary: var(--color-text-secondary, #CEC8DB);
+    --ui-fg-muted: var(--color-text-tertiary, #968FA8);
+    --ui-border-base: var(--color-border-primary, #282D3F);
+    --ui-border-strong-base: var(--color-border-secondary, #3B425C);
+    --ui-accent: var(--color-ring-primary, #7B66AD);
+    --ui-on-accent: var(--color-text-inverse, #FFFFFF);
+    --ui-info: var(--color-ring-info, #818CF8);
+    --ui-success: var(--color-ring-success, #34D399);
+    --ui-warning: var(--color-ring-warning, #FBBF24);
+    --ui-danger: var(--color-ring-danger, #FB7185);
+
+    --ui-surface-container: color-mix(in oklab, var(--ui-surface) 93%, var(--cv-periwinkle));
+    --ui-surface-high: color-mix(in oklab, var(--ui-surface) 86%, var(--cv-periwinkle));
+    --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 90%, #FFFFFF);
+
+    --ui-stage-mat: color-mix(in oklab, var(--ui-bg-base) 93%, #1E182E);
+    --ui-stage-dot: color-mix(in oklab, var(--cv-periwinkle) 10%, transparent);
+    --ui-artboard-bg: color-mix(in oklab, var(--ui-surface) 92%, #0B0D14);
+    --ui-artboard-border: color-mix(in oklab, var(--cv-periwinkle) 18%, var(--ui-border-strong-base));
+    --ui-artboard-shadow:
+      0 2px 6px rgba(0, 0, 0, 0.36),
+      0 14px 34px rgba(0, 0, 0, 0.48);
+
+    --ui-checker-a: #222634;
+    --ui-checker-b: #181B26;
+
+    --ui-tooltip-bg: #F8FAFC;
+    --ui-tooltip-fg: #0F172A;
+    --ui-tooltip-border: #CBD5E1;
+    --ui-tooltip-kbd-bg: #E2E8F0;
+    --ui-tooltip-kbd-fg: #1E293B;
+    --ui-tooltip-kbd-border: #94A3B8;
+
+    --ui-tonal-bg: color-mix(in oklab, var(--cv-periwinkle) 18%, var(--ui-surface));
+    --ui-tonal-bg-hover: color-mix(in oklab, var(--cv-periwinkle) 26%, var(--ui-surface));
+    --ui-tonal-border: color-mix(in oklab, var(--cv-periwinkle) 36%, var(--ui-outline-subtle));
+    --ui-tonal-fg: #E0E7FF;
+    --ui-accent-hover: color-mix(in oklab, var(--ui-accent) 88%, #FFFFFF);
+
+    --ui-success-bg: color-mix(in oklab, var(--cv-pistachio) 16%, var(--ui-surface));
+    --ui-success-border: color-mix(in oklab, var(--cv-pistachio) 38%, transparent);
+    --ui-success-fg: var(--cv-pistachio);
+
+    --ui-warning-bg: color-mix(in oklab, var(--cv-apricot) 18%, var(--ui-surface));
+    --ui-warning-border: color-mix(in oklab, var(--cv-apricot) 40%, transparent);
+    --ui-warning-fg: var(--cv-lemon);
+
+    --ui-danger-bg: color-mix(in oklab, var(--cv-strawberry) 18%, var(--ui-surface));
+    --ui-danger-border: color-mix(in oklab, var(--cv-strawberry) 42%, transparent);
+    --ui-danger-fg: var(--cv-strawberry);
+
+    --ui-backdrop: rgba(8, 10, 18, 0.68);
+    --ui-shadow-sm: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.32));
+    --ui-shadow-md: var(--shadow-md, 0 6px 16px rgba(0, 0, 0, 0.42));
+    --ui-shadow-lg: var(--shadow-lg, 0 14px 32px rgba(0, 0, 0, 0.56));
+    --ui-scrollbar-thumb: color-mix(in oklab, var(--cv-periwinkle) 28%, transparent);
+  }
+}
+
 /* Explicit User Appearance Overrides (decoupled from host inline CSS variables) */
-html[data-theme-source="user"][data-theme="light"] {
+:root[data-theme-source="user"][data-theme="light"] {
   color-scheme: light;
   --ui-bg-base: #FAF7F2;
   --ui-bg-elevated: #FFFFFF;
@@ -232,44 +295,12 @@ html[data-theme-source="user"][data-theme="light"] {
   --ui-success: #15803D;
   --ui-warning: #B45309;
   --ui-danger: #BE123C;
-  --ui-surface-lowest: #FAF7F2;
-  --ui-surface: #FFFFFF;
-  --ui-surface-container: #F5F1EC;
-  --ui-surface-high: #ECE6DF;
-  --ui-surface-highest: #FFFDFB;
-  --ui-stage-mat: #F6F2EB;
-  --ui-stage-bg: #F6F2EB;
-  --ui-stage-dot: color-mix(in oklab, #4A355E 11%, transparent);
-  --ui-artboard-bg: #FFFFFF;
-  --ui-artboard-border: #D9CFE4;
-  --ui-artboard-shadow:
-    0 1px 3px rgba(74, 53, 94, 0.06),
-    0 10px 26px rgba(74, 53, 94, 0.09);
-  --ui-checker-a: #F7F4EE;
-  --ui-checker-b: #EAE3D8;
-  --ui-tooltip-bg: #18181B;
-  --ui-tooltip-fg: #F8FAFC;
-  --ui-tooltip-border: #3F3F46;
-  --ui-tooltip-kbd-bg: #27272A;
-  --ui-tooltip-kbd-fg: #E4E4E7;
-  --ui-tooltip-kbd-border: #52525B;
-  --ui-tonal-bg: #ECEFFE;
-  --ui-tonal-bg-hover: #DDE3FE;
-  --ui-tonal-border: #C3C8EE;
-  --ui-tonal-fg: #4A355E;
-  --ui-success-bg: #E7FAEE;
-  --ui-success-border: #9EE2B7;
-  --ui-success-fg: #14532D;
-  --ui-warning-bg: #FFF1E0;
-  --ui-warning-border: #F5C38A;
-  --ui-warning-fg: #854D0E;
-  --ui-danger-bg: #FEEAED;
-  --ui-danger-border: #F5A3B1;
-  --ui-danger-fg: #9F1239;
-  --ui-scrollbar-thumb: rgba(74, 53, 94, 0.24);
+  --ui-shadow-sm: 0 1px 2px rgba(74, 53, 94, 0.06);
+  --ui-shadow-md: 0 4px 14px rgba(74, 53, 94, 0.1);
+  --ui-shadow-lg: 0 14px 32px rgba(74, 53, 94, 0.18);
 }
 
-html[data-theme-source="user"][data-theme="dark"] {
+:root[data-theme-source="user"][data-theme="dark"] {
   color-scheme: dark;
   --ui-bg-base: #11131B;
   --ui-bg-elevated: #181B26;
@@ -284,41 +315,30 @@ html[data-theme-source="user"][data-theme="dark"] {
   --ui-success: #34D399;
   --ui-warning: #FBBF24;
   --ui-danger: #FB7185;
-  --ui-surface-lowest: #11131B;
-  --ui-surface: #181B26;
-  --ui-surface-container: #202433;
-  --ui-surface-high: #2A3044;
-  --ui-surface-highest: #272B3C;
-  --ui-stage-mat: #131520;
-  --ui-stage-bg: #131520;
-  --ui-stage-dot: color-mix(in oklab, #C7D2FE 10%, transparent);
-  --ui-artboard-bg: #161924;
-  --ui-artboard-border: #383F59;
-  --ui-artboard-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.36),
-    0 14px 34px rgba(0, 0, 0, 0.48);
-  --ui-checker-a: #222634;
-  --ui-checker-b: #181B26;
-  --ui-tooltip-bg: #F8FAFC;
-  --ui-tooltip-fg: #0F172A;
-  --ui-tooltip-border: #CBD5E1;
-  --ui-tooltip-kbd-bg: #E2E8F0;
-  --ui-tooltip-kbd-fg: #1E293B;
-  --ui-tooltip-kbd-border: #94A3B8;
-  --ui-tonal-bg: #292E46;
-  --ui-tonal-bg-hover: #333A57;
-  --ui-tonal-border: #555E88;
-  --ui-tonal-fg: #E0E7FF;
-  --ui-success-bg: #193129;
-  --ui-success-border: #2F6F54;
-  --ui-success-fg: #86EFAC;
-  --ui-warning-bg: #32281D;
-  --ui-warning-border: #785A2D;
-  --ui-warning-fg: #FEF08A;
-  --ui-danger-bg: #361F29;
-  --ui-danger-border: #7F394D;
-  --ui-danger-fg: #FDA4AF;
-  --ui-scrollbar-thumb: rgba(199, 210, 254, 0.28);
+  --ui-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --ui-shadow-md: 0 6px 16px rgba(0, 0, 0, 0.42);
+  --ui-shadow-lg: 0 14px 32px rgba(0, 0, 0, 0.56);
+}
+
+/* Shared surface & kit token aliases (specificity 0,2,0 beats kit tokens.css by source order) */
+:root,
+:root[data-theme="light"],
+:root[data-theme="dark"],
+:root.dark,
+:root:not([data-theme]) {
+  --ui-surface-lowest: var(--ui-bg-base);
+  --ui-surface: var(--ui-bg-elevated);
+  --ui-stage-bg: var(--ui-stage-mat);
+  --ui-bg: var(--ui-bg-base);
+  --ui-surface-subtle: var(--ui-surface-container);
+  --ui-text: var(--ui-fg);
+  --ui-text-secondary: var(--ui-fg-secondary);
+  --ui-text-muted: var(--ui-fg-muted);
+  --ui-text-inverse: var(--ui-on-accent);
+  --ui-border: var(--ui-border-strong-base);
+  --ui-border-subtle: var(--ui-border-base);
+  --ui-ring: var(--ui-accent);
+  --ui-accent-fg: var(--ui-on-accent);
 }
 
 /* ============================================================================
@@ -1099,8 +1119,21 @@ body {
   display: none;
 }
 
-.ready-unbound-hint {
+#ready-unbound-panel .kit-connect-card {
   margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  max-width: none;
+  gap: 10px;
+}
+
+#ready-unbound-panel .kit-connect-header {
+  display: none;
+}
+
+#ready-unbound-panel .kit-connect-description {
   font-size: 12px;
   line-height: 1.5;
   color: var(--ui-fg-secondary);
@@ -2050,16 +2083,11 @@ body {
  * ========================================================================== */
 
 dialog.studio-dialog {
-  margin: auto;
   width: min(440px, calc(100vw - 24px));
-  max-height: calc(100vh - 32px);
-  border: 1px solid var(--ui-artboard-border);
+  border-color: var(--ui-artboard-border);
   border-radius: 16px;
   background-color: var(--ui-surface);
   color: var(--ui-fg);
-  box-shadow: var(--ui-shadow-lg);
-  padding: 0;
-  overflow: hidden;
 }
 
 dialog.studio-dialog[open] {
@@ -2068,22 +2096,17 @@ dialog.studio-dialog[open] {
 }
 
 dialog.studio-dialog::backdrop {
-  background: rgba(24, 18, 36, 0.45);
+  background: var(--ui-backdrop);
   backdrop-filter: blur(3px);
 }
 
-.dialog-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+dialog.studio-dialog .kit-settings-header {
   padding: 12px 14px;
   border-bottom: 1px solid var(--ui-outline-subtle);
   background-color: var(--ui-surface);
-  flex-shrink: 0;
 }
 
-.dialog-title {
+dialog.studio-dialog .kit-settings-title {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -2092,13 +2115,9 @@ dialog.studio-dialog::backdrop {
   color: var(--ui-fg);
 }
 
-.dialog-body {
+dialog.studio-dialog .kit-settings-body {
   padding: 14px;
-  display: flex;
-  flex-direction: column;
   gap: 14px;
-  overflow-y: auto;
-  flex: 1 1 auto;
 }
 
 .dialog-footer {
@@ -3386,7 +3405,7 @@ dialog.studio-dialog::backdrop {
 }
 
 /* ============================================================================
- * Unified 2-Tab Configure AI Support Gate (Opaque Cat-Verse Card)
+ * Unified 2-Tab Configure AI Support Gate Overlay (backed by kit auth-setup.css)
  * ========================================================================== */
 
 .auth-setup-host {
@@ -3394,181 +3413,16 @@ dialog.studio-dialog::backdrop {
   inset: 0;
   z-index: 900;
   display: flex;
+  container-type: inline-size;
+  container-name: auth-setup;
 }
 
-.auth-setup-backdrop {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px 16px;
+.auth-setup-host .kit-auth-setup {
+  background-color: var(--ui-stage-mat);
+  background-image: radial-gradient(circle, var(--ui-stage-dot) 1px, transparent 1px);
+  background-size: 16px 16px;
+  background-position: 8px 8px;
   overflow-y: auto;
-}
-
-.auth-setup-card {
-  width: 100%;
-  max-width: 440px;
-  background: var(--ui-surface);
-  color: var(--ui-fg);
-  border: 1px solid var(--ui-artboard-border);
-  border-radius: 14px;
-  box-shadow: var(--ui-artboard-shadow);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-.auth-setup-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 16px 16px 12px;
-}
-
-.auth-setup-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.auth-setup-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 650;
-  line-height: 1.25;
-  color: var(--ui-fg);
-}
-
-.auth-setup-subtitle {
-  margin: 2px 0 0;
-  font-size: 12px;
-  color: var(--ui-fg-secondary);
-}
-
-.auth-setup-tabs {
-  padding: 0 16px;
-}
-
-.auth-setup-body {
-  padding: 16px;
-}
-
-.auth-setup-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.auth-setup-panel[hidden] {
-  display: none;
-}
-
-.auth-setup-copy {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--ui-fg-secondary);
-}
-
-.auth-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.auth-field-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ui-fg-secondary);
-}
-
-.studio-input {
-  width: 100%;
-  box-sizing: border-box;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--ui-border-strong-base);
-  background: var(--ui-surface-highest);
-  color: var(--ui-fg);
-  font-size: 12.5px;
-}
-
-.studio-input:focus {
-  outline: 2px solid var(--ui-accent);
-  outline-offset: 1px;
-  border-color: var(--ui-accent);
-}
-
-.auth-path-box,
-.auth-snippet-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px;
-  border-radius: 10px;
-  background: var(--ui-surface-container);
-  border: 1px solid var(--ui-border-base);
-}
-
-.auth-path-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.auth-path-value {
-  display: block;
-  font-size: 11.5px;
-  color: var(--ui-fg);
-  word-break: break-all;
-  user-select: all;
-}
-
-.auth-snippet-pre {
-  margin: 0;
-  padding: 8px 10px;
-  border-radius: 7px;
-  background: var(--ui-surface-highest);
-  border: 1px solid var(--ui-border-base);
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ui-fg);
-  overflow-x: auto;
-  user-select: all;
-}
-
-.auth-status-banner {
-  padding: 8px 10px;
-  border-radius: 8px;
-  font-size: 12px;
-  line-height: 1.4;
-  border: 1px solid var(--ui-border-base);
-  background: var(--ui-surface-container);
-  color: var(--ui-fg);
-  word-break: break-word;
-}
-
-.auth-status-banner.auth-status-ok {
-  border-color: color-mix(in oklab, var(--ui-success) 45%, var(--ui-border-base));
-  background: color-mix(in oklab, var(--ui-success) 10%, var(--ui-surface));
-  color: var(--ui-success);
-}
-
-.auth-status-banner.auth-status-err {
-  border-color: color-mix(in oklab, var(--ui-danger) 45%, var(--ui-border-base));
-  background: color-mix(in oklab, var(--ui-danger) 10%, var(--ui-surface));
-  color: var(--ui-danger);
-}
-
-.auth-setup-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 4px;
 }
 
 /* ============================================================================

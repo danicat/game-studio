@@ -16,15 +16,16 @@
 
 import {
   App,
-  applyDocumentTheme,
-  applyHostFonts,
-  applyHostStyleVariables,
   type McpUiDisplayMode,
   type McpUiDownloadFileRequest,
   type McpUiHostCapabilities,
   type McpUiHostContext,
   type McpUiMessageRequest,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
+import {
+  applyHostContext,
+  applyTheme,
+} from '@danicat/mcp-app-kit-ui/theme';
 
 declare const __APP_VERSION__: string | undefined;
 
@@ -243,10 +244,18 @@ let lastHostTheme: 'light' | 'dark' | undefined;
 let lastHostVariables: NonNullable<NonNullable<McpUiHostContext['styles']>['variables']> | undefined;
 const rpcQueue = new RpcConcurrencyQueue(3);
 
-function applyThemeToDocument(theme: 'light' | 'dark', source: 'host' | 'user'): void {
+function applyThemeToDocument(
+  theme: 'light' | 'dark',
+  source: 'host' | 'user',
+  styles?: McpUiHostContext['styles']
+): void {
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.themeSource = source;
-  applyDocumentTheme(theme);
+  if (source === 'host') {
+    applyHostContext({ theme, styles });
+  } else {
+    applyTheme(theme);
+  }
   const isLight = theme === 'light';
   document.documentElement.classList.toggle('light', isLight);
   document.documentElement.classList.toggle('dark', !isLight);
@@ -271,18 +280,12 @@ export function setThemePreference(
 ): void {
   themePreference = normalizeThemePreference(pref);
   const resolved = resolveEffectiveTheme(themePreference, lastHostTheme, getSystemPrefersDark());
-  applyThemeToDocument(resolved.theme, resolved.source);
-  if (resolved.source === 'host' && lastHostVariables) {
-    applyHostStyleVariables(lastHostVariables);
-  }
+  applyThemeToDocument(
+    resolved.theme,
+    resolved.source,
+    resolved.source === 'host' && lastHostVariables ? { variables: lastHostVariables } : undefined
+  );
   onThemeChange?.(resolved.theme);
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('studio-theme-change', {
-        detail: { theme: resolved.theme, source: resolved.source, preference: themePreference },
-      })
-    );
-  }
 }
 
 function applyContextStyles(
@@ -296,24 +299,16 @@ function applyContextStyles(
   if (ctx.styles?.variables) {
     lastHostVariables = { ...(lastHostVariables ?? {}), ...ctx.styles.variables };
   }
-  if (ctx.styles?.css?.fonts) {
-    applyHostFonts(ctx.styles.css.fonts);
-  }
 
   if (themePreference === 'host') {
     const resolved = resolveEffectiveTheme('host', lastHostTheme, getSystemPrefersDark());
-    applyThemeToDocument(resolved.theme, 'host');
-    if (ctx.styles?.variables) {
-      applyHostStyleVariables(ctx.styles.variables);
-    }
+    applyThemeToDocument(resolved.theme, 'host', {
+      variables: ctx.styles?.variables,
+      css: ctx.styles?.css,
+    });
     onThemeChange?.(resolved.theme);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('studio-theme-change', {
-          detail: { theme: resolved.theme, source: 'host', preference: 'host' },
-        })
-      );
-    }
+  } else if (ctx.styles?.css?.fonts) {
+    applyHostContext({ styles: { css: { fonts: ctx.styles.css.fonts } } });
   }
 }
 

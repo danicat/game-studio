@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/mcp-app-kit/pathguard"
 )
 
 const runnerCSPHeader = "default-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self';"
@@ -324,29 +325,7 @@ func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.MkdirAll(filepath.Dir(safeDst), 0o755); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create asset dir: %v", err))
-		return
-	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(safeDst), ".sprite-import-*.tmp")
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create temp file: %v", err))
-		return
-	}
-	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("write temp file: %v", err))
-		return
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("close temp file: %v", err))
-		return
-	}
-	if err := os.Rename(tmpPath, safeDst); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := pathguard.WriteFileAtomic(safeDst, data, 0o644); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("commit imported file: %v", err))
 		return
 	}

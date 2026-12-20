@@ -372,6 +372,12 @@ func GenerateImage(ctx context.Context, opts ImageOptions) (ImageGenerateReport,
 		}
 	}
 
+	if authOpts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, authOpts.Timeout)
+		defer cancel()
+	}
+
 	client, err := NewClient(ctx, authOpts)
 	if err != nil {
 		return ImageGenerateReport{}, err
@@ -741,7 +747,7 @@ func generateImageInteractions(ctx context.Context, client *genai.Client, cfg va
 		Body: operations.NewCreateInteractionRequestBody(reqBody),
 	})
 	if err != nil {
-		return nil, "", nil, "", wrapAPIError("generating image", cfg.modelID, err)
+		return nil, "", nil, "", wrapAPIError("generating image", cfg.modelID, clientBackend(client), err)
 	}
 	if err := checkInteractionResponse(res.Interaction); err != nil {
 		return nil, "", nil, "", err
@@ -932,7 +938,7 @@ func generateImageModels(ctx context.Context, client *genai.Client, cfg validate
 
 	resp, err := client.Models.GenerateContent(ctx, cfg.modelID, contents, genCfg)
 	if err != nil {
-		return nil, "", nil, wrapAPIError("generating image", cfg.modelID, err)
+		return nil, "", nil, wrapAPIError("generating image", cfg.modelID, clientBackend(client), err)
 	}
 
 	var outputs []generatedImagePart

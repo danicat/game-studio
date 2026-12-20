@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/danicat/mcp-app-kit/pathguard"
 )
 
 const (
@@ -58,27 +60,6 @@ func NormalizeTheme(theme string) string {
 	default:
 		return DefaultTheme
 	}
-}
-
-// AppAuthStatus summarizes read-only AI authentication state for standardized app_* settings tools.
-// Secret values (such as API keys) are never populated or returned.
-type AppAuthStatus struct {
-	Configured bool   `json:"configured"`
-	Backend    string `json:"backend"` // "gemini_enterprise" | "gemini_api" | "none"
-	Source     string `json:"source"`
-	Project    string `json:"project"`
-	Location   string `json:"location"`
-	Detail     string `json:"detail"`
-}
-
-// AppSettingsOutput is the standardized wire payload returned by app_get_settings,
-// app_configure_enterprise_auth, app_refresh_auth, and playtest_get_state.
-type AppSettingsOutput struct {
-	EnvPath     string        `json:"env_path"`
-	EnvExists   bool          `json:"env_exists"`
-	Auth        AppAuthStatus `json:"auth"`
-	GoToolchain string        `json:"go_toolchain,omitempty"`
-	WasmReady   bool          `json:"wasm_ready"`
 }
 
 // InspectGoToolchain verifies Go WASM compiler readiness for the read-only Settings status card.
@@ -125,22 +106,6 @@ type PersistedState struct {
 	Muted          bool   `json:"muted"`
 	DvrDurationSec int    `json:"dvrDurationSec,omitempty"`
 	Theme          string `json:"theme,omitempty"`
-}
-
-// PersistedStateView is the sanitized projection of PersistedState safe to return over MCP.
-type PersistedStateView struct {
-	Muted          bool   `json:"muted"`
-	DvrDurationSec int    `json:"dvrDurationSec,omitempty"`
-	Theme          string `json:"theme,omitempty"`
-}
-
-// Sanitized returns a secret-free copy of PersistedState for MCP tool responses.
-func (st PersistedState) Sanitized() PersistedStateView {
-	return PersistedStateView{
-		Muted:          st.Muted,
-		DvrDurationSec: ClampDvrDurationSec(st.DvrDurationSec),
-		Theme:          NormalizeTheme(st.Theme),
-	}
 }
 
 func defaultPersistedState() PersistedState {
@@ -197,18 +162,6 @@ func (s *stateStore) Get() PersistedState {
 	return s.state
 }
 
-func (s *stateStore) Reload() (PersistedState, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	st, err := readPersistedStateFile(s.filePath)
-	if err != nil {
-		return PersistedState{}, err
-	}
-	s.state = st
-	return s.state, nil
-}
-
 func (s *stateStore) Update(fn func(st *PersistedState)) (PersistedState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -225,28 +178,8 @@ func (s *stateStore) Update(fn func(st *PersistedState)) (PersistedState, error)
 		return PersistedState{}, fmt.Errorf("marshal preferences: %w", err)
 	}
 
-	tmpFile, err := os.CreateTemp(filepath.Dir(s.filePath), ".preferences-*.tmp")
-	if err != nil {
-		return PersistedState{}, fmt.Errorf("create temp preferences file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return PersistedState{}, fmt.Errorf("chmod temp preferences file: %w", err)
-	}
-	if _, err := tmpFile.Write(payload); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return PersistedState{}, fmt.Errorf("write temp preferences file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return PersistedState{}, fmt.Errorf("close temp preferences file: %w", err)
-	}
-	if err := os.Rename(tmpPath, s.filePath); err != nil {
-		_ = os.Remove(tmpPath)
-		return PersistedState{}, fmt.Errorf("rename temp preferences file: %w", err)
+	if err := pathguard.WriteFileAtomic(s.filePath, payload, 0o600); err != nil {
+		return PersistedState{}, fmt.Errorf("write preferences file: %w", err)
 	}
 
 	s.state = next

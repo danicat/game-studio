@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+import '@danicat/mcp-app-kit-ui/tokens.css';
+import '@danicat/mcp-app-kit-ui/primitives.css';
+import '@danicat/mcp-app-kit-ui/auth-setup.css';
 import './style.css';
 import { PlaytestStudioUI, StudioNotifier } from './ui/PlaytestStudioUI.ts';
 import {

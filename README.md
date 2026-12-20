@@ -35,20 +35,17 @@ When `bin/game-studio-mcp` is built locally inside the plugin folder, `bin/launc
 Procedural audio, pixel extraction, and WASM playtest run offline. To use `image_generate` (Nano Banana 3), `sprite_animate` (Gemini Omni 1.2 Flash), and `music_generate` (Lyria 3), Game Studio shows a centered 2-tab **Configure AI support** screen on first launch (and anytime under **Settings (`⌘,`) -> AI -> Configure AI support**):
 
 - **Enterprise / ADC**: Run `gcloud auth application-default login`, enter your Google Cloud Project ID and Location (`global`), click **Save**, click **Test**, and click **Continue**.
-- **API Key**: Add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY="your-api-key"` to the credentials file shown in the UI (or use the terminal CLI below), click **Refresh**, and click **Continue**.
+- **API Key**: Open Tab 2 of **Configure AI support** (or print the `.env` path with `node bin/launch.mjs setup auth --path`), add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY="your-api-key"` to that `.env` file, click **Refresh**, and click **Continue**.
 
 For terminal setup on macOS, Linux, or Windows:
 
 ```bash
-# Print credentials file path or check current status
+# Print credentials .env path or check current status
 node bin/launch.mjs setup auth --path
 node bin/launch.mjs setup auth --check
 
 # Configure Vertex AI / Gemini Enterprise
 node bin/launch.mjs setup auth --enterprise my-gcp-project --location global
-
-# Store a Gemini API key with hidden terminal input
-node bin/launch.mjs setup auth --set-secret GEMINI_API_KEY
 ```
 
 Run `./scripts/check_env.sh` to verify Go, `wasm_exec.js`, and optional tools.

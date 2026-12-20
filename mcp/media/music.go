@@ -345,7 +345,7 @@ func generateMusicInteractions(ctx context.Context, client *genai.Client, cfg va
 		}),
 	})
 	if err != nil {
-		return nil, "", "", wrapAPIError("generating music", cfg.modelID, err)
+		return nil, "", "", wrapAPIError("generating music", cfg.modelID, clientBackend(client), err)
 	}
 	if err := checkInteractionResponse(res.Interaction); err != nil {
 		return nil, "", "", err
@@ -407,7 +407,7 @@ func generateMusicModels(ctx context.Context, client *genai.Client, cfg validate
 
 	resp, err := client.Models.GenerateContent(ctx, cfg.modelID, contents, genCfg)
 	if err != nil {
-		return nil, "", "", wrapAPIError("generating music", cfg.modelID, err)
+		return nil, "", "", wrapAPIError("generating music", cfg.modelID, clientBackend(client), err)
 	}
 
 	var audioBytes []byte

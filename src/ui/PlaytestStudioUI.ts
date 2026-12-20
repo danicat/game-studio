@@ -15,6 +15,16 @@
  */
 
 import {
+  AuthSetupController,
+  createConfigureAISupportView,
+  type ConfigureAISupportViewHandle,
+} from '@danicat/mcp-app-kit-ui/auth-setup';
+import {
+  createConnectWorkspaceView,
+  type BindWaitBurstResult,
+  type ConnectWorkspaceViewHandle,
+} from '@danicat/mcp-app-kit-ui/bind';
+import {
   getWorkspacePath,
   setWorkspacePath,
   setWorkspaceGitMeta,
@@ -31,14 +41,16 @@ import {
   formatSpriteContextMessage,
   sendSpriteContextToChat,
   awaitWorkspaceBind,
-  generateBindToken,
-  requestBindWorkspaceFromAgent,
   savePreferences,
   appGetSettings,
+  appConfigureEnterpriseAuth,
+  appRefreshAuth,
+  toAuthStatusSnapshot,
   type AppSettingsOutput,
   type BuildWasmFailure,
   type GitWorkspaceMeta,
   type OpenPlaytestPayload,
+  type PlaytestAwaitBindPayload,
   type PlaytestStatePayload,
   type SpriteProjectListItem,
   type WorkspaceInfo,
@@ -48,6 +60,7 @@ import {
   getThemePreference,
   normalizeThemePreference,
   requestPlaytestDisplayMode,
+  sendPlaytestMessage,
   setThemePreference,
   type PlaytestHostCapabilities,
   type StudioThemePreference,
@@ -66,10 +79,36 @@ import {
   H264FrameScrubber,
   type Mp4FrameInput,
 } from '../engine/Mp4Encoder.ts';
-import { openStudioSettingsDialog } from './StudioModals.ts';
-import { AuthSetupView } from './AuthSetupView.ts';
+import {
+  closeStudioSettingsDialog,
+  isStudioSettingsDialogOpen,
+  openStudioSettingsDialog,
+} from './StudioModals.ts';
 import { ICONS, renderBrandLogoSvg } from './icons.ts';
 import { SpriteEditorView } from './SpriteEditorView.ts';
+
+async function copyTextWithFallback(text: string): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to execCommand fallback inside sandboxed iframes
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) {
+    throw new Error('Clipboard copy is blocked here.');
+  }
+}
 
 function escapeHtmlStatic(str: string): string {
   return String(str)
@@ -459,6 +498,100 @@ class FloatingTooltipController {
   }
 }
 
+export type ConnectWorkspaceTriggerOutcome =
+  | 'triggered'
+  | 'already-in-flight'
+  | 'already-bound'
+  | 'unavailable';
+
+/**
+ * Single Connect Workspace bind trigger shared by Zone 1 header pill, Zone 3 card, and Play.
+ * Delegates exclusively to the mounted kit `ConnectWorkspaceViewHandle` so concurrent clicks
+ * never send duplicate `[Game Studio · Connect Workspace]` messages or overlapping RPCs.
+ */
+export function triggerConnectWorkspaceView<T>(
+  view: ConnectWorkspaceViewHandle<T> | null,
+  canSendMessage: boolean
+): ConnectWorkspaceTriggerOutcome {
+  if (!canSendMessage || !view) {
+    return 'unavailable';
+  }
+  const state = view.getState();
+  if (state === 'connecting') {
+    return 'already-in-flight';
+  }
+  if (state === 'bound') {
+    return 'already-bound';
+  }
+  const btn = view.element.querySelector<HTMLButtonElement>('.kit-connect-actions button');
+  if (!btn || btn.disabled) {
+    return 'already-in-flight';
+  }
+  btn.click();
+  return 'triggered';
+}
+
+/**
+ * Synchronizes the hard first-launch AI gate against authoritative auth status.
+ * Opens or re-locks the gate with `allowDismiss: false` whenever `configured` is false,
+ * including when the gate is already open with a stale `allowDismiss: true`.
+ */
+export function syncAuthGateController(
+  controller: AuthSetupController,
+  settings: AppSettingsOutput | null,
+  canCallServerTools: boolean
+): void {
+  if (!canCallServerTools || !settings) {
+    return;
+  }
+  const snap = toAuthStatusSnapshot(settings);
+  const ctrlSnap = controller.getSnapshot();
+  if (!snap.configured && (!ctrlSnap.authSetupOpen || ctrlSnap.allowDismiss)) {
+    controller.open({
+      allowDismiss: false,
+      tab: ctrlSnap.authSetupOpen
+        ? ctrlSnap.activeTab
+        : snap.backend === 'gemini_api'
+          ? 'api_key'
+          : 'enterprise',
+    });
+  }
+}
+
+/**
+ * Opens Configure AI support from Settings after checking fresh server auth status
+ * so an externally deleted `.env` immediately locks `allowDismiss: false` (failing closed on error).
+ */
+export async function openAuthSetupWithFreshStatus(params: {
+  controller: AuthSetupController;
+  cachedSettings: AppSettingsOutput | null;
+  canCallServerTools: boolean;
+  fetchSettings: () => Promise<AppSettingsOutput>;
+  onSettingsLoaded?: (settings: AppSettingsOutput) => void;
+}): Promise<void> {
+  let settings = params.cachedSettings;
+  let allowDismiss = Boolean(toAuthStatusSnapshot(settings).configured);
+
+  if (params.canCallServerTools) {
+    try {
+      const fresh = await params.fetchSettings();
+      settings = fresh;
+      params.onSettingsLoaded?.(fresh);
+      allowDismiss = Boolean(toAuthStatusSnapshot(fresh).configured);
+    } catch {
+      // Fail closed when live auth status cannot be verified.
+      allowDismiss = false;
+    }
+  }
+
+  const snap = toAuthStatusSnapshot(settings);
+  params.controller.receiveStatusUpdate(snap);
+  params.controller.open({
+    allowDismiss,
+    tab: snap.backend === 'gemini_api' ? 'api_key' : 'enterprise',
+  });
+}
+
 export class PlaytestStudioUI {
   private headerEl: HTMLElement;
   private annotationBarEl: HTMLElement;
@@ -475,8 +608,7 @@ export class PlaytestStudioUI {
   private activeGitMeta: GitWorkspaceMeta | null = null;
   private workspaceSpriteProjects: SpriteProjectListItem[] = [];
   private checkoutDrawerOpen = false;
-  private isConnectingWorkspace = false;
-  private bindAbortController: AbortController | null = null;
+  private isOpeningAuthSetup = false;
   private activeDvrIndex = 0;
   private dvrDurationSec = 30;
   private pauseSyncPromise: Promise<void> | null = null;
@@ -487,8 +619,12 @@ export class PlaytestStudioUI {
   private lastBuildFailure: BuildWasmFailure | null = null;
   private hostCaps: PlaytestHostCapabilities = getHostCapabilities();
   private appSettings: AppSettingsOutput | null = null;
-  private authSetupOpen = false;
-  private authSetupView!: AuthSetupView;
+  private goToolchain = 'Checking...';
+  private wasmReady = false;
+  private authSetupHostEl: HTMLElement;
+  private authSetupController!: AuthSetupController;
+  private authSetupViewHandle!: ConfigureAISupportViewHandle;
+  private connectWorkspaceView: ConnectWorkspaceViewHandle<PlaytestAwaitBindPayload> | null = null;
   private studioMode: 'playtest' | 'sprites' = 'playtest';
   private lastPlaytestPanel: 'ready' | 'building' | 'game' | 'error' = 'ready';
   private spriteEditor!: SpriteEditorView;
@@ -523,30 +659,49 @@ export class PlaytestStudioUI {
     this.annotationBarEl = containers.annotationBarEl;
     this.viewportEl = containers.viewportEl;
     this.bugBarEl = containers.bugBarEl;
+    this.authSetupHostEl = containers.authSetupHostEl;
     this.tooltipCtrl = new FloatingTooltipController();
 
-    this.authSetupView = new AuthSetupView(containers.authSetupHostEl, {
-      onInteractionStart: () => {
-        this.authSetupOpen = true;
+    this.authSetupController = new AuthSetupController({
+      status: toAuthStatusSnapshot(null),
+      open: false,
+      allowDismiss: false,
+      bridge: {
+        configureEnterpriseAuth: async ({ project, location }) => {
+          const updated = await appConfigureEnterpriseAuth({ project, location });
+          this.appSettings = updated;
+          return {
+            status: toAuthStatusSnapshot(updated),
+            message: 'Saved. Select Test to verify your connection.',
+          };
+        },
+        refreshAuth: async ({ expected_backend }) => {
+          const fresh = await appRefreshAuth(expected_backend);
+          this.appSettings = fresh;
+          const snap = toAuthStatusSnapshot(fresh);
+          return {
+            ok: snap.configured,
+            status: snap,
+            message: snap.detail || undefined,
+          };
+        },
       },
-      onSettingsUpdated: (settings) => {
-        this.applyAppSettings(settings);
-      },
-      onContinue: () => {
-        this.authSetupOpen = false;
-        this.syncAuthGateUI();
-      },
-      onCancel: () => {
-        if (this.isAiAuthConfigured()) {
-          this.authSetupOpen = false;
-          this.syncAuthGateUI();
-        }
+      onStateChange: () => {
+        this.syncAuthHostVisibility();
       },
     });
+    this.authSetupViewHandle = createConfigureAISupportView({
+      controller: this.authSetupController,
+      copyText: copyTextWithFallback,
+    });
+    this.authSetupHostEl.innerHTML = '';
+    this.authSetupHostEl.appendChild(this.authSetupViewHandle.element);
+    this.syncAuthHostVisibility();
 
     this.renderHeader();
     this.renderAnnotationBar();
     this.renderViewport();
+    this.mountConnectWorkspaceView();
     this.renderAgentDock();
 
     const spritesToolbarEl = this.annotationBarEl.querySelector(
@@ -608,7 +763,11 @@ export class PlaytestStudioUI {
 
   public setHostCapabilities(caps: PlaytestHostCapabilities): void {
     this.hostCaps = caps;
+    this.connectWorkspaceView?.setCanSendMessage(caps.canMessage);
     this.updateChatCapabilitiesUI();
+    if (caps.canCallServerTools && this.appSettings) {
+      this.syncAuthGateUI();
+    }
   }
 
   private hasSpriteContext(): boolean {
@@ -816,6 +975,8 @@ export class PlaytestStudioUI {
 
     if (nextWS) {
       this.cancelPendingBind();
+    } else if (this.connectWorkspaceView?.getState() === 'bound') {
+      this.mountConnectWorkspaceView();
     }
 
     if (workspaceChanged || forceReset) {
@@ -866,6 +1027,14 @@ export class PlaytestStudioUI {
 
     if (nextWS !== prevWS) {
       setWorkspacePath(nextWS);
+    }
+
+    if (nextWS && this.connectWorkspaceView && this.connectWorkspaceView.getState() !== 'bound') {
+      this.connectWorkspaceView.notifyExternalBound({
+        bound: true,
+        workspace: nextWS,
+        pkg: info?.pkg,
+      });
     }
 
     if (workspaceChanged || forceReset) {
@@ -921,6 +1090,12 @@ export class PlaytestStudioUI {
     }
     if (typeof state.runnerOrigin === 'string' && state.runnerOrigin.trim()) {
       this.runner.setTrustedRunnerOrigin(state.runnerOrigin);
+    }
+    if (typeof state.goToolchain === 'string' && state.goToolchain.trim()) {
+      this.goToolchain = state.goToolchain.trim();
+    }
+    if (typeof state.wasmReady === 'boolean') {
+      this.wasmReady = state.wasmReady;
     }
     if (state.settings) {
       this.applyAppSettings(state.settings);
@@ -1001,6 +1176,8 @@ export class PlaytestStudioUI {
 
   public teardown(): void {
     this.cancelPendingBind();
+    this.connectWorkspaceView?.destroy();
+    this.connectWorkspaceView = null;
     this.isBuilding = false;
     this.isDockBusy = false;
     this.pauseSyncPromise = null;
@@ -1028,7 +1205,7 @@ export class PlaytestStudioUI {
     this.tooltipCtrl.hide();
     const ws = getWorkspacePath().trim();
     if (!ws) {
-      void this.handleConnectWorkspace();
+      this.triggerConnectWorkspace();
       return;
     }
     this.checkoutDrawerOpen = !this.checkoutDrawerOpen;
@@ -1120,134 +1297,109 @@ export class PlaytestStudioUI {
     });
   }
 
-  private cancelPendingBind(): void {
-    if (this.bindAbortController) {
-      this.bindAbortController.abort();
-      this.bindAbortController = null;
+  private readonly callBindWaitTool = async (
+    params: { bind_token: string; timeout_ms: number },
+    signal: AbortSignal
+  ): Promise<BindWaitBurstResult<PlaytestAwaitBindPayload>> => {
+    if (!this.hostCaps.canCallServerTools) {
+      return { status: 'error', message: 'MCP server tool calls are unavailable in this host.' };
     }
+    const res = await awaitWorkspaceBind(params.bind_token, params.timeout_ms, signal);
+    if (res?.bound && typeof res.workspace === 'string' && res.workspace.trim()) {
+      return { status: 'bound', payload: res };
+    }
+    return { status: 'pending' };
+  };
+
+  private mountConnectWorkspaceView(): void {
+    const unboundPanel = this.viewportEl.querySelector('#ready-unbound-panel') as HTMLElement | null;
+    if (!unboundPanel) return;
+
+    this.connectWorkspaceView?.destroy();
+    unboundPanel.innerHTML = '';
+
+    this.connectWorkspaceView = createConnectWorkspaceView<PlaytestAwaitBindPayload>({
+      appName: 'Game Studio',
+      entrypointTool: 'open_playtest',
+      canSendMessage: this.hostCaps.canMessage,
+      sendMessage: async (text) => {
+        await sendPlaytestMessage(text);
+        StudioNotifier.info('Waiting for chat agent to bind workspace...', 2600);
+      },
+      callWaitTool: this.callBindWaitTool,
+      burstMs: 15_000,
+      maxWaitMs: 45_000,
+      onBound: (payload) => {
+        const incomingWS = typeof payload?.workspace === 'string' ? payload.workspace.trim() : '';
+        if (!incomingWS || incomingWS === getWorkspacePath().trim()) {
+          return;
+        }
+        this.applyOpenPlaytestPayload(payload);
+        StudioNotifier.success(
+          `Connected ${this.formatProjectBadgeLabel(incomingWS, payload.pkg || '.')}.`,
+          2400
+        );
+      },
+    });
+
+    unboundPanel.appendChild(this.connectWorkspaceView.element);
   }
 
-  private async handleConnectWorkspace(): Promise<void> {
-    if (this.isConnectingWorkspace) return;
-    if (!this.hostCaps.canMessage) {
+  private cancelPendingBind(): void {
+    this.connectWorkspaceView?.cancel();
+  }
+
+  private triggerConnectWorkspace(): void {
+    const outcome = triggerConnectWorkspaceView(this.connectWorkspaceView, this.hostCaps.canMessage);
+    if (outcome === 'unavailable') {
       StudioNotifier.info(
         'Ask the agent in chat to open your project in Game Studio.',
         2800
       );
-      return;
-    }
-    this.cancelPendingBind();
-    const ctrl = new AbortController();
-    this.bindAbortController = ctrl;
-    const bindToken = generateBindToken();
-
-    this.isConnectingWorkspace = true;
-    this.updateHeaderInputsUI();
-    try {
-      await requestBindWorkspaceFromAgent(bindToken);
-      StudioNotifier.info('Waiting for chat agent to bind workspace...', 2600);
-
-      if (this.hostCaps.canCallServerTools) {
-        const maxAttempts = 3;
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          if (ctrl.signal.aborted || getWorkspacePath().trim()) {
-            break;
-          }
-          const res = await awaitWorkspaceBind(bindToken, 15000, ctrl.signal);
-          if (ctrl.signal.aborted || getWorkspacePath().trim()) {
-            break;
-          }
-          if (res?.bound && typeof res.workspace === 'string' && res.workspace.trim()) {
-            this.applyOpenPlaytestPayload(res);
-            StudioNotifier.success(
-              `Connected ${this.formatProjectBadgeLabel(res.workspace, res.pkg || '.')}.`,
-              2400
-            );
-            break;
-          }
-        }
-        if (!ctrl.signal.aborted && !getWorkspacePath().trim()) {
-          StudioNotifier.info(
-            'Still waiting for the agent. Click Connect Workspace again or open the tool card in chat.',
-            3600
-          );
-        }
-      }
-    } catch (err: any) {
-      if (ctrl.signal.aborted || err?.name === 'AbortError') {
-        return;
-      }
-      StudioNotifier.error('Failed to connect workspace', err?.message || String(err));
-    } finally {
-      if (this.bindAbortController === ctrl) {
-        this.bindAbortController = null;
-      }
-      this.isConnectingWorkspace = false;
-      this.updateHeaderInputsUI();
     }
   }
 
-  private isAiAuthConfigured(): boolean {
-    return Boolean(this.appSettings?.auth?.configured);
+  private syncAuthHostVisibility(): void {
+    const isOpen = this.authSetupController.getSnapshot().authSetupOpen;
+    this.authSetupHostEl.classList.toggle('hidden', !isOpen);
   }
 
   public applyAppSettings(settings: AppSettingsOutput): void {
     this.appSettings = settings;
+    this.authSetupController.receiveStatusUpdate(toAuthStatusSnapshot(settings));
     this.syncAuthGateUI();
   }
 
   private syncAuthGateUI(): void {
-    if (!this.hostCaps.canCallServerTools) {
-      return;
-    }
-    const settings = this.appSettings;
-    if (!settings) {
-      return;
-    }
-    const configured = Boolean(settings.auth?.configured);
-    if (!configured) {
-      if (!this.authSetupView.isVisible()) {
-        this.authSetupView.open(settings, { canCancel: false });
-      } else {
-        this.authSetupView.updateSettings(settings);
-      }
-      return;
-    }
-    if (this.authSetupOpen) {
-      this.authSetupView.updateSettings(settings);
-      return;
-    }
-    this.authSetupView.hide();
+    syncAuthGateController(
+      this.authSetupController,
+      this.appSettings,
+      this.hostCaps.canCallServerTools
+    );
   }
 
-  private openAuthSetupFromSettings(): void {
-    this.authSetupOpen = true;
-    const current: AppSettingsOutput = this.appSettings || {
-      env_path: '~/.gemini/antigravity/plugin_data/game-studio/.env',
-      env_exists: false,
-      auth: {
-        configured: false,
-        backend: 'none',
-        source: 'None',
-        project: '',
-        location: 'global',
-        detail: '',
-      },
-    };
-    this.authSetupView.open(current, { canCancel: Boolean(current.auth.configured) });
-    if (this.hostCaps.canCallServerTools) {
-      void appGetSettings()
-        .then((fresh) => {
-          this.applyAppSettings(fresh);
-        })
-        .catch(() => {
-          // Non-fatal: keep cached settings displayed
-        });
+  private async openAuthSetupFromSettings(): Promise<void> {
+    if (this.isOpeningAuthSetup) {
+      return;
+    }
+    this.isOpeningAuthSetup = true;
+    try {
+      await openAuthSetupWithFreshStatus({
+        controller: this.authSetupController,
+        cachedSettings: this.appSettings,
+        canCallServerTools: this.hostCaps.canCallServerTools,
+        fetchSettings: appGetSettings,
+        onSettingsLoaded: (fresh) => {
+          this.appSettings = fresh;
+        },
+      });
+    } finally {
+      this.isOpeningAuthSetup = false;
     }
   }
 
   private openSettings(initialTab: 'general' | 'ai' | 'compiler' = 'general'): void {
-    if (this.authSetupView.isVisible()) {
+    if (this.authSetupController.getSnapshot().authSetupOpen) {
       return;
     }
     this.tooltipCtrl.hide();
@@ -1259,6 +1411,8 @@ export class PlaytestStudioUI {
       muted: this.runner.isMuted(),
       theme: getThemePreference(),
       appSettings: this.appSettings,
+      goToolchain: this.goToolchain,
+      wasmReady: this.wasmReady,
       initialTab,
       refreshSettings: async () => {
         if (!this.hostCaps.canCallServerTools) {
@@ -1286,7 +1440,7 @@ export class PlaytestStudioUI {
         await savePreferences({ theme });
       },
       onOpenAuthSetup: () => {
-        this.openAuthSetupFromSettings();
+        void this.openAuthSetupFromSettings();
       },
     });
   }
@@ -1661,16 +1815,7 @@ export class PlaytestStudioUI {
             <h2 class="ready-title">Playtest</h2>
           </div>
 
-          <div id="ready-unbound-panel" class="ready-unbound-panel${ws ? ' hidden' : ''}">
-            <p id="ready-unbound-hint" class="ready-unbound-hint">
-              Connect this conversation's workspace to get started.
-            </p>
-            <div class="ready-actions">
-              <button type="button" id="btn-ready-connect-workspace" class="btn btn-primary btn-lg">
-                ${ICONS.link}<span>Connect Workspace</span>
-              </button>
-            </div>
-          </div>
+          <div id="ready-unbound-panel" class="ready-unbound-panel${ws ? ' hidden' : ''}"></div>
 
           <div id="ready-bound-panel" class="ready-bound-panel${ws ? '' : ' hidden'}">
             <div class="ready-bound-target">
@@ -2009,9 +2154,6 @@ export class PlaytestStudioUI {
     this.headerEl.querySelector('#playtest-project-label')?.addEventListener('click', () => {
       this.toggleCheckoutDrawer();
     });
-    this.viewportEl.querySelector('#btn-ready-connect-workspace')?.addEventListener('click', () => {
-      void this.handleConnectWorkspace();
-    });
     this.headerEl.querySelector('#btn-open-settings')?.addEventListener('click', () => {
       this.openSettings();
     });
@@ -2307,12 +2449,16 @@ export class PlaytestStudioUI {
       'keydown',
       (e: KeyboardEvent) => {
         if ((e.metaKey || e.ctrlKey) && e.key === ',') {
-          if (this.authSetupView.isVisible()) {
+          if (this.authSetupController.getSnapshot().authSetupOpen) {
             return;
           }
           e.preventDefault();
           e.stopPropagation();
-          this.openSettings();
+          if (isStudioSettingsDialogOpen()) {
+            closeStudioSettingsDialog();
+          } else {
+            this.openSettings();
+          }
           return;
         }
 
@@ -2480,7 +2626,7 @@ export class PlaytestStudioUI {
         'Connect this conversation\'s workspace first to compile and run Go WASM.',
         2800
       );
-      void this.handleConnectWorkspace();
+      this.triggerConnectWorkspace();
       return;
     }
 
@@ -3463,23 +3609,6 @@ export class PlaytestStudioUI {
     const boundPanel = this.viewportEl.querySelector('#ready-bound-panel') as HTMLElement | null;
     if (unboundPanel) unboundPanel.classList.toggle('hidden', Boolean(ws));
     if (boundPanel) boundPanel.classList.toggle('hidden', !ws);
-
-    const connectBtn = this.viewportEl.querySelector(
-      '#btn-ready-connect-workspace'
-    ) as HTMLButtonElement | null;
-    const unboundHint = this.viewportEl.querySelector('#ready-unbound-hint') as HTMLElement | null;
-    if (connectBtn) {
-      connectBtn.hidden = !this.hostCaps.canMessage;
-      connectBtn.disabled = this.isConnectingWorkspace;
-      connectBtn.innerHTML = this.isConnectingWorkspace
-        ? `${ICONS.spinner}<span>Connecting...</span>`
-        : `${ICONS.link}<span>Connect Workspace</span>`;
-    }
-    if (unboundHint) {
-      unboundHint.textContent = this.hostCaps.canMessage
-        ? "Connect this conversation's workspace to get started."
-        : 'Ask the agent in chat to open your project in Game Studio.';
-    }
 
     const switchPkgBtn = this.viewportEl.querySelector('#btn-ready-switch-pkg') as HTMLButtonElement | null;
     if (switchPkgBtn) {

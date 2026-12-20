@@ -25,9 +25,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/danicat/mcp-app-kit/auth"
 )
 
 func TestWorkspaceAndPackageDiscovery(t *testing.T) {
@@ -523,57 +524,32 @@ func TestDefaultDataDirUsesUserCacheDir(t *testing.T) {
 	}
 }
 
-func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
+func TestPreferencesPersistenceReloadAndAuthStore(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "prefs-data")
-	var probeCalls atomic.Int32
-	probeDone := make(chan struct{}, 4)
 	svc, err := NewService(Config{
 		DataDir:      dataDir,
 		BuildTimeout: 30 * time.Second,
-		SettingsInspector: func(_ context.Context, envPath string) AppSettingsOutput {
-			probeCalls.Add(1)
-			select {
-			case probeDone <- struct{}{}:
-			default:
-			}
-			return AppSettingsOutput{
-				EnvPath:   envPath,
-				EnvExists: true,
-				Auth: AppAuthStatus{
-					Configured: true,
-					Backend:    "gemini_api",
-					Source:     envPath,
-				},
-				GoToolchain: "go1.26",
-				WasmReady:   true,
-			}
-		},
 	})
 	if err != nil {
 		t.Fatalf("NewService failed: %v", err)
 	}
 	defer func() { _ = svc.Close() }()
 
-	// Verify background startup probe warms AppSettingsOutput asynchronously exactly once.
-	select {
-	case <-probeDone:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("expected background SettingsInspector probe to run at service startup")
+	if svc.AuthStore() == nil {
+		t.Fatalf("expected NewService to initialize AuthStore")
 	}
-
-	// SetSettingsInspectorIfUnset must NOT overwrite the existing inspector or spawn a second startup probe.
-	svc.SetSettingsInspectorIfUnset(func(_ context.Context, envPath string) AppSettingsOutput {
-		probeCalls.Add(100)
-		return AppSettingsOutput{EnvPath: envPath}
-	})
-	time.Sleep(50 * time.Millisecond)
-	if got := probeCalls.Load(); got != 1 {
-		t.Fatalf("expected exactly 1 startup probe (SetSettingsInspectorIfUnset must be a no-op when set), got %d", got)
+	if err := svc.AuthStore().WriteKeys(map[string]string{
+		auth.EnvGeminiAPIKey: "test-playtest-key",
+	}, nil); err != nil {
+		t.Fatalf("AuthStore.WriteKeys failed: %v", err)
 	}
-
-	appSt := svc.GetAppSettings(context.Background(), false)
-	if !appSt.Auth.Configured || appSt.EnvPath != svc.EnvFilePath() || appSt.Auth.Backend != "gemini_api" {
-		t.Fatalf("unexpected warmed AppSettingsOutput: %+v", appSt)
+	settings := svc.AuthStore().Settings()
+	if !settings.Auth.Configured || settings.EnvPath != svc.AuthStore().EnvPath() || settings.Auth.Backend != auth.BackendAPIKey {
+		t.Fatalf("unexpected AuthStore.Settings(): %+v", settings)
+	}
+	goVer, wasmReady := svc.GoToolchainStatus(context.Background())
+	if goVer == "" || !wasmReady {
+		t.Fatalf("expected GoToolchainStatus to report wasmReady=true, got (%q, %v)", goVer, wasmReady)
 	}
 
 	muted := true
@@ -583,16 +559,12 @@ func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdatePreferences failed: %v", err)
 	}
-	view := st.Sanitized()
-	if !view.Muted || view.DvrDurationSec != 60 || view.Theme != "dark" {
-		t.Fatalf("unexpected Sanitized preferences view: %+v", view)
+	if !st.Muted || st.DvrDurationSec != 60 || st.Theme != "dark" {
+		t.Fatalf("unexpected PersistedState: %+v", st)
 	}
 
 	// Verify 0600 permissions on ${PLUGIN_DATA}/preferences.json
-	prefsPath := filepath.Join(dataDir, "preferences.json")
-	if svc.PreferencesFilePath() != prefsPath {
-		t.Fatalf("unexpected PreferencesFilePath %q", svc.PreferencesFilePath())
-	}
+	prefsPath := filepath.Join(svc.DataDir(), "preferences.json")
 	info, err := os.Stat(prefsPath)
 	if err != nil {
 		t.Fatalf("stat preferences.json: %v", err)
@@ -601,7 +573,7 @@ func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
 		t.Fatalf("expected preferences.json mode 0600, got %04o", perms)
 	}
 
-	// Verify ReloadState picks up on-disk edits
+	// Verify reloading from disk picks up on-disk edits
 	rawFile, err := os.ReadFile(prefsPath)
 	if err != nil {
 		t.Fatal(err)
@@ -609,20 +581,68 @@ func TestPreferencesPersistenceReloadAndEnvWarmup(t *testing.T) {
 	if err := os.WriteFile(prefsPath, []byte(strings.Replace(string(rawFile), `"dark"`, `"light"`, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, err := svc.ReloadState()
+	reloadedStore, err := newStateStore(dataDir)
 	if err != nil {
-		t.Fatalf("ReloadState failed: %v", err)
+		t.Fatalf("newStateStore reload failed: %v", err)
 	}
-	if reloaded.Theme != "light" {
-		t.Fatalf("expected ReloadState theme light, got %q", reloaded.Theme)
+	if reloadedStore.Get().Theme != "light" {
+		t.Fatalf("expected reloaded theme light, got %q", reloadedStore.Get().Theme)
 	}
 
-	// Verify ReloadState fails fast on corrupt JSON
+	// Verify reloading fails fast on corrupt JSON
 	if err := os.WriteFile(prefsPath, []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.ReloadState(); err == nil {
-		t.Fatalf("expected ReloadState to fail fast on corrupt JSON")
+	if _, err := newStateStore(dataDir); err == nil {
+		t.Fatalf("expected newStateStore to fail fast on corrupt JSON")
+	}
+}
+
+func TestGoToolchainStatusDoesNotCacheFailuresAndCloseIsRaceFree(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "toolchain-data")
+	svc, err := NewService(Config{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	calls := 0
+	svc.inspectGo = func(_ context.Context) (string, bool) {
+		calls++
+		if calls == 1 {
+			return "Go check failed", false
+		}
+		return "go1.26.0", true
+	}
+
+	// 1. Transient failure must not poison the cache.
+	ver, ready := svc.GoToolchainStatus(context.Background())
+	if ready || ver != "Go check failed" || calls != 1 {
+		t.Fatalf("first call: got (%q, %v, calls=%d), want (\"Go check failed\", false, 1)", ver, ready, calls)
+	}
+
+	// 2. Next call retries and caches the positive result.
+	ver, ready = svc.GoToolchainStatus(context.Background())
+	if !ready || ver != "go1.26.0" || calls != 2 {
+		t.Fatalf("second call: got (%q, %v, calls=%d), want (\"go1.26.0\", true, 2)", ver, ready, calls)
+	}
+
+	// 3. Subsequent call hits the positive cache without re-inspecting.
+	ver, ready = svc.GoToolchainStatus(context.Background())
+	if !ready || ver != "go1.26.0" || calls != 2 {
+		t.Fatalf("third call: got (%q, %v, calls=%d), want cached (\"go1.26.0\", true, 2)", ver, ready, calls)
+	}
+
+	// 4. Verify NewService initialized AuthStore with Game Studio's EnvTemplate.
+	if err := svc.AuthStore().InitEnvFile(); err != nil {
+		t.Fatalf("AuthStore.InitEnvFile failed: %v", err)
+	}
+	rawEnv, err := os.ReadFile(svc.AuthStore().EnvPath())
+	if err != nil {
+		t.Fatalf("read .env template: %v", err)
+	}
+	if !strings.Contains(string(rawEnv), "Game Studio AI Credentials") {
+		t.Fatalf("expected NewService AuthStore to use Game Studio EnvTemplate, got:\n%s", string(rawEnv))
 	}
 }
 

@@ -14,7 +14,12 @@
  * limitations under the License.
  */
 
-import type { AppSettingsOutput } from '../utils/api.ts';
+import {
+  createSettingsDialog,
+  renderAIAuthCard,
+  type SettingsDialogHandle,
+} from '@danicat/mcp-app-kit-ui/settings-dialog';
+import { toAuthStatusSnapshot, type AppSettingsOutput } from '../utils/api.ts';
 import type { StudioThemePreference } from '../utils/mcpApp.ts';
 import { StudioNotifier } from './PlaytestStudioUI.ts';
 import { ICONS, renderBrandLogoSvg } from './icons.ts';
@@ -27,6 +32,8 @@ export interface StudioSettingsDialogOptions {
   muted: boolean;
   theme: StudioThemePreference;
   appSettings?: AppSettingsOutput | null;
+  goToolchain?: string;
+  wasmReady?: boolean;
   initialTab?: 'general' | 'ai' | 'compiler';
   refreshSettings?: () => Promise<AppSettingsOutput | undefined>;
   onPkgChange: (pkg: string) => Promise<void> | void;
@@ -35,6 +42,8 @@ export interface StudioSettingsDialogOptions {
   onThemeChange: (theme: StudioThemePreference) => Promise<void> | void;
   onOpenAuthSetup: () => void;
 }
+
+let activeSettingsDialog: SettingsDialogHandle | null = null;
 
 function escapeHtml(str: string): string {
   return String(str)
@@ -55,64 +64,55 @@ function workspaceBaseName(workspacePath: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
-function formatBackendPill(
-  appSettings?: AppSettingsOutput | null
-): { label: string; ok: boolean; detail: string } {
-  if (appSettings?.auth) {
-    const { configured, backend, project, location, detail } = appSettings.auth;
-    if (backend === 'gemini_enterprise') {
-      const summary =
-        detail ||
-        (project ? `Project ${project} (${location || 'global'})` : 'Vertex AI / Gemini Enterprise');
-      return {
-        label: configured ? 'Enterprise / ADC' : 'Not configured',
-        ok: configured,
-        detail: summary,
-      };
-    }
-    if (backend === 'gemini_api') {
-      return {
-        label: configured ? 'Gemini API' : 'Not configured',
-        ok: configured,
-        detail: detail || 'Gemini API key configured.',
-      };
-    }
-    return {
-      label: 'Not configured',
-      ok: false,
-      detail: detail || 'Choose Enterprise / ADC or Gemini API key to enable AI media tools.',
-    };
+export function isStudioSettingsDialogOpen(): boolean {
+  return Boolean(activeSettingsDialog?.dialog.open);
+}
+
+export function closeStudioSettingsDialog(): void {
+  if (activeSettingsDialog) {
+    activeSettingsDialog.close();
   }
-  return {
-    label: 'Checking...',
-    ok: false,
-    detail: '',
-  };
 }
 
 /**
- * Single native <dialog closedby="any"> Settings modal (Cmd+,) with General, AI, and Compiler tabs:
+ * Single native <dialog closedby="any"> Settings modal (Cmd+,) built on
+ * `@danicat/mcp-app-kit-ui/settings-dialog` with General, AI, and Compiler tabs:
  *   - General: active workspace Go package and personal ergonomics
- *   - AI: compact AI Authentication card with Configure AI support launcher
+ *   - AI: kit `renderAIAuthCard` with Configure AI support launcher
  *   - Compiler: Go WebAssembly toolchain status
  */
 export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): void {
-  const existing = document.getElementById('studio-settings-dialog') as HTMLDialogElement | null;
-  if (existing) {
-    existing.close();
-    existing.remove();
+  if (activeSettingsDialog) {
+    activeSettingsDialog.destroy();
+    activeSettingsDialog = null;
   }
 
-  const dialog = document.createElement('dialog');
-  dialog.id = 'studio-settings-dialog';
-  dialog.className = 'studio-dialog';
-  dialog.setAttribute('closedby', 'any');
-  dialog.setAttribute('aria-labelledby', 'studio-settings-title');
+  const handle = createSettingsDialog({
+    title: 'Game Studio Settings',
+    titleId: 'studio-settings-title',
+    bindShortcut: false,
+    onClose: () => {
+      if (activeSettingsDialog === handle) {
+        activeSettingsDialog = null;
+      }
+      handle.destroy();
+    },
+  });
+  activeSettingsDialog = handle;
 
+  const { dialog, body } = handle;
+  dialog.id = 'studio-settings-dialog';
+  dialog.classList.add('studio-dialog');
+
+  const titleEl = dialog.querySelector('#studio-settings-title');
+  if (titleEl) {
+    titleEl.innerHTML = `${renderBrandLogoSvg(20, 'set')}<span>Game Studio Settings</span>`;
+  }
+
+  const shell = dialog.querySelector('.kit-settings-shell') as HTMLElement | null;
   const wsName = workspaceBaseName(options.workspace);
-  const authSummary = formatBackendPill(options.appSettings);
-  const goToolchain = options.appSettings?.go_toolchain || 'Checking...';
-  const wasmReady = options.appSettings?.wasm_ready ?? false;
+  const goToolchain = (options.goToolchain || '').trim() || 'Checking...';
+  const wasmReady = Boolean(options.wasmReady);
 
   const pkgChoices =
     options.packages && options.packages.length > 0
@@ -131,131 +131,126 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
         ? 'compiler'
         : 'general';
 
-  dialog.innerHTML = `
-    <div class="dialog-header">
-      <div class="dialog-title" id="studio-settings-title">
-        ${renderBrandLogoSvg(20, 'set')}
-        <span>Game Studio Settings</span>
-      </div>
-      <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings">
-        ${ICONS.close}
-      </button>
+  const tabsBar = document.createElement('div');
+  tabsBar.className = 'settings-tabs-bar';
+  tabsBar.setAttribute('role', 'tablist');
+  tabsBar.setAttribute('aria-label', 'Settings sections');
+  tabsBar.innerHTML = `
+    <button type="button" role="tab" id="tab-settings-general" class="settings-tab-btn" data-settings-tab="general" aria-selected="${String(activeTab === 'general')}" aria-controls="panel-settings-general">General</button>
+    <button type="button" role="tab" id="tab-settings-ai" class="settings-tab-btn" data-settings-tab="ai" aria-selected="${String(activeTab === 'ai')}" aria-controls="panel-settings-ai">AI</button>
+    <button type="button" role="tab" id="tab-settings-compiler" class="settings-tab-btn" data-settings-tab="compiler" aria-selected="${String(activeTab === 'compiler')}" aria-controls="panel-settings-compiler">Compiler</button>
+  `;
+  if (shell) {
+    shell.insertBefore(tabsBar, body);
+  }
+
+  body.innerHTML = `
+    <div id="panel-settings-general" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-general"${activeTab === 'general' ? '' : ' hidden'}>
+      <section class="settings-section" aria-label="Active session">
+        <div class="settings-section-title">Active session</div>
+
+        <div class="settings-row">
+          <span>Project</span>
+          <span class="env-status-value mono">${escapeHtml(wsName)}</span>
+        </div>
+
+        <label class="settings-row">
+          <span>Game package</span>
+          <select id="settings-pkg-select" class="select-compact" aria-label="Game package" ${options.workspace ? '' : 'disabled'}>
+            ${pkgChoices
+              .map(
+                (p) =>
+                  `<option value="${escapeAttr(p)}" ${p === options.pkg ? 'selected' : ''}>${escapeHtml(p)}</option>`
+              )
+              .join('')}
+          </select>
+        </label>
+      </section>
+
+      <hr class="settings-divider" />
+
+      <section class="settings-section" aria-label="Saved preferences">
+        <div class="settings-section-title">Saved preferences</div>
+
+        <div class="settings-row">
+          <span>Replay clip length</span>
+          <div class="seg-control" role="group" aria-label="Replay clip length">
+            ${dvrChoices
+              .map(
+                (sec) =>
+                  `<button type="button" class="seg-btn mono" data-dvr-sec="${sec}" aria-pressed="${String(currentDvr === sec)}">${sec}s</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <label class="settings-row">
+          <span>Start muted</span>
+          <input type="checkbox" id="settings-muted-checkbox" class="settings-checkbox" ${options.muted ? 'checked' : ''} />
+        </label>
+
+        <div class="settings-row">
+          <span>Theme</span>
+          <div class="seg-control" role="group" aria-label="Theme preference">
+            <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="${String(currentTheme === 'host')}">Follow Host</button>
+            <button type="button" class="seg-btn" data-theme-pref="light" aria-pressed="${String(currentTheme === 'light')}">Light</button>
+            <button type="button" class="seg-btn" data-theme-pref="dark" aria-pressed="${String(currentTheme === 'dark')}">Dark</button>
+          </div>
+        </div>
+      </section>
     </div>
 
-    <div class="settings-tabs-bar" role="tablist" aria-label="Settings sections">
-      <button type="button" role="tab" id="tab-settings-general" class="settings-tab-btn" data-settings-tab="general" aria-selected="${String(activeTab === 'general')}" aria-controls="panel-settings-general">General</button>
-      <button type="button" role="tab" id="tab-settings-ai" class="settings-tab-btn" data-settings-tab="ai" aria-selected="${String(activeTab === 'ai')}" aria-controls="panel-settings-ai">AI</button>
-      <button type="button" role="tab" id="tab-settings-compiler" class="settings-tab-btn" data-settings-tab="compiler" aria-selected="${String(activeTab === 'compiler')}" aria-controls="panel-settings-compiler">Compiler</button>
+    <div id="panel-settings-ai" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-ai"${activeTab === 'ai' ? '' : ' hidden'}>
+      <div id="settings-ai-auth-slot"></div>
     </div>
 
-    <div class="dialog-body">
-      <div id="panel-settings-general" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-general"${activeTab === 'general' ? '' : ' hidden'}>
-        <section class="settings-section" aria-label="Active session">
-          <div class="settings-section-title">Active session</div>
-
-          <div class="settings-row">
-            <span>Project</span>
-            <span class="env-status-value mono">${escapeHtml(wsName)}</span>
+    <div id="panel-settings-compiler" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-compiler"${activeTab === 'compiler' ? '' : ' hidden'}>
+      <section class="settings-section" aria-label="Go compiler">
+        <div class="settings-section-title">Go Compiler</div>
+        <div class="env-status-card">
+          <div class="env-status-row">
+            <span class="env-status-label">WebAssembly</span>
+            <span data-env-go-pill class="env-status-pill ${wasmReady ? 'ok' : 'warn'}">${escapeHtml(goToolchain)}</span>
           </div>
-
-          <label class="settings-row">
-            <span>Game package</span>
-            <select id="settings-pkg-select" class="select-compact" aria-label="Game package" ${options.workspace ? '' : 'disabled'}>
-              ${pkgChoices
-                .map(
-                  (p) =>
-                    `<option value="${escapeAttr(p)}" ${p === options.pkg ? 'selected' : ''}>${escapeHtml(p)}</option>`
-                )
-                .join('')}
-            </select>
-          </label>
-        </section>
-
-        <hr class="settings-divider" />
-
-        <section class="settings-section" aria-label="Saved preferences">
-          <div class="settings-section-title">Saved preferences</div>
-
-          <div class="settings-row">
-            <span>Replay clip length</span>
-            <div class="seg-control" role="group" aria-label="Replay clip length">
-              ${dvrChoices
-                .map(
-                  (sec) =>
-                    `<button type="button" class="seg-btn mono" data-dvr-sec="${sec}" aria-pressed="${String(currentDvr === sec)}">${sec}s</button>`
-                )
-                .join('')}
-            </div>
-          </div>
-
-          <label class="settings-row">
-            <span>Start muted</span>
-            <input type="checkbox" id="settings-muted-checkbox" class="settings-checkbox" ${options.muted ? 'checked' : ''} />
-          </label>
-
-          <div class="settings-row">
-            <span>Theme</span>
-            <div class="seg-control" role="group" aria-label="Theme preference">
-              <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="${String(currentTheme === 'host')}">Follow Host</button>
-              <button type="button" class="seg-btn" data-theme-pref="light" aria-pressed="${String(currentTheme === 'light')}">Light</button>
-              <button type="button" class="seg-btn" data-theme-pref="dark" aria-pressed="${String(currentTheme === 'dark')}">Dark</button>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <div id="panel-settings-ai" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-ai"${activeTab === 'ai' ? '' : ' hidden'}>
-        <section class="settings-section" aria-label="AI authentication">
-          <div class="settings-section-title">AI Authentication</div>
-          <div class="env-status-card" id="settings-ai-auth-card">
-            <div class="env-status-row">
-              <span class="env-status-label">Backend</span>
-              <span data-env-genai-pill class="env-status-pill ${authSummary.ok ? 'ok' : ''}">${escapeHtml(authSummary.label)}</span>
-            </div>
-            <p data-env-genai-detail class="env-status-hint"${authSummary.detail ? '' : ' hidden'}>${escapeHtml(authSummary.detail)}</p>
-
-            <div class="settings-mcp-actions">
-              <button type="button" class="btn btn-sm btn-primary" id="btn-configure-ai-support">
-                <span>Configure AI support</span>
-              </button>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <div id="panel-settings-compiler" class="settings-tab-panel" role="tabpanel" aria-labelledby="tab-settings-compiler"${activeTab === 'compiler' ? '' : ' hidden'}>
-        <section class="settings-section" aria-label="Go compiler">
-          <div class="settings-section-title">Go Compiler</div>
-          <div class="env-status-card">
-            <div class="env-status-row">
-              <span class="env-status-label">WebAssembly</span>
-              <span data-env-go-pill class="env-status-pill ${wasmReady ? 'ok' : 'warn'}">${escapeHtml(goToolchain)}</span>
-            </div>
-          </div>
-        </section>
-      </div>
-    </div>
-
-    <div class="dialog-footer">
-      <div class="dialog-save-status" id="settings-save-status">
-        ${ICONS.check}
-        <span id="settings-save-status-text">Saved</span>
-      </div>
-      <button type="button" class="btn btn-sm btn-primary" id="btn-settings-done">Done</button>
+        </div>
+      </section>
     </div>
   `;
 
-  document.body.appendChild(dialog);
+  const footer = document.createElement('div');
+  footer.className = 'dialog-footer';
+  footer.innerHTML = `
+    <div class="dialog-save-status" id="settings-save-status">
+      ${ICONS.check}
+      <span id="settings-save-status-text">Saved</span>
+    </div>
+    <button type="button" class="btn btn-sm btn-primary" id="btn-settings-done">Done</button>
+  `;
+  if (shell) {
+    shell.appendChild(footer);
+  }
 
-  const statusTextEl = dialog.querySelector('#settings-save-status-text') as HTMLElement | null;
+  const aiAuthSlot = body.querySelector('#settings-ai-auth-slot') as HTMLElement | null;
+  const mountAIAuthCard = (nextSettings?: AppSettingsOutput | null) => {
+    if (!aiAuthSlot) return;
+    aiAuthSlot.innerHTML = '';
+    const card = renderAIAuthCard(toAuthStatusSnapshot(nextSettings), () => {
+      handle.close();
+      options.onOpenAuthSetup();
+    });
+    aiAuthSlot.appendChild(card);
+  };
+  mountAIAuthCard(options.appSettings);
+
+  const statusTextEl = footer.querySelector('#settings-save-status-text') as HTMLElement | null;
   const setStatus = (msg: string) => {
     if (statusTextEl) statusTextEl.textContent = msg;
   };
 
-  const tabButtons = dialog.querySelectorAll<HTMLButtonElement>('[data-settings-tab]');
-  const generalPanel = dialog.querySelector('#panel-settings-general') as HTMLElement | null;
-  const aiPanel = dialog.querySelector('#panel-settings-ai') as HTMLElement | null;
-  const compilerPanel = dialog.querySelector('#panel-settings-compiler') as HTMLElement | null;
+  const tabButtons = tabsBar.querySelectorAll<HTMLButtonElement>('[data-settings-tab]');
+  const generalPanel = body.querySelector('#panel-settings-general') as HTMLElement | null;
+  const aiPanel = body.querySelector('#panel-settings-ai') as HTMLElement | null;
+  const compilerPanel = body.querySelector('#panel-settings-compiler') as HTMLElement | null;
 
   const setActiveTab = (nextTab: 'general' | 'ai' | 'compiler') => {
     activeTab = nextTab;
@@ -276,60 +271,11 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     });
   });
 
-  const updateSettingsDom = (nextAppSettings?: AppSettingsOutput | null) => {
-    if (!nextAppSettings) return;
-    const summary = formatBackendPill(nextAppSettings);
-    const genaiPill = dialog.querySelector('[data-env-genai-pill]') as HTMLElement | null;
-    const genaiDetail = dialog.querySelector('[data-env-genai-detail]') as HTMLElement | null;
-    const goPill = dialog.querySelector('[data-env-go-pill]') as HTMLElement | null;
-    if (genaiPill) {
-      genaiPill.textContent = summary.label;
-      genaiPill.className = `env-status-pill ${summary.ok ? 'ok' : ''}`;
-    }
-    if (genaiDetail) {
-      genaiDetail.textContent = summary.detail;
-      genaiDetail.hidden = !summary.detail;
-    }
-    if (goPill) {
-      const goToolchainText = nextAppSettings.go_toolchain || 'Unknown';
-      const isWasmReady = nextAppSettings.wasm_ready ?? false;
-      goPill.textContent = goToolchainText;
-      goPill.className = `env-status-pill ${isWasmReady ? 'ok' : 'warn'}`;
-    }
-  };
-
-  const closeDialog = () => {
-    if (dialog.open) dialog.close();
-  };
-
-  dialog.addEventListener('close', () => {
-    dialog.remove();
+  footer.querySelector('#btn-settings-done')?.addEventListener('click', () => {
+    handle.close();
   });
 
-  // Fallback backdrop click dismissal for browsers without native closedby="any" support.
-  if (!('closedBy' in HTMLDialogElement.prototype)) {
-    dialog.addEventListener('click', (event) => {
-      if (event.target !== dialog) return;
-      const rect = dialog.getBoundingClientRect();
-      const isDialogContent =
-        rect.top <= event.clientY &&
-        event.clientY <= rect.top + rect.height &&
-        rect.left <= event.clientX &&
-        event.clientX <= rect.left + rect.width;
-      if (isDialogContent) return;
-      closeDialog();
-    });
-  }
-
-  dialog.querySelector('#btn-settings-close')?.addEventListener('click', closeDialog);
-  dialog.querySelector('#btn-settings-done')?.addEventListener('click', closeDialog);
-
-  dialog.querySelector('#btn-configure-ai-support')?.addEventListener('click', () => {
-    closeDialog();
-    options.onOpenAuthSetup();
-  });
-
-  const pkgSelect = dialog.querySelector('#settings-pkg-select') as HTMLSelectElement | null;
+  const pkgSelect = body.querySelector('#settings-pkg-select') as HTMLSelectElement | null;
   pkgSelect?.addEventListener('change', async () => {
     setStatus('Updating...');
     try {
@@ -341,7 +287,7 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     }
   });
 
-  const dvrButtons = dialog.querySelectorAll<HTMLButtonElement>('[data-dvr-sec]');
+  const dvrButtons = body.querySelectorAll<HTMLButtonElement>('[data-dvr-sec]');
   dvrButtons.forEach((btn) => {
     btn.addEventListener('click', async () => {
       const sec = Number(btn.dataset.dvrSec || '30');
@@ -359,7 +305,7 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     });
   });
 
-  const mutedCheckbox = dialog.querySelector('#settings-muted-checkbox') as HTMLInputElement | null;
+  const mutedCheckbox = body.querySelector('#settings-muted-checkbox') as HTMLInputElement | null;
   mutedCheckbox?.addEventListener('change', async () => {
     setStatus('Saving...');
     try {
@@ -371,7 +317,7 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     }
   });
 
-  const themeButtons = dialog.querySelectorAll<HTMLButtonElement>('[data-theme-pref]');
+  const themeButtons = body.querySelectorAll<HTMLButtonElement>('[data-theme-pref]');
   themeButtons.forEach((btn) => {
     btn.addEventListener('click', async () => {
       const next = (btn.dataset.themePref as StudioThemePreference) || 'host';
@@ -389,14 +335,14 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     });
   });
 
-  dialog.showModal();
+  handle.open();
 
   if (options.refreshSettings) {
     void options
       .refreshSettings()
       .then((fresh) => {
         if (!dialog.isConnected || !fresh) return;
-        updateSettingsDom(fresh);
+        mountAIAuthCard(fresh);
       })
       .catch(() => {
         // Non-fatal: keep cached status displayed

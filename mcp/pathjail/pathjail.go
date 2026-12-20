@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package pathjail enforces path normalization, symlink escape detection,
-// and system/credential directory blocking across all MCP tools, with optional
-// root confinement via AGY_GAME_STUDIO_ALLOWED_ROOTS.
+// Package pathjail is a thin workspace-confinement facade backed by
+// github.com/danicat/mcp-app-kit/pathguard with opt-in root confinement via
+// AGY_GAME_STUDIO_ALLOWED_ROOTS.
 package pathjail
 
 import (
@@ -23,42 +23,27 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/danicat/mcp-app-kit/pathguard"
 )
 
-var blockedSystemPrefixes = []string{
-	"/etc",
-	"/private/etc",
-	"/var/root",
-	"/private/var/root",
-	"/root",
-	"/proc",
-	"/sys",
-	"/dev",
-	"/system",
-	"/library",
-	"/usr",
-	"/sbin",
-	"/bin",
-	"/boot",
-	"c:/windows",
-	"c:/program files",
-	"c:/program files (x86)",
-	"c:/programdata",
+var (
+	defaultGuardOnce sync.Once
+	cachedGuard      *pathguard.Guard
+	cachedGuardErr   error
+)
+
+func defaultGuard() (*pathguard.Guard, error) {
+	defaultGuardOnce.Do(func() {
+		cachedGuard, cachedGuardErr = pathguard.New(pathguard.Config{})
+	})
+	return cachedGuard, cachedGuardErr
 }
 
-var blockedSecretSegments = map[string]struct{}{
-	".ssh":             {},
-	".gnupg":           {},
-	".aws":             {},
-	".kube":            {},
-	".docker":          {},
-	".azure":           {},
-	".gcp":             {},
-	".npmrc":           {},
-	".netrc":           {},
-	".git-credentials": {},
-	"keychains":        {},
-}
+// EnvAllowedRoots is an optional path-list environment variable (colon-separated on Unix,
+// semicolon-separated on Windows) that enables opt-in root directory confinement.
+const EnvAllowedRoots = "AGY_GAME_STUDIO_ALLOWED_ROOTS"
 
 // NormalizePath converts a local path, ~/path, or file:// URI into a cleaned absolute filesystem path.
 // Relative paths are resolved against baseDir when non-empty, otherwise against the current working directory.
@@ -115,39 +100,11 @@ func NormalizePath(input, baseDir string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-// IsWithinDir reports whether candidate is equal to or nested inside root.
-func IsWithinDir(candidate, root string) bool {
-	rel, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-}
-
-// IsWithinAnyRoot reports whether candidate is inside at least one root.
-func IsWithinAnyRoot(candidate string, roots []string) bool {
-	for _, root := range roots {
-		if IsWithinDir(candidate, root) {
-			return true
-		}
-	}
-	return false
-}
-
-// IsBlockedSystemPath reports whether candidate points to filesystem root, bare $HOME,
-// OS system directories, or sensitive credential/secret directories.
-func IsBlockedSystemPath(candidate string) bool {
+func isBlockedRootOrHome(candidate string) bool {
 	cleaned := filepath.Clean(strings.TrimSpace(candidate))
-	if cleaned == "" {
+	if cleaned == "" || filepath.Dir(cleaned) == cleaned {
 		return true
 	}
-
-	// Block filesystem root
-	if filepath.Dir(cleaned) == cleaned {
-		return true
-	}
-
-	// Block bare $HOME (both raw and symlink-resolved)
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		cleanHome := filepath.Clean(home)
 		if cleaned == cleanHome {
@@ -157,36 +114,12 @@ func IsBlockedSystemPath(candidate string) bool {
 			return true
 		}
 	}
-
-	slashed := strings.ToLower(filepath.ToSlash(cleaned))
-	for _, prefix := range blockedSystemPrefixes {
-		if slashed == prefix || strings.HasPrefix(slashed, prefix+"/") {
-			return true
-		}
-	}
-
-	// Block sensitive credential/secret directories anywhere in the path
-	segments := strings.Split(slashed, "/")
-	for i, seg := range segments {
-		if _, blocked := blockedSecretSegments[seg]; blocked {
-			return true
-		}
-		if seg == ".config" && i+1 < len(segments) && segments[i+1] == "gcloud" {
-			return true
-		}
-	}
 	return false
 }
 
-// EnvAllowedRoots is an optional path-list environment variable (colon-separated on Unix,
-// semicolon-separated on Windows) that enables opt-in root directory confinement.
-const EnvAllowedRoots = "AGY_GAME_STUDIO_ALLOWED_ROOTS"
-
 // AllowedRoots returns the opt-in filesystem root allowlist when AGY_GAME_STUDIO_ALLOWED_ROOTS
 // is set (automatically including ~/.gemini/antigravity/worktrees plus trusted extraRoots such
-// as plugin dataDir). When AGY_GAME_STUDIO_ALLOWED_ROOTS is unset, nil is returned so arbitrary
-// user project directories and git worktrees are allowed (while IsBlockedSystemPath still blocks
-// OS system and credential directories).
+// as plugin dataDir). When AGY_GAME_STUDIO_ALLOWED_ROOTS is unset, nil is returned.
 func AllowedRoots(extraRoots ...string) []string {
 	envVal := strings.TrimSpace(os.Getenv(EnvAllowedRoots))
 	if envVal == "" {
@@ -195,97 +128,83 @@ func AllowedRoots(extraRoots ...string) []string {
 
 	var roots []string
 	seen := make(map[string]struct{})
-	addRoot := func(p string) {
-		if strings.TrimSpace(p) == "" {
+	addRoot := func(raw string) {
+		norm, err := NormalizePath(raw, "")
+		if err != nil || isBlockedRootOrHome(norm) {
 			return
 		}
-		clean := filepath.Clean(p)
-		if IsBlockedSystemPath(clean) {
-			return
-		}
-		if _, exists := seen[clean]; !exists {
-			seen[clean] = struct{}{}
-			roots = append(roots, clean)
-		}
-		if realP, err := filepath.EvalSymlinks(clean); err == nil {
-			realClean := filepath.Clean(realP)
-			if !IsBlockedSystemPath(realClean) {
-				if _, exists := seen[realClean]; !exists {
-					seen[realClean] = struct{}{}
-					roots = append(roots, realClean)
-				}
-			}
+		if _, exists := seen[norm]; !exists {
+			seen[norm] = struct{}{}
+			roots = append(roots, norm)
 		}
 	}
 
 	for _, entry := range filepath.SplitList(envVal) {
-		if norm, err := NormalizePath(entry, ""); err == nil {
-			addRoot(norm)
-		}
+		addRoot(entry)
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		addRoot(filepath.Join(home, ".gemini", "antigravity", "worktrees"))
 	}
 	for _, extra := range extraRoots {
-		if norm, err := NormalizePath(extra, ""); err == nil {
-			addRoot(norm)
-		}
+		addRoot(extra)
 	}
 	return roots
 }
 
-// evalSymlinksClosest resolves symlinks on the deepest existing ancestor of path
-// and re-appends any non-existent trailing path segments (for output files/dirs).
-func evalSymlinksClosest(path string) (string, error) {
-	cleaned := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return filepath.Clean(resolved), nil
-	}
-
-	var tail []string
-	cur := cleaned
+func deepestExistingDir(absPath string) string {
+	cur := filepath.Clean(absPath)
 	for {
+		if info, err := os.Stat(cur); err == nil && info.IsDir() {
+			return cur
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return cleaned, nil
+			return cur
 		}
-		tail = append(tail, filepath.Base(cur))
 		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, 1+len(tail))
-			parts = append(parts, filepath.Clean(resolved))
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
 	}
 }
 
-// ValidatePath normalizes rawPath (relative to baseDir when non-empty) and verifies
-// both the cleaned path and its symlink-resolved path are not blocked system/credential
-// paths (and stay within AllowedRoots when AGY_GAME_STUDIO_ALLOWED_ROOTS is explicitly set).
+// ValidatePath normalizes rawPath (relative to baseDir when non-empty) and enforces
+// pathguard denylists, symlink resolution, root/bare-$HOME blocking, and optional
+// AGY_GAME_STUDIO_ALLOWED_ROOTS confinement.
 func ValidatePath(rawPath, baseDir string, extraRoots ...string) (string, error) {
 	norm, err := NormalizePath(rawPath, baseDir)
 	if err != nil {
 		return "", err
 	}
-	if IsBlockedSystemPath(norm) {
+	if isBlockedRootOrHome(norm) {
 		return "", fmt.Errorf("access denied: path %q is a blocked system or credential path", norm)
 	}
+
 	roots := AllowedRoots(extraRoots...)
-	if len(roots) > 0 && !IsWithinAnyRoot(norm, roots) {
-		return "", fmt.Errorf("access denied: path %q is outside allowed workspace directories", norm)
+	if len(roots) > 0 {
+		if err := pathguard.EnsureConfined(roots, norm); err != nil {
+			return "", fmt.Errorf("access denied: path %q is outside allowed workspace directories: %w", norm, err)
+		}
 	}
-	realPath, err := evalSymlinksClosest(norm)
+
+	guard, err := defaultGuard()
 	if err != nil {
-		return "", fmt.Errorf("resolve path %q: %w", norm, err)
+		return "", fmt.Errorf("initialize pathguard: %w", err)
 	}
-	if IsBlockedSystemPath(realPath) {
-		return "", fmt.Errorf("access denied: resolved path %q is a blocked system or credential path", realPath)
+
+	anc := deepestExistingDir(norm)
+	var resolved string
+	if anc == norm {
+		resolved, err = guard.ResolveRoot(norm)
+	} else {
+		rel, relErr := filepath.Rel(anc, norm)
+		if relErr != nil {
+			return "", fmt.Errorf("resolve relative path %q: %w", norm, relErr)
+		}
+		resolved, err = guard.ResolveRead(anc, filepath.ToSlash(rel))
 	}
-	if len(roots) > 0 && !IsWithinAnyRoot(realPath, roots) {
-		return "", fmt.Errorf("access denied: resolved path %q escapes allowed workspace directories", realPath)
+	if err != nil {
+		return "", fmt.Errorf("access denied: %w", err)
+	}
+	if isBlockedRootOrHome(resolved) {
+		return "", fmt.Errorf("access denied: resolved path %q is a blocked system or credential path", resolved)
 	}
 	return norm, nil
 }
@@ -301,19 +220,21 @@ func ValidateSubpath(baseDir, rawPath string, extraRoots ...string) (string, err
 	if err != nil {
 		return "", err
 	}
-	if !IsWithinDir(normTarget, normBase) {
+	rel, err := filepath.Rel(normBase, normTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("access denied: path %q escapes base directory %q", rawPath, normBase)
 	}
-	realBase, err := evalSymlinksClosest(normBase)
-	if err != nil {
-		return "", fmt.Errorf("resolve base directory %q: %w", normBase, err)
+	if err := pathguard.EnsureConfined([]string{normBase}, normTarget); err != nil {
+		return "", fmt.Errorf("access denied: path %q escapes base directory %q: %w", rawPath, normBase, err)
 	}
-	realTarget, err := evalSymlinksClosest(normTarget)
-	if err != nil {
-		return "", fmt.Errorf("resolve target path %q: %w", normTarget, err)
-	}
-	if !IsWithinDir(realTarget, realBase) {
-		return "", fmt.Errorf("access denied: symlink path %q escapes base directory %q", rawPath, normBase)
+	if info, statErr := os.Stat(normBase); statErr == nil && info.IsDir() && rel != "." {
+		guard, gErr := defaultGuard()
+		if gErr != nil {
+			return "", fmt.Errorf("initialize pathguard: %w", gErr)
+		}
+		if _, rErr := guard.ResolveRead(normBase, filepath.ToSlash(rel)); rErr != nil {
+			return "", fmt.Errorf("access denied: path %q escapes base directory %q: %w", rawPath, normBase, rErr)
+		}
 	}
 	return normTarget, nil
 }

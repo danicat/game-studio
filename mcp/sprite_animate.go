@@ -33,6 +33,7 @@ import (
 	"github.com/danicat/game-studio/mcp/pathjail"
 	"github.com/danicat/game-studio/mcp/playtest"
 	"github.com/danicat/game-studio/mcp/sprite"
+	"github.com/danicat/mcp-app-kit/mcpui"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -489,9 +490,7 @@ func makeSpriteAnimateHandler(svc *playtest.Service) mcp.ToolHandlerFor[SpriteAn
 			SampledIndices: res.SampledIndices,
 		}
 		summary := fmt.Sprintf("Animated %q (%d frames, %dx%d, chroma %s) -> %s", out.Action, out.FrameCount, out.FrameWidth, out.FrameHeight, out.ChromaKey, out.OutPngPath)
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: summary}},
-		}, out, nil
+		return mcpui.StructuredResult(summary, out)
 	}
 }
 

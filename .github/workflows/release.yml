@@ -25,6 +25,8 @@ permissions:
 
 jobs:
   release:
+    # macOS runner required: Darwin builds use CGO_ENABLED=1 for CoreAudio
+    # music synthesis and AVAssetImageGenerator video frame extraction.
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -44,19 +46,65 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Build MCP App UI & local binary
-        run: npm run build:mcp
-
-      - name: Run frontend and launcher tests
+      - name: Install Node dependencies, build UI, typecheck, test UI, and smoke-check
+        shell: bash
         run: |
-          npm test
+          set -euo pipefail
+          npm ci
+          npm run build:mcp:ui
+          npm run typecheck
+          node --test tests/*.test.mjs
+          npm run smoke
+
+      - name: Run Go and launcher tests in clean isolated HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Preserve Go module and build caches strictly outside CLEAN_HOME so
+          # module downloads and temp cleanup never hit read-only modcache permissions.
+          export GOPATH="${GOPATH:-$(go env GOPATH)}"
+          export GOMODCACHE="${GOMODCACHE:-$(go env GOMODCACHE)}"
+          export GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+          export GOPATH="${GOPATH:-${RUNNER_TEMP}/gopath}"
+          export GOMODCACHE="${GOMODCACHE:-${RUNNER_TEMP}/go-modcache}"
+          export GOCACHE="${GOCACHE:-${RUNNER_TEMP}/go-buildcache}"
+          mkdir -p "$GOMODCACHE" "$GOCACHE"
+          # Ensure CGO is enabled for go test -race (never set CGO_ENABLED=0 here).
+          unset CGO_ENABLED || true
+
+          setup_clean_home() {
+            CLEAN_HOME="${RUNNER_TEMP}/$1"
+            rm -rf "$CLEAN_HOME"
+            mkdir -p "$CLEAN_HOME/.config" "$CLEAN_HOME/.cache" "$CLEAN_HOME/AppData/Local" "$CLEAN_HOME/AppData/Roaming"
+            export HOME="$CLEAN_HOME"
+            export USERPROFILE="$CLEAN_HOME"
+            export XDG_CONFIG_HOME="$CLEAN_HOME/.config"
+            export XDG_CACHE_HOME="$CLEAN_HOME/.cache"
+            export LOCALAPPDATA="$CLEAN_HOME/AppData/Local"
+            export APPDATA="$CLEAN_HOME/AppData/Roaming"
+          }
+
+          setup_clean_home clean-home-go
+          go -C mcp vet ./...
+          go -C mcp test -race -count=1 ./...
+
+          setup_clean_home clean-home-launcher
           node --test bin/launch.test.mjs
 
-      - name: Run Go vet & tests
-        run: cd mcp && go vet ./... && go test ./...
+      - name: Check bin/launch.mjs against canonical mcp-app-kit launcher
+        shell: bash
+        env:
+          KIT_REPO: danicat/mcp-app-kit
+          KIT_REF: v0.1.1
+        run: |
+          set -euo pipefail
+          KIT_TMP="${RUNNER_TEMP}/mcp-app-kit-sync"
+          rm -rf "$KIT_TMP"
+          mkdir -p "${KIT_TMP}/distribution/scripts" "${KIT_TMP}/distribution/bin"
+          BASE_URL="https://raw.githubusercontent.com/${KIT_REPO}/${KIT_REF}/distribution"
+          curl -fsSL "${BASE_URL}/scripts/sync-launcher.mjs" -o "${KIT_TMP}/distribution/scripts/sync-launcher.mjs"
+          curl -fsSL "${BASE_URL}/bin/launch.mjs" -o "${KIT_TMP}/distribution/bin/launch.mjs"
+          node "${KIT_TMP}/distribution/scripts/sync-launcher.mjs" --check bin/launch.mjs
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6

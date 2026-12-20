@@ -22,9 +22,57 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/mcp-app-kit/worktree"
 )
+
+// GitWorkspaceMeta describes git repository and worktree context for an active workspace directory.
+type GitWorkspaceMeta struct {
+	InGitRepo    bool   `json:"inGitRepo"`
+	RepoRoot     string `json:"repoRoot,omitempty"`
+	RepoName     string `json:"repoName,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	IsWorktree   bool   `json:"isWorktree"`
+	RelativePath string `json:"relativePath,omitempty"`
+}
+
+// InspectGitWorkspace inspects git repository, branch, and worktree topology for workspaceDir
+// using github.com/danicat/mcp-app-kit/worktree.Detect.
+func InspectGitWorkspace(ctx context.Context, workspaceDir string) GitWorkspaceMeta {
+	gitCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+
+	info, err := worktree.Detect(gitCtx, workspaceDir)
+	if err != nil {
+		return GitWorkspaceMeta{}
+	}
+	inGitRepo := info.Kind == worktree.KindPrimary || info.Kind == worktree.KindLinked
+	if !inGitRepo {
+		return GitWorkspaceMeta{}
+	}
+
+	canonicalDir := filepath.Clean(strings.TrimSpace(workspaceDir))
+	if resolved, evalErr := filepath.EvalSymlinks(canonicalDir); evalErr == nil {
+		canonicalDir = filepath.Clean(resolved)
+	}
+	relPath := ""
+	if info.Root != "" {
+		if rel, relErr := filepath.Rel(info.Root, canonicalDir); relErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			relPath = filepath.ToSlash(rel)
+		}
+	}
+
+	return GitWorkspaceMeta{
+		InGitRepo:    true,
+		RepoRoot:     info.Root,
+		RepoName:     info.RepoName,
+		Branch:       info.Branch,
+		IsWorktree:   info.Kind == worktree.KindLinked,
+		RelativePath: relPath,
+	}
+}
 
 // WorkspaceInfo summarizes a resolved Go workspace, runnable packages, and git worktree context.
 type WorkspaceInfo struct {
@@ -41,15 +89,6 @@ func NormalizeWorkspacePath(input string) (string, error) {
 		return "", fmt.Errorf("missing or empty \"workspace\" directory path for Go WASM compilation")
 	}
 	return pathjail.NormalizePath(input, "")
-}
-
-func isExistingDir(p string) bool {
-	trimmed := strings.TrimSpace(p)
-	if trimmed == "" {
-		return false
-	}
-	info, err := os.Stat(trimmed)
-	return err == nil && info.IsDir()
 }
 
 func hasNonTestGoFile(dir string) bool {

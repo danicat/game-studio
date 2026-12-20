@@ -193,3 +193,72 @@ func TestValidatePathAllowsWorktreesAndArbitraryProjectDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestValidatePathNonExistentNestedUnderHome(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv(EnvAllowedRoots, "")
+
+	// (a) Not-yet-existing nested output path directly under $HOME must be allowed
+	// even though deepestExistingDir walks up to bare $HOME.
+	newOutput := filepath.Join(fakeHome, "brand-new-game", "assets", "hero.png")
+	got, err := ValidatePath(newOutput, "")
+	if err != nil {
+		t.Fatalf("expected not-yet-existing nested path directly under $HOME to be allowed, got error: %v", err)
+	}
+	if got != filepath.Clean(newOutput) {
+		t.Fatalf("expected %q, got %q", newOutput, got)
+	}
+
+	// Relative output path resolved against a not-yet-existing project dir under $HOME must also pass.
+	relGot, err := ValidateSubpath(filepath.Join(fakeHome, "brand-new-game"), "assets/hero.png")
+	if err != nil || relGot != filepath.Clean(newOutput) {
+		t.Fatalf("expected ValidateSubpath under not-yet-existing project dir to pass, got path=%q err=%v", relGot, err)
+	}
+
+	// Also allowed when AGY_GAME_STUDIO_ALLOWED_ROOTS explicitly confines to the not-yet-existing project dir.
+	t.Setenv(EnvAllowedRoots, filepath.Join(fakeHome, "brand-new-game"))
+	if _, err := ValidatePath(newOutput, ""); err != nil {
+		t.Fatalf("expected nested path under allowed not-yet-existing root to pass: %v", err)
+	}
+	if _, err := ValidatePath(filepath.Join(fakeHome, "other-new-game", "assets", "hero.png"), ""); err == nil {
+		t.Fatalf("expected nested path outside allowed root to be rejected")
+	}
+	t.Setenv(EnvAllowedRoots, "")
+
+	// (b) Bare $HOME itself and sensitive subdirs under $HOME must remain rejected.
+	for _, blocked := range []string{
+		fakeHome,
+		"~",
+		filepath.Join(fakeHome, ".ssh", "id_rsa"),
+		filepath.Join(fakeHome, ".aws", "credentials"),
+		filepath.Join(fakeHome, ".gnupg", "secring.gpg"),
+		filepath.Join(fakeHome, ".config", "gcloud", "credentials.db"),
+		filepath.Join(fakeHome, "brand-new-game", "..", ".ssh", "id_rsa"),
+	} {
+		if _, err := ValidatePath(blocked, ""); err == nil {
+			t.Fatalf("expected %q to be rejected, but ValidatePath succeeded", blocked)
+		}
+	}
+
+	// (c) Symlink escapes directly under $HOME (pointing to bare $HOME or /etc) must remain rejected.
+	homeLink := filepath.Join(fakeHome, "self_home")
+	if err := os.Symlink(fakeHome, homeLink); err == nil {
+		if _, err := ValidatePath(homeLink, ""); err == nil {
+			t.Fatalf("expected symlink resolving to bare $HOME to be rejected")
+		}
+	}
+	etcLink := filepath.Join(fakeHome, "etc_escape")
+	if err := os.Symlink("/etc", etcLink); err == nil {
+		if _, err := ValidatePath(filepath.Join(etcLink, "passwd"), ""); err == nil {
+			t.Fatalf("expected symlink escape to /etc under $HOME to be rejected")
+		}
+	}
+	danglingEtc := filepath.Join(fakeHome, "dangling_etc")
+	if err := os.Symlink("/etc/nonexistent-subdir", danglingEtc); err == nil {
+		if _, err := ValidatePath(filepath.Join(danglingEtc, "hero.png"), ""); err == nil {
+			t.Fatalf("expected dangling symlink escape to /etc under $HOME to be rejected")
+		}
+	}
+}

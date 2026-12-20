@@ -59,10 +59,32 @@ test('Playtest MCP config uses Node launcher with read-only PLUGIN_ROOT and writ
 
   const launcherPath = path.join(repoRoot, 'bin', 'launch.mjs');
   assert.ok(fs.existsSync(launcherPath), 'Expected bin/launch.mjs launcher');
-  const binPath = path.join(repoRoot, 'bin', 'game-studio-mcp');
-  assert.ok(fs.existsSync(binPath), 'Expected bin/game-studio-mcp local dev binary');
-  const mode = fs.statSync(binPath).mode;
-  assert.ok((mode & 0o111) !== 0, 'Expected bin/game-studio-mcp to be executable');
+  const launchConfigPath = path.join(repoRoot, 'bin', 'launch.config.json');
+  assert.ok(fs.existsSync(launchConfigPath), 'Expected bin/launch.config.json launcher config');
+  const launchConfig = JSON.parse(fs.readFileSync(launchConfigPath, 'utf-8'));
+  assert.equal(launchConfig.binaryName, 'game-studio-mcp', 'Expected binaryName=game-studio-mcp in bin/launch.config.json');
+});
+
+test('Bundled app.html passes @danicat/mcp-app-kit-ui auditHtmlBundle with zero errors or warnings', async () => {
+  const { auditHtmlBundle } = await import('@danicat/mcp-app-kit-ui/smoke');
+  const appHtmlPath = path.join(repoRoot, 'mcp', 'playtest', 'assets', 'app.html');
+  const html = fs.readFileSync(appHtmlPath, 'utf-8');
+  const report = auditHtmlBundle(html, {
+    requireKitTokens: true,
+    requireContainerQueries: true,
+    requireSettingsDialog: true,
+    requireThemeRules: true,
+  });
+  assert.equal(
+    report.ok,
+    true,
+    `auditHtmlBundle failed with issues: ${JSON.stringify(report.issues, null, 2)}`
+  );
+  assert.equal(
+    report.issues.length,
+    0,
+    `Expected zero auditHtmlBundle issues, got: ${JSON.stringify(report.issues, null, 2)}`
+  );
 });
 
 test('Host capability derivation preserves full McpUiHostCapabilities and display modes', async () => {
@@ -387,8 +409,8 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
     formatBuildErrorMessage,
     formatStudioErrorMessage,
     formatConnectWorkspaceMessage,
-    generateBindToken,
   } = await import('../src/utils/api.ts');
+  const { generateBindToken, isValidBindToken } = await import('@danicat/mcp-app-kit-ui/bind');
   const mp4Msg = formatCaptureMessage(
     {
       captureId: '0123456789abcdef0123456789abcdef',
@@ -457,11 +479,17 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
   assert.doesNotMatch(studioMsg, /^###|\*\*|```|`/m, 'Plain-text studio error must not contain raw Markdown syntax');
 
   const tok = generateBindToken();
-  assert.match(tok, /^[A-Za-z0-9._-]{8,128}$/, 'generateBindToken must emit a valid single-use bind token');
+  assert.match(tok, /^[A-Za-z0-9_-]{24,64}$/, 'generateBindToken must emit a 24..64 char URL-safe bind token');
+  assert.equal(isValidBindToken(tok), true, 'isValidBindToken must accept generated tokens');
   const connectMsg = formatConnectWorkspaceMessage(tok);
   assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
   assert.ok(connectMsg.includes(`bind_token "${tok}"`));
   assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m, 'Connect Workspace message must not contain raw Markdown syntax');
+  assert.throws(
+    () => formatConnectWorkspaceMessage(''),
+    /token must be 24 to 64/,
+    'formatConnectWorkspaceMessage must fail fast without a valid bind token'
+  );
 });
 
 test('Studio theme preference decoupling maps host vs user theme overrides accurately', async () => {
@@ -485,7 +513,6 @@ test('UI chrome, modals, and index.html contain zero OS emojis', () => {
     path.join(repoRoot, 'src', 'ui', 'icons.ts'),
     path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'),
     path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'),
-    path.join(repoRoot, 'src', 'ui', 'AuthSetupView.ts'),
     path.join(repoRoot, 'src', 'ui', 'SpriteEditorView.ts'),
     path.join(repoRoot, 'src', 'utils', 'api.ts'),
   ];
@@ -514,7 +541,8 @@ test('Settings dialog and unified Configure AI support gate match mcp-app-design
     'app_get_settings',
     'app_configure_enterprise_auth',
     'app_refresh_auth',
-    'btn-configure-ai-support',
+    'kit-auth-setup',
+    'kit-settings-dialog',
     'zone2-playtest-controls',
     'zone2-sprites-bar',
   ]) {
@@ -556,15 +584,15 @@ test('Settings dialog and unified Configure AI support gate match mcp-app-design
   assert.ok(!html.includes('settings-mcp-location'), 'Settings iframe must never override Layer 1 Google Cloud region');
   assert.ok(!html.includes('data-mcp-auth'), 'Settings iframe must never override Layer 1 auth mode');
 
-  // Verify single <dialog closedby="any"> rule (strictly Settings, zero popup dialogs in SpriteEditorView/AuthSetupView/index.html)
+  // Verify single <dialog closedby="any"> rule (strictly Settings via kit createSettingsDialog; zero popup dialogs elsewhere)
   const spriteViewSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'SpriteEditorView.ts'), 'utf-8');
-  const authViewSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'AuthSetupView.ts'), 'utf-8');
   const indexHtmlSrc = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf-8');
   const modalsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'), 'utf-8');
+  assert.ok(!fs.existsSync(path.join(repoRoot, 'src', 'ui', 'AuthSetupView.ts')), 'Legacy src/ui/AuthSetupView.ts must be deleted in favor of @danicat/mcp-app-kit-ui/auth-setup');
   assert.ok(!spriteViewSrc.includes('<dialog'), 'SpriteEditorView must use inline drawers instead of <dialog>');
-  assert.ok(!authViewSrc.includes('<dialog'), 'AuthSetupView must render an inline centered card instead of <dialog>');
   assert.ok(!indexHtmlSrc.includes('<dialog'), 'index.html must not contain extra <dialog> elements');
-  assert.equal((modalsSrc.match(/createElement\(['"]dialog['"]\)/g) || []).length, 1, 'Exactly one <dialog> (Settings) allowed');
+  assert.ok(modalsSrc.includes('createSettingsDialog'), 'StudioModals.ts must delegate Settings <dialog> creation to createSettingsDialog');
+  assert.equal((modalsSrc.match(/createElement\(['"]dialog['"]\)/g) || []).length, 0, 'StudioModals.ts must not hand-roll <dialog> elements directly');
 
   // Verify deprecated setup-ai skill, setup-env.sh, and setup prompt chip are removed per mcp-app-design v0.2.3
   assert.ok(!fs.existsSync(path.join(repoRoot, 'skills', 'setup-ai', 'SKILL.md')), 'skills/setup-ai/SKILL.md must be removed');
@@ -668,7 +696,8 @@ test('Sprite Studio playback sequence, context envelope, and bundle wiring', asy
   assert.ok(wtSpriteMsg.includes('Worktree: feat-pixel-art (linked)'));
   assert.ok(!spriteMsg.includes('Worktree:'), 'Primary checkout envelope must omit Worktree line');
 
-  const connectMsg = formatConnectWorkspaceMessage();
+  const { generateBindToken } = await import('@danicat/mcp-app-kit-ui/bind');
+  const connectMsg = formatConnectWorkspaceMessage(generateBindToken());
   assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
   assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m);
 
@@ -723,4 +752,276 @@ test('Sprite Studio playback sequence, context envelope, and bundle wiring', asy
   assert.ok(!html.includes('playtest_fs_pick_file'), 'Side panel must not expose removed playtest_fs_pick_file tool');
   assert.ok(!html.includes('playtest_fs_save_file'), 'Side panel must not expose removed playtest_fs_save_file tool');
   assert.ok(!html.includes('wt · '), 'Zone 1 linked worktree must use a monochrome icon, never raw wt text');
+});
+
+test('src/style.css defines dark-mode first-paint :root:not([data-theme]) and matches kit specificity', () => {
+  const styleCss = fs.readFileSync(path.join(repoRoot, 'src', 'style.css'), 'utf-8');
+
+  assert.match(
+    styleCss,
+    /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{\s*:root:not\(\[data-theme\]\)\s*\{[\s\S]*?color-scheme:\s*dark;[\s\S]*?--ui-bg-base:\s*var\(--color-background-primary,\s*#11131B\);[\s\S]*?--ui-fg:\s*var\(--color-text-primary,\s*#F4F1F8\);[\s\S]*?\}\s*\}/,
+    'src/style.css must define Cat-Verse dark tokens under @media (prefers-color-scheme: dark) { :root:not([data-theme]) }'
+  );
+  assert.match(
+    styleCss,
+    /:root\[data-theme="dark"\],\s*:root\.dark\s*\{/,
+    'Dark host theme selector must use :root[data-theme="dark"] (0,2,0) to beat kit tokens.css by source order'
+  );
+  assert.doesNotMatch(
+    styleCss,
+    /html\[data-theme="dark"\]/,
+    'Must not use weaker html[data-theme="dark"] (0,1,1) selector that loses to kit :root[data-theme="dark"] (0,2,0)'
+  );
+  assert.match(
+    styleCss,
+    /:root\[data-theme-source="user"\]\[data-theme="light"\]/,
+    'Explicit user light override must remain present'
+  );
+  assert.match(
+    styleCss,
+    /:root\[data-theme-source="user"\]\[data-theme="dark"\]/,
+    'Explicit user dark override must remain present'
+  );
+});
+
+test('Unified Connect Workspace bind engine prevents duplicate chat messages and overlapping RPCs', async () => {
+  const { createConnectWorkspaceView } = await import('@danicat/mcp-app-kit-ui/bind');
+  const { triggerConnectWorkspaceView } = await import('../src/ui/PlaytestStudioUI.ts');
+
+  // Minimal DOM mock sufficient for createConnectWorkspaceView + triggerConnectWorkspaceView
+  const makeNode = (tag) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      type: '',
+      children: [],
+      parentNode: null,
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
+      },
+      appendChild(child) {
+        child.parentNode = node;
+        node.children.push(child);
+        return child;
+      },
+      remove() {
+        if (node.parentNode) {
+          node.parentNode.children = node.parentNode.children.filter((c) => c !== node);
+          node.parentNode = null;
+        }
+      },
+      addEventListener(evt, fn) {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+      click() {
+        if (node.disabled) return;
+        for (const fn of listeners.get('click') ?? []) {
+          fn();
+        }
+      },
+      querySelector(selector) {
+        if (selector === '.kit-connect-actions button') {
+          for (const child of node.children) {
+            if (child.className.split(/\s+/).includes('kit-connect-actions')) {
+              const btn = child.children.find((c) => c.tagName === 'BUTTON');
+              if (btn) return btn;
+            }
+          }
+          return null;
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+  const mockDoc = {
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+  };
+
+  let sendCount = 0;
+  let waitCount = 0;
+  let resolveWait;
+  const boundPayloads = [];
+
+  const view = createConnectWorkspaceView({
+    document: mockDoc,
+    appName: 'Game Studio',
+    entrypointTool: 'open_playtest',
+    canSendMessage: true,
+    sendMessage: async () => {
+      sendCount++;
+    },
+    callWaitTool: (_params, signal) =>
+      new Promise((resolve, reject) => {
+        waitCount++;
+        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        resolveWait = resolve;
+      }),
+    onBound: (payload) => {
+      boundPayloads.push(payload);
+    },
+  });
+
+  // Unavailable when host lacks message capability
+  assert.equal(triggerConnectWorkspaceView(view, false), 'unavailable');
+  assert.equal(sendCount, 0);
+
+  // Rapid concurrent triggers (Zone 1 pill, Play button, Zone 3 card) only fire ONE bind flow
+  assert.equal(triggerConnectWorkspaceView(view, true), 'triggered');
+  assert.equal(triggerConnectWorkspaceView(view, true), 'already-in-flight');
+  assert.equal(triggerConnectWorkspaceView(view, true), 'already-in-flight');
+
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(sendCount, 1, 'Concurrent Connect Workspace clicks must send only one chat message');
+  assert.equal(waitCount, 1, 'Concurrent Connect Workspace clicks must open only one playtest_await_bind RPC');
+
+  // Resolving wait transitions to bound; further triggers are no-ops
+  resolveWait({ status: 'bound', payload: { bound: true, workspace: '/tmp/mygame', pkg: '.' } });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(boundPayloads.length, 1);
+  assert.equal(triggerConnectWorkspaceView(view, true), 'already-bound');
+  assert.equal(sendCount, 1);
+  view.destroy();
+
+  // Verify duplicate hand-rolled bind flow and dead wrappers are absent from source
+  const uiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
+  assert.ok(!uiSrc.includes('handleConnectWorkspace'), 'Duplicate handleConnectWorkspace flow must be removed');
+  assert.ok(!uiSrc.includes('isConnectingWorkspace'), 'Duplicate isConnectingWorkspace flag must be removed');
+  assert.ok(!uiSrc.includes('isNotifyingConnectViewBound'), 'isNotifyingConnectViewBound re-entrancy hack must be removed');
+  assert.ok(!uiSrc.includes('bindAbortController'), 'Duplicate bindAbortController must be removed');
+
+  const apiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'utils', 'api.ts'), 'utf-8');
+  assert.ok(!apiSrc.includes('export function generateBindToken'), 'Unused generateBindToken wrapper must be removed from api.ts');
+  assert.ok(!apiSrc.includes('export function isValidBindToken'), 'Unused isValidBindToken wrapper must be removed from api.ts');
+  assert.ok(!apiSrc.includes('export async function requestBindWorkspaceFromAgent'), 'Unused requestBindWorkspaceFromAgent wrapper must be removed from api.ts');
+});
+
+test('Hard first-launch AI gate locks allowDismiss=false when refreshed auth flips to configured=false', async () => {
+  const { AuthSetupController } = await import('@danicat/mcp-app-kit-ui/auth-setup');
+  const {
+    openAuthSetupWithFreshStatus,
+    syncAuthGateController,
+  } = await import('../src/ui/PlaytestStudioUI.ts');
+  const { toAuthStatusSnapshot } = await import('../src/utils/api.ts');
+
+  const configuredSettings = {
+    env_path: '/tmp/.env',
+    env_exists: true,
+    auth: {
+      configured: true,
+      backend: 'gemini_api',
+      detail: 'Gemini API key configured',
+    },
+  };
+  const unconfiguredSettings = {
+    env_path: '/tmp/.env',
+    env_exists: false,
+    auth: {
+      configured: false,
+      backend: 'none',
+      detail: 'No AI credentials found',
+    },
+  };
+
+  const makeController = (initial) =>
+    new AuthSetupController({
+      status: toAuthStatusSnapshot(initial),
+      open: false,
+      allowDismiss: false,
+      bridge: {
+        configureEnterpriseAuth: async () => ({ status: toAuthStatusSnapshot(unconfiguredSettings) }),
+        refreshAuth: async () => ({ ok: false, status: toAuthStatusSnapshot(unconfiguredSettings) }),
+      },
+    });
+
+  // 1. Opening from Settings when cached status was configured=true, but .env was deleted externally
+  const ctrlDeletedEnv = makeController(configuredSettings);
+  let loadedSettings = null;
+  await openAuthSetupWithFreshStatus({
+    controller: ctrlDeletedEnv,
+    cachedSettings: configuredSettings,
+    canCallServerTools: true,
+    fetchSettings: async () => unconfiguredSettings,
+    onSettingsLoaded: (fresh) => {
+      loadedSettings = fresh;
+    },
+  });
+  assert.deepEqual(loadedSettings, unconfiguredSettings);
+  assert.equal(ctrlDeletedEnv.getSnapshot().authSetupOpen, true);
+  assert.equal(ctrlDeletedEnv.getSnapshot().allowDismiss, false, 'Must lock allowDismiss=false when fresh status is unconfigured');
+  assert.equal(ctrlDeletedEnv.dismiss(), false, 'Unconfigured user must never dismiss the hard AI gate');
+  assert.equal(ctrlDeletedEnv.getSnapshot().authSetupOpen, true);
+
+  // 2. Opening from Settings fails closed when appGetSettings rejects
+  const ctrlFetchError = makeController(configuredSettings);
+  await openAuthSetupWithFreshStatus({
+    controller: ctrlFetchError,
+    cachedSettings: configuredSettings,
+    canCallServerTools: true,
+    fetchSettings: async () => {
+      throw new Error('server unreachable');
+    },
+  });
+  assert.equal(ctrlFetchError.getSnapshot().authSetupOpen, true);
+  assert.equal(ctrlFetchError.getSnapshot().allowDismiss, false, 'Must fail closed to allowDismiss=false when fresh check fails');
+  assert.equal(ctrlFetchError.dismiss(), false);
+
+  // 3. Background refresh flipping configured->false while gate is ALREADY open with allowDismiss=true re-locks gate
+  const ctrlAlreadyOpen = makeController(configuredSettings);
+  ctrlAlreadyOpen.open({ allowDismiss: true, tab: 'api_key' });
+  assert.equal(ctrlAlreadyOpen.getSnapshot().allowDismiss, true);
+  ctrlAlreadyOpen.receiveStatusUpdate(toAuthStatusSnapshot(unconfiguredSettings));
+  syncAuthGateController(ctrlAlreadyOpen, unconfiguredSettings, true);
+  assert.equal(ctrlAlreadyOpen.getSnapshot().authSetupOpen, true);
+  assert.equal(ctrlAlreadyOpen.getSnapshot().activeTab, 'api_key', 'Re-locking an already-open gate should preserve active tab');
+  assert.equal(ctrlAlreadyOpen.getSnapshot().allowDismiss, false, 'syncAuthGateController must re-lock allowDismiss=false');
+  assert.equal(ctrlAlreadyOpen.dismiss(), false);
+
+  // 4. Opening from Settings when fresh status confirms configured=true allows dismiss
+  const ctrlHealthy = makeController(configuredSettings);
+  await openAuthSetupWithFreshStatus({
+    controller: ctrlHealthy,
+    cachedSettings: configuredSettings,
+    canCallServerTools: true,
+    fetchSettings: async () => configuredSettings,
+  });
+  assert.equal(ctrlHealthy.getSnapshot().allowDismiss, true);
+  assert.equal(ctrlHealthy.dismiss(), true);
+  assert.equal(ctrlHealthy.getSnapshot().authSetupOpen, false);
+});
+
+test('Dead frontend re-exports, unused theme events, and devDependency packaging stay clean', () => {
+  const modalsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'), 'utf-8');
+  assert.ok(
+    !modalsSrc.includes('attachDialogLightDismissFallback'),
+    'StudioModals.ts must not re-export unused attachDialogLightDismissFallback'
+  );
+
+  const mcpAppSrc = fs.readFileSync(path.join(repoRoot, 'src', 'utils', 'mcpApp.ts'), 'utf-8');
+  assert.ok(
+    !mcpAppSrc.includes('studio-theme-change'),
+    'mcpApp.ts must not dispatch dead studio-theme-change CustomEvents'
+  );
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf-8'));
+  assert.equal(
+    pkg.dependencies?.['@danicat/mcp-app-kit-ui'],
+    undefined,
+    '@danicat/mcp-app-kit-ui is Vite-inlined at build time and must not sit in runtime dependencies'
+  );
+  assert.ok(
+    typeof pkg.devDependencies?.['@danicat/mcp-app-kit-ui'] === 'string',
+    '@danicat/mcp-app-kit-ui must be declared in devDependencies'
+  );
 });

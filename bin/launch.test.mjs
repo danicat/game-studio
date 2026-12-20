@@ -13,641 +13,775 @@
 // limitations under the License.
 
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
-  BINARY_BASE_NAME,
-  ensureBinary,
-  isMainModule,
+  buildForwardedArgs,
+  formatAssetName,
   parseChecksums,
   parseGitHubRepo,
-  parsePluginDataArg,
-  pruneOldBinaries,
-  readPluginManifest,
+  parseLauncherArgs,
   resolveCacheDir,
-  resolvePlatform,
-  sha256Buffer,
+  resolvePlatformArch,
+  sanitizeEnvPath,
+  sha256File,
 } from './launch.mjs';
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const LAUNCHER_PATH = path.join(REPO_ROOT, 'bin', 'launch.mjs');
+const LAUNCHER_SOURCE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'launch.mjs');
+const SYNC_LAUNCHER_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'sync-launcher.mjs');
+const TARGET = resolvePlatformArch(process.platform, process.arch);
+
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function chmodRecursive(dirPath, modeFn) {
-  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+function chmodTreeReadOnly(rootDir) {
+  if (process.platform === 'win32') return;
+  const entries = fs.readdirSync(rootDir, { withFileTypes: true });
   for (const entry of entries) {
-    const fullPath = path.join(dirPath, entry.name);
+    const full = path.join(rootDir, entry.name);
     if (entry.isDirectory()) {
-      chmodRecursive(fullPath, modeFn);
-    } else if (entry.isFile()) {
-      fs.chmodSync(fullPath, modeFn(fs.statSync(fullPath).mode, false));
+      chmodTreeReadOnly(full);
+    } else {
+      const mode = fs.statSync(full).mode & 0o777;
+      fs.chmodSync(full, mode & ~0o222);
     }
   }
-  fs.chmodSync(dirPath, modeFn(fs.statSync(dirPath).mode, true));
+  const dirMode = fs.statSync(rootDir).mode & 0o777;
+  fs.chmodSync(rootDir, dirMode & ~0o222);
 }
 
-function makeReadOnlyTree(dirPath) {
-  chmodRecursive(dirPath, (mode) => mode & ~0o222);
+function chmodTreeWritable(rootDir) {
+  if (process.platform === 'win32') return;
+  if (!fs.existsSync(rootDir)) return;
+  const dirMode = fs.statSync(rootDir).mode & 0o777;
+  fs.chmodSync(rootDir, dirMode | 0o700);
+  const entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      chmodTreeWritable(full);
+    } else {
+      const mode = fs.statSync(full).mode & 0o777;
+      fs.chmodSync(full, mode | 0o600);
+    }
+  }
 }
 
-function makeWritableTree(dirPath) {
-  const walk = (p) => {
-    const stat = fs.lstatSync(p);
-    if (stat.isDirectory()) {
-      fs.chmodSync(p, stat.mode | 0o700);
-      for (const entry of fs.readdirSync(p)) {
-        walk(path.join(p, entry));
+function snapshotTree(rootDir) {
+  const out = [];
+  function walk(dir, rel) {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        out.push(`D:${relPath}`);
+        walk(full, relPath);
+      } else {
+        out.push(`F:${relPath}:${sha256File(full)}`);
       }
-    } else if (stat.isFile()) {
-      fs.chmodSync(p, stat.mode | 0o200);
     }
-  };
-  if (fs.existsSync(dirPath)) {
-    walk(dirPath);
+  }
+  walk(rootDir, '');
+  return out;
+}
+
+const windowsBinaryCache = new Map();
+
+function buildFixtureBinaryBytes(marker) {
+  if (process.platform !== 'win32') {
+    const script = `#!/usr/bin/env node
+const payload = {
+  marker: ${JSON.stringify(marker)},
+  argv: process.argv.slice(2),
+  execPath: process.argv[1],
+  pluginData: process.env.PLUGIN_DATA ?? null,
+  nodeBin: process.env.MCP_APP_KIT_NODE_BIN ?? null,
+  companions: process.env.MCP_APP_KIT_COMPANIONS ? JSON.parse(process.env.MCP_APP_KIT_COMPANIONS) : null,
+};
+process.stdout.write(JSON.stringify(payload) + '\\n');
+`;
+    return Buffer.from(script, 'utf8');
+  }
+
+  if (windowsBinaryCache.has(marker)) {
+    return windowsBinaryCache.get(marker);
+  }
+
+  const buildDir = makeTempDir('mcp-kit-win-bin-');
+  try {
+    const mainGo = `package main
+import (
+\t"encoding/json"
+\t"os"
+)
+func main() {
+\tvar comps any
+\tif raw := os.Getenv("MCP_APP_KIT_COMPANIONS"); raw != "" {
+\t\t_ = json.Unmarshal([]byte(raw), &comps)
+\t}
+\tvar pd any
+\tif v, ok := os.LookupEnv("PLUGIN_DATA"); ok {
+\t\tpd = v
+\t}
+\tvar nodeBin any
+\tif v, ok := os.LookupEnv("MCP_APP_KIT_NODE_BIN"); ok {
+\t\tnodeBin = v
+\t}
+\tout := map[string]any{
+\t\t"marker":     ${JSON.stringify(marker)},
+\t\t"argv":       os.Args[1:],
+\t\t"execPath":   os.Args[0],
+\t\t"pluginData": pd,
+\t\t"nodeBin":    nodeBin,
+\t\t"companions": comps,
+\t}
+\tb, _ := json.Marshal(out)
+\tos.Stdout.Write(append(b, '\\n'))
+}
+`;
+    fs.writeFileSync(path.join(buildDir, 'main.go'), mainGo, 'utf8');
+    const outExe = path.join(buildDir, 'fixture.exe');
+    execFileSync('go', ['build', '-o', outExe, path.join(buildDir, 'main.go')], {
+      cwd: buildDir,
+      stdio: 'pipe',
+    });
+    const bytes = fs.readFileSync(outExe);
+    windowsBinaryCache.set(marker, bytes);
+    return bytes;
+  } finally {
+    fs.rmSync(buildDir, { recursive: true, force: true });
   }
 }
 
-async function startFixtureServer(routes) {
+function createPluginFixture({
+  rootDir,
+  name = 'demo-plugin',
+  version = '0.1.0',
+  repository = 'https://github.com/example/demo-plugin.git',
+  launchConfig = null,
+}) {
+  const binDir = path.join(rootDir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  // Strictly standard plugin.json fields only.
+  fs.writeFileSync(
+    path.join(rootDir, 'plugin.json'),
+    JSON.stringify({ name, version, repository }, null, 2) + '\n',
+    'utf8',
+  );
+  fs.copyFileSync(LAUNCHER_SOURCE, path.join(binDir, 'launch.mjs'));
+  if (process.platform !== 'win32') {
+    fs.chmodSync(path.join(binDir, 'launch.mjs'), 0o755);
+  }
+  if (launchConfig !== null) {
+    fs.writeFileSync(
+      path.join(binDir, 'launch.config.json'),
+      JSON.stringify(launchConfig, null, 2) + '\n',
+      'utf8',
+    );
+  }
+  return path.join(binDir, 'launch.mjs');
+}
+
+async function startAssetServer(assets, { delayMs = 0, checksumOverrides = null } = {}) {
   const requests = [];
-  const server = http.createServer((req, res) => {
-    requests.push(req.url);
-    const handler = routes[req.url];
-    if (!handler) {
-      res.writeHead(404, { 'Content-Type': 'text/plain', Connection: 'close' });
-      res.end('Not Found');
+  const checksumLines = [];
+  for (const [filename, content] of Object.entries(assets)) {
+    const hash = checksumOverrides && checksumOverrides[filename]
+      ? checksumOverrides[filename]
+      : sha256Buffer(content);
+    checksumLines.push(`${hash}  ${filename}`);
+  }
+  const files = {
+    ...assets,
+    'checksums.txt': Buffer.from(checksumLines.join('\n') + '\n', 'utf8'),
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const cleanPath = (req.url || '/').split('?')[0].replace(/^\/+/, '');
+    requests.push(cleanPath);
+    if (delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    if (Object.prototype.hasOwnProperty.call(files, cleanPath)) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(files[cleanPath]);
       return;
     }
-    if (typeof handler === 'function') {
-      handler(req, res);
-      return;
-    }
-    res.writeHead(handler.status ?? 200, {
-      'Content-Type': handler.contentType ?? 'application/octet-stream',
-      Connection: 'close',
-    });
-    res.end(handler.body);
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not found');
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
   return {
-    url: `http://127.0.0.1:${port}`,
+    baseUrl,
     requests,
-    close: () =>
-      new Promise((resolve, reject) => {
-        server.closeAllConnections?.();
-        server.close((err) => (err ? reject(err) : resolve()));
-      }),
+    close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
 
-describe('parsePluginDataArg and resolveCacheDir', () => {
-  test('uses PLUGIN_DATA env var as primary source', () => {
-    const dir = resolveCacheDir({
-      env: { PLUGIN_DATA: '/Users/dev/.gemini/antigravity/plugin_data/game-studio' },
-      argv: [],
-      platform: 'darwin',
-      homeDir: '/Users/dev',
+function runLauncher(launcherPath, args, envOverrides) {
+  return new Promise((resolve, reject) => {
+    const env = {
+      PATH: process.env.PATH || process.env.Path || '',
+      ...envOverrides,
+    };
+    const child = spawn(process.execPath, [launcherPath, ...args], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    assert.equal(dir, '/Users/dev/.gemini/antigravity/plugin_data/game-studio/bin');
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('error', reject);
+    child.on('exit', (code, signal) => {
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+}
+
+describe('launch.mjs unit helpers', () => {
+  it('parses GitHub repository formats cleanly', () => {
+    assert.deepEqual(parseGitHubRepo('https://github.com/org/repo.git'), { owner: 'org', repo: 'repo' });
+    assert.deepEqual(parseGitHubRepo('https://github.com/org/repo/'), { owner: 'org', repo: 'repo' });
+    assert.deepEqual(parseGitHubRepo({ url: 'git+https://github.com/org/repo.git' }), { owner: 'org', repo: 'repo' });
+    assert.deepEqual(parseGitHubRepo('git@github.com:org/repo.git'), { owner: 'org', repo: 'repo' });
+    assert.deepEqual(parseGitHubRepo('org/repo'), { owner: 'org', repo: 'repo' });
+    assert.throws(() => parseGitHubRepo('not-a-repo'), /valid GitHub repository/i);
   });
 
-  test('supports all --data-dir and --data_dir CLI arg forms', () => {
-    assert.equal(parsePluginDataArg(['--data-dir=/var/data/gs']), '/var/data/gs');
-    assert.equal(parsePluginDataArg(['--data-dir', '/var/data/gs2']), '/var/data/gs2');
-    assert.equal(parsePluginDataArg(['--data_dir=/var/data/gs3']), '/var/data/gs3');
-    assert.equal(parsePluginDataArg(['--data_dir', '/var/data/gs4']), '/var/data/gs4');
-
-    const dir = resolveCacheDir({
-      env: {},
-      argv: ['--data-dir=/opt/plugin-data'],
-      platform: 'linux',
-      homeDir: '/home/dev',
-    });
-    assert.equal(dir, '/opt/plugin-data/bin');
-  });
-
-  test('ignores unexpanded ${PLUGIN_DATA} placeholder in env and argv', () => {
-    assert.equal(parsePluginDataArg(['--data-dir=${PLUGIN_DATA}']), '');
-    const dir = resolveCacheDir({
-      env: { PLUGIN_DATA: '${PLUGIN_DATA}' },
-      argv: ['--data-dir=${PLUGIN_DATA}'],
+  it('resolves OS user cache directories across platforms when PLUGIN_DATA is unset or unexpanded', () => {
+    const darwinRes = resolveCacheDir({
+      pluginName: 'my-app',
       platform: 'darwin',
-      homeDir: '/Users/alice',
+      env: { HOME: '/Users/tester', PLUGIN_DATA: '${PLUGIN_DATA}' },
     });
-    assert.equal(dir, '/Users/alice/Library/Caches/game-studio/bin');
-  });
+    assert.equal(darwinRes.cacheDir, path.resolve('/Users/tester/Library/Caches/my-app/bin'));
+    assert.equal(darwinRes.dataDir, '');
 
-  test('falls back to OS-standard user cache directories and never uses os.tmpdir()', () => {
-    const darwinDir = resolveCacheDir({
-      env: {},
-      argv: [],
-      platform: 'darwin',
-      homeDir: '/Users/alice',
-    });
-    assert.equal(darwinDir, '/Users/alice/Library/Caches/game-studio/bin');
-
-    const linuxDefaultDir = resolveCacheDir({
-      env: {},
-      argv: [],
+    const linuxRes = resolveCacheDir({
+      pluginName: 'my-app',
       platform: 'linux',
-      homeDir: '/home/alice',
+      env: { HOME: '/home/tester', XDG_CACHE_HOME: '/home/tester/.xdg-cache' },
     });
-    assert.equal(linuxDefaultDir, '/home/alice/.cache/game-studio/bin');
+    assert.equal(linuxRes.cacheDir, path.resolve('/home/tester/.xdg-cache/my-app/bin'));
+    assert.equal(linuxRes.dataDir, '');
 
-    const linuxXdgDir = resolveCacheDir({
-      env: { XDG_CACHE_HOME: '/mnt/cache' },
-      argv: [],
-      platform: 'linux',
-      homeDir: '/home/alice',
-    });
-    assert.equal(linuxXdgDir, '/mnt/cache/game-studio/bin');
-
-    const winLocalAppDataDir = resolveCacheDir({
-      env: { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
-      argv: [],
+    const winRes = resolveCacheDir({
+      pluginName: 'my-app',
       platform: 'win32',
-      homeDir: 'C:\\Users\\alice',
+      env: { USERPROFILE: '/Users/tester', LOCALAPPDATA: '/Users/tester/LocalAppData', PLUGIN_DATA: '' },
     });
-    assert.equal(winLocalAppDataDir, 'C:\\Users\\alice\\AppData\\Local\\game-studio\\Cache\\bin');
-
-    const winFallbackHomeDir = resolveCacheDir({
-      env: {},
-      argv: [],
-      platform: 'win32',
-      homeDir: 'C:\\Users\\alice',
-    });
-    assert.equal(winFallbackHomeDir, 'C:\\Users\\alice\\AppData\\Local\\game-studio\\Cache\\bin');
-
-    const tmpRoot = path.resolve(os.tmpdir());
-    for (const candidate of [darwinDir, linuxDefaultDir, linuxXdgDir]) {
-      assert.equal(
-        path.resolve(candidate).startsWith(tmpRoot + path.sep),
-        false,
-        `Cache dir ${candidate} must never be inside os.tmpdir()`,
-      );
-    }
-  });
-});
-
-describe('platform, manifest, checksums, and entrypoint helpers', () => {
-  test('maps supported platforms and fails fast on unsupported OS/arch', () => {
-    assert.deepEqual(resolvePlatform('darwin', 'arm64'), { os: 'darwin', arch: 'arm64', ext: '' });
-    assert.deepEqual(resolvePlatform('darwin', 'x64'), { os: 'darwin', arch: 'amd64', ext: '' });
-    assert.deepEqual(resolvePlatform('linux', 'x64'), { os: 'linux', arch: 'amd64', ext: '' });
-    assert.deepEqual(resolvePlatform('linux', 'arm64'), { os: 'linux', arch: 'arm64', ext: '' });
-    assert.deepEqual(resolvePlatform('win32', 'x64'), { os: 'windows', arch: 'amd64', ext: '.exe' });
-
-    assert.throws(
-      () => resolvePlatform('freebsd', 'x64'),
-      /Unsupported platform or architecture: freebsd\/x64.*npm run build:mcp/,
-    );
-    assert.throws(
-      () => resolvePlatform('linux', 's390x'),
-      /Unsupported platform or architecture: linux\/s390x.*npm run build:mcp/,
-    );
+    assert.equal(winRes.cacheDir, path.resolve('/Users/tester/LocalAppData/my-app/Cache/bin'));
+    assert.equal(winRes.dataDir, '');
   });
 
-  test('parses GitHub repository formats and plugin manifest fallbacks', () => {
-    assert.equal(parseGitHubRepo('danicat/game-studio'), 'danicat/game-studio');
-    assert.equal(parseGitHubRepo('https://github.com/danicat/game-studio'), 'danicat/game-studio');
-    assert.equal(
-      parseGitHubRepo({ type: 'git', url: 'git+https://github.com/danicat/game-studio.git' }),
-      'danicat/game-studio',
-    );
+  it('strips unexpanded --data-dir placeholders, appends resolved data dir, and does not parse --companion', () => {
+    assert.equal(sanitizeEnvPath('${PLUGIN_ROOT}'), '');
+    assert.equal(sanitizeEnvPath('${PLUGIN_DATA}'), '');
+    assert.equal(sanitizeEnvPath('/valid/path'), '/valid/path');
 
-    const tmpRoot = makeTempDir('gs-manifest-');
-    try {
-      fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version: 'v1.2.3' }));
-      const fromDefault = readPluginManifest(tmpRoot);
-      assert.deepEqual(fromDefault, { version: '1.2.3', repo: 'danicat/game-studio' });
+    const parsed = parseLauncherArgs([
+      '--companion', 'helper-a',
+      '--companion=helper-b',
+      '--data-dir', '${PLUGIN_DATA}',
+      '--data-dir=${OTHER_PLACEHOLDER}',
+      '--flag', 'value',
+    ]);
+    assert.deepEqual(parsed.forwardedArgs, [
+      '--companion', 'helper-a',
+      '--companion=helper-b',
+      '--flag', 'value',
+    ]);
+    assert.equal(parsed.hasExplicitDataDir, false);
+    assert.deepEqual(buildForwardedArgs(parsed, '/resolved/data'), [
+      '--companion', 'helper-a',
+      '--companion=helper-b',
+      '--flag', 'value',
+      '--data-dir', '/resolved/data',
+    ]);
+    assert.deepEqual(buildForwardedArgs(parsed, ''), [
+      '--companion', 'helper-a',
+      '--companion=helper-b',
+      '--flag', 'value',
+    ]);
 
-      fs.writeFileSync(
-        path.join(tmpRoot, 'package.json'),
-        JSON.stringify({ repository: { url: 'git+https://github.com/example/custom-repo.git' } }),
-      );
-      const fromPkg = readPluginManifest(tmpRoot);
-      assert.deepEqual(fromPkg, { version: '1.2.3', repo: 'example/custom-repo' });
-
-      fs.writeFileSync(
-        path.join(tmpRoot, 'plugin.json'),
-        JSON.stringify({ version: '2.0.0', repository: 'owner/override-repo' }),
-      );
-      const fromPlugin = readPluginManifest(tmpRoot);
-      assert.deepEqual(fromPlugin, { version: '2.0.0', repo: 'owner/override-repo' });
-    } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    }
+    const explicit = parseLauncherArgs(['--data-dir', '/explicit/dir', '--flag', 'value']);
+    assert.equal(explicit.hasExplicitDataDir, true);
+    assert.deepEqual(buildForwardedArgs(explicit, '/resolved/data'), [
+      '--data-dir', '/explicit/dir',
+      '--flag', 'value',
+    ]);
   });
 
-  test('parses checksums.txt formats cleanly', () => {
+  it('parses checksums.txt in sha256sum format', () => {
     const hashA = 'a'.repeat(64);
-    const hashB = 'B'.repeat(64);
-    const map = parseChecksums(
-      `# comment\n${hashA}  game-studio-mcp-darwin-arm64\r\n${hashB} *./game-studio-mcp-windows-amd64.exe\n\n`,
+    const hashB = 'b'.repeat(64);
+    const parsed = parseChecksums(`${hashA}  foo-v1.0.0-linux-amd64\n${hashB} *./bar.exe\n`);
+    assert.equal(parsed.get('foo-v1.0.0-linux-amd64'), hashA);
+    assert.equal(parsed.get('bar.exe'), hashB);
+  });
+
+  it('resolves windows/arm64 cleanly and lists windows/arm64 in unsupported-platform errors', () => {
+    assert.deepEqual(resolvePlatformArch('win32', 'arm64'), {
+      osName: 'windows',
+      archName: 'arm64',
+      ext: '.exe',
+    });
+    assert.throws(
+      () => resolvePlatformArch('freebsd', 'x64'),
+      (err) => {
+        assert.match(err.message, /Unsupported platform\/architecture: freebsd\/x64/);
+        assert.match(err.message, /windows\/arm64/);
+        return true;
+      },
     );
-    assert.equal(map.get('game-studio-mcp-darwin-arm64'), hashA);
-    assert.equal(map.get('game-studio-mcp-windows-amd64.exe'), hashB.toLowerCase());
-  });
-
-  test('isMainModule resolves symlinks via realpathSync', () => {
-    const tmpDir = makeTempDir('gs-symlink-');
-    try {
-      const symlinkPath = path.join(tmpDir, 'launch-link.mjs');
-      fs.symlinkSync(LAUNCHER_PATH, symlinkPath);
-      assert.equal(isMainModule(pathToFileURL(LAUNCHER_PATH).href, symlinkPath), true);
-      assert.equal(isMainModule(pathToFileURL(LAUNCHER_PATH).href, path.join(tmpDir, 'other.mjs')), false);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    assert.throws(
+      () => resolvePlatformArch('linux', 'ia32'),
+      (err) => {
+        assert.match(err.message, /Unsupported platform\/architecture: linux\/ia32/);
+        assert.match(err.message, /windows\/arm64/);
+        return true;
+      },
+    );
   });
 });
 
-describe('read-only PLUGIN_ROOT local dev override', () => {
-  test('launches local dev binary in chmod a-w PLUGIN_ROOT with zero network traffic or writes', async () => {
-    if (process.platform === 'win32') return;
-    const tmpRoot = makeTempDir('gs-ro-local-');
-    const dataDir = makeTempDir('gs-ro-local-data-');
+describe('launch.mjs integration suite', () => {
+  it('1 & 2. bootstraps cleanly from read-only PLUGIN_ROOT into PLUGIN_DATA/bin and reuses cache offline', async () => {
+    const workDir = makeTempDir('mcp-kit-ro-');
+    const pluginRoot = path.join(workDir, 'plugin');
+    const pluginData = path.join(workDir, 'data');
+    const assetName = formatAssetName('demo-plugin', '0.1.0', TARGET);
+    const binBytes = buildFixtureBinaryBytes('remote-v0.1.0');
+    const server = await startAssetServer({ [assetName]: binBytes });
+
     try {
-      const binDir = path.join(tmpRoot, 'bin');
-      fs.mkdirSync(binDir, { recursive: true });
-      fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version: '0.9.0' }));
-      fs.copyFileSync(LAUNCHER_PATH, path.join(binDir, 'launch.mjs'));
-      fs.chmodSync(path.join(binDir, 'launch.mjs'), 0o755);
+      const launcherPath = createPluginFixture({ rootDir: pluginRoot });
+      const beforeSnapshot = snapshotTree(pluginRoot);
+      chmodTreeReadOnly(pluginRoot);
 
-      const devBinary = path.join(binDir, BINARY_BASE_NAME);
-      fs.writeFileSync(devBinary, '#!/bin/sh\nprintf "local-dev-ok:%s" "$*"\n', { mode: 0o755 });
-
-      makeReadOnlyTree(tmpRoot);
-
-      let networkCalls = 0;
-      const result = await ensureBinary({
-        pluginRoot: tmpRoot,
-        env: { PLUGIN_DATA: dataDir },
-        argv: [`--data-dir=${dataDir}`],
-        fetchImpl: async () => {
-          networkCalls += 1;
-          throw new Error('Network should not be called for local dev override');
-        },
+      // First launch: cache miss -> downloads into PLUGIN_DATA/bin
+      const res1 = await runLauncher(launcherPath, ['--mode', 'stdio'], {
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: pluginData,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
       });
-      assert.equal(result.source, 'local-dev');
-      assert.equal(result.binaryPath, devBinary);
-      assert.equal(networkCalls, 0);
 
-      // End-to-end subprocess check with exact mcp_config.json args
-      const { stdout, stderr } = await execFileAsync(
-        process.execPath,
-        [path.join(binDir, 'launch.mjs'), `--data-dir=${dataDir}`],
-        {
-          env: { ...process.env, PLUGIN_DATA: dataDir },
-          encoding: 'utf8',
-        },
-      );
-      assert.equal(stdout, `local-dev-ok:--data-dir=${dataDir}`);
-      assert.equal(stderr, '');
-      assert.deepEqual(fs.readdirSync(dataDir), []);
-    } finally {
-      makeWritableTree(tmpRoot);
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
-});
+      assert.equal(res1.code, 0, `Expected exit 0, got ${res1.code}. stderr:\n${res1.stderr}`);
+      const out1 = JSON.parse(res1.stdout);
+      assert.equal(out1.marker, 'remote-v0.1.0');
+      assert.deepEqual(out1.argv, ['--mode', 'stdio', '--data-dir', pluginData]);
 
-describe('HTTP download, SHA-256 verification, caching, races, and pruning', () => {
-  test('downloads from local HTTP server into $PLUGIN_DATA/bin with read-only PLUGIN_ROOT, prunes old versions, and hits cache on re-run', async () => {
-    if (process.platform === 'win32') return;
-    const { os: targetOs, arch: targetArch, ext } = resolvePlatform(process.platform, process.arch);
-    const version = '0.9.5';
-    const assetName = `${BINARY_BASE_NAME}-${targetOs}-${targetArch}${ext}`;
-    const binaryPayload = Buffer.from('#!/bin/sh\nprintf "downloaded-ok:%s" "$*"\n', 'utf8');
-    const expectedHash = sha256Buffer(binaryPayload);
-    const checksumsBody = `${expectedHash}  ${assetName}\n`;
+      const cachedPath = path.join(pluginData, 'bin', assetName);
+      assert.ok(fs.existsSync(cachedPath), 'Expected cached binary inside PLUGIN_DATA/bin');
+      assert.equal(sha256File(cachedPath), sha256Buffer(binBytes));
+      assert.deepEqual(snapshotTree(pluginRoot), beforeSnapshot, 'PLUGIN_ROOT must remain completely untouched');
 
-    const server = await startFixtureServer({
-      '/checksums.txt': { body: checksumsBody, contentType: 'text/plain' },
-      [`/${assetName}`]: { body: binaryPayload },
-    });
-
-    const tmpRoot = makeTempDir('gs-ro-dl-');
-    const dataDir = makeTempDir('gs-ro-dl-data-');
-    try {
-      const binDir = path.join(tmpRoot, 'bin');
-      fs.mkdirSync(binDir, { recursive: true });
-      fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version }));
-      fs.copyFileSync(LAUNCHER_PATH, path.join(binDir, 'launch.mjs'));
-      fs.chmodSync(path.join(binDir, 'launch.mjs'), 0o755);
-
-      // Seed an older cached version in $PLUGIN_DATA/bin/ to verify pruning
-      const cacheDir = path.join(dataDir, 'bin');
-      fs.mkdirSync(cacheDir, { recursive: true });
-      const oldBinaryName = `${BINARY_BASE_NAME}-v0.1.0-${targetOs}-${targetArch}${ext}`;
-      fs.writeFileSync(path.join(cacheDir, oldBinaryName), 'stale-binary');
-
-      makeReadOnlyTree(tmpRoot);
-
-      // First run: downloads, verifies SHA-256, executes, prunes old binary
-      const run1 = await execFileAsync(
-        process.execPath,
-        [path.join(binDir, 'launch.mjs'), `--data-dir=${dataDir}`],
-        {
-          env: {
-            ...process.env,
-            PLUGIN_DATA: dataDir,
-            GAME_STUDIO_RELEASE_BASE_URL: server.url,
-          },
-          encoding: 'utf8',
-        },
-      );
-      assert.equal(run1.stdout, `downloaded-ok:--data-dir=${dataDir}`);
-      assert.match(run1.stderr, /Downloading game-studio-mcp-/);
-      assert.deepEqual(server.requests, ['/checksums.txt', `/${assetName}`]);
-
-      const expectedCachedName = `${BINARY_BASE_NAME}-v${version}-${targetOs}-${targetArch}${ext}`;
-      const cacheEntries = fs.readdirSync(cacheDir);
-      assert.deepEqual(cacheEntries, [expectedCachedName]);
-      assert.deepEqual(fs.readdirSync(binDir), ['launch.mjs']);
-
-      // Second run: cache hit with ZERO network traffic
-      server.requests.length = 0;
-      const run2 = await execFileAsync(
-        process.execPath,
-        [path.join(binDir, 'launch.mjs'), `--data-dir=${dataDir}`],
-        {
-          env: {
-            ...process.env,
-            PLUGIN_DATA: dataDir,
-            GAME_STUDIO_RELEASE_BASE_URL: server.url,
-          },
-          encoding: 'utf8',
-        },
-      );
-      assert.equal(run2.stdout, `downloaded-ok:--data-dir=${dataDir}`);
-      assert.equal(run2.stderr, '');
-      assert.deepEqual(server.requests, []);
-    } finally {
+      // Test 2: Shut down server and verify offline cache-hit reuse
       await server.close();
-      makeWritableTree(tmpRoot);
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  test('refuses to write any file to disk on SHA-256 mismatch', async () => {
-    const { os: targetOs, arch: targetArch, ext } = resolvePlatform(process.platform, process.arch);
-    const version = '0.9.6';
-    const assetName = `${BINARY_BASE_NAME}-${targetOs}-${targetArch}${ext}`;
-    const tamperedPayload = Buffer.from('corrupted-bytes', 'utf8');
-    const wrongHash = '0'.repeat(64);
-
-    const server = await startFixtureServer({
-      '/checksums.txt': { body: `${wrongHash}  ${assetName}\n`, contentType: 'text/plain' },
-      [`/${assetName}`]: { body: tamperedPayload },
-    });
-
-    const tmpRoot = makeTempDir('gs-mismatch-root-');
-    const dataDir = makeTempDir('gs-mismatch-data-');
-    const stderrChunks = [];
-    const writeCalls = [];
-    const renameCalls = [];
-    try {
-      fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version }));
-
-      await assert.rejects(
-        () =>
-          ensureBinary({
-            pluginRoot: tmpRoot,
-            env: { PLUGIN_DATA: dataDir, GAME_STUDIO_RELEASE_BASE_URL: server.url },
-            argv: [],
-            stderr: { write: (s) => stderrChunks.push(s) },
-            fsOps: {
-              writeFileSync(filePath, data, opts) {
-                writeCalls.push(filePath);
-                return fs.writeFileSync(filePath, data, opts);
-              },
-              renameSync(src, dst) {
-                renameCalls.push([src, dst]);
-                return fs.renameSync(src, dst);
-              },
-            },
-          }),
-        /SHA-256 mismatch.*npm run build:mcp/,
-      );
-
-      assert.deepEqual(writeCalls, [], 'unverified bytes must never be written to disk');
-      assert.deepEqual(renameCalls, [], 'rename must never run on SHA-256 mismatch');
-      const cacheDir = path.join(dataDir, 'bin');
-      assert.deepEqual(fs.readdirSync(cacheDir), []);
-      assert.ok(stderrChunks.length > 0);
+      const res2 = await runLauncher(launcherPath, ['--offline'], {
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: pluginData,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
+      });
+      assert.equal(res2.code, 0, `Expected offline cache hit exit 0, got ${res2.code}. stderr:\n${res2.stderr}`);
+      const out2 = JSON.parse(res2.stdout);
+      assert.equal(out2.marker, 'remote-v0.1.0');
+      assert.deepEqual(out2.argv, ['--offline', '--data-dir', pluginData]);
     } finally {
-      await server.close();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(dataDir, { recursive: true, force: true });
+      await server.close().catch(() => {});
+      chmodTreeWritable(pluginRoot);
+      fs.rmSync(workDir, { recursive: true, force: true });
     }
   });
 
-  test('fails fast with HTTP status, URL, and local build hint on HTTP error', async () => {
-    const server = await startFixtureServer({});
-    const tmpRoot = makeTempDir('gs-http404-root-');
-    const dataDir = makeTempDir('gs-http404-data-');
-    try {
-      fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version: '9.9.9' }));
-
-      await assert.rejects(
-        () =>
-          ensureBinary({
-            pluginRoot: tmpRoot,
-            env: { PLUGIN_DATA: dataDir, GAME_STUDIO_RELEASE_BASE_URL: server.url },
-            argv: [],
-            stderr: { write: () => {} },
-          }),
-        (err) => {
-          assert.match(err.message, /HTTP 404/);
-          assert.ok(err.message.includes(`${server.url}/checksums.txt`));
-          assert.match(err.message, /npm run build:mcp/);
-          return true;
-        },
-      );
-    } finally {
-      await server.close();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  test('recovers from concurrent rename races (EEXIST, EPERM, EBUSY) when target matches SHA-256', async () => {
-    const { os: targetOs, arch: targetArch, ext } = resolvePlatform(process.platform, process.arch);
-    const version = '0.9.7';
-    const assetName = `${BINARY_BASE_NAME}-${targetOs}-${targetArch}${ext}`;
-    const payload = Buffer.from('#!/bin/sh\necho race-ok\n', 'utf8');
-    const expectedHash = sha256Buffer(payload);
-
-    const server = await startFixtureServer({
-      '/checksums.txt': { body: `${expectedHash}  ${assetName}\n`, contentType: 'text/plain' },
-      [`/${assetName}`]: { body: payload },
-    });
+  it('3. uses read-only local dev override with zero network calls and never mutates PLUGIN_ROOT/bin', async () => {
+    const workDir = makeTempDir('mcp-kit-local-');
+    const pluginRoot = path.join(workDir, 'plugin');
+    const pluginData = path.join(workDir, 'data');
+    const server = await startAssetServer({});
 
     try {
-      for (const errCode of ['EEXIST', 'EPERM', 'EBUSY']) {
-        const tmpRoot = makeTempDir(`gs-race-${errCode}-root-`);
-        const dataDir = makeTempDir(`gs-race-${errCode}-data-`);
-        try {
-          fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version }));
-
-          const result = await ensureBinary({
-            pluginRoot: tmpRoot,
-            env: { PLUGIN_DATA: dataDir, GAME_STUDIO_RELEASE_BASE_URL: server.url },
-            argv: [],
-            stderr: { write: () => {} },
-            fsOps: {
-              renameSync(src, dst) {
-                // Simulate another launcher winning the race right before rename
-                fs.writeFileSync(dst, payload, { mode: 0o755 });
-                const err = new Error(`simulated ${errCode}`);
-                err.code = errCode;
-                throw err;
-              },
-            },
-          });
-
-          const expectedPath = path.join(dataDir, 'bin', `${BINARY_BASE_NAME}-v${version}-${targetOs}-${targetArch}${ext}`);
-          assert.equal(result.binaryPath, expectedPath);
-          assert.equal(result.source, 'download');
-          // Verify our losing temp file was cleaned up
-          assert.deepEqual(fs.readdirSync(path.join(dataDir, 'bin')), [path.basename(expectedPath)]);
-        } finally {
-          fs.rmSync(tmpRoot, { recursive: true, force: true });
-          fs.rmSync(dataDir, { recursive: true, force: true });
-        }
+      const launcherPath = createPluginFixture({ rootDir: pluginRoot });
+      const localBinPath = path.join(pluginRoot, 'bin', `demo-plugin${TARGET.ext}`);
+      fs.writeFileSync(localBinPath, buildFixtureBinaryBytes('local-dev-build'));
+      if (process.platform !== 'win32') {
+        fs.chmodSync(localBinPath, 0o755);
       }
 
-      // If the existing target on EEXIST has the WRONG hash, must reject and clean up temp file!
-      const badRoot = makeTempDir('gs-race-bad-root-');
-      const badData = makeTempDir('gs-race-bad-data-');
-      try {
-        fs.writeFileSync(path.join(badRoot, 'plugin.json'), JSON.stringify({ version }));
-        await assert.rejects(
-          () =>
-            ensureBinary({
-              pluginRoot: badRoot,
-              env: { PLUGIN_DATA: badData, GAME_STUDIO_RELEASE_BASE_URL: server.url },
-              argv: [],
-              stderr: { write: () => {} },
-              fsOps: {
-                renameSync(_src, dst) {
-                  fs.writeFileSync(dst, 'corrupted-winner');
-                  const err = new Error('simulated EEXIST');
-                  err.code = 'EEXIST';
-                  throw err;
-                },
-              },
-            }),
-          /simulated EEXIST/,
-        );
-        const remaining = fs.readdirSync(path.join(badData, 'bin'));
-        assert.equal(remaining.some((f) => f.includes('.tmp-')), false);
-      } finally {
-        fs.rmSync(badRoot, { recursive: true, force: true });
-        fs.rmSync(badData, { recursive: true, force: true });
-      }
+      const beforeSnapshot = snapshotTree(pluginRoot);
+      chmodTreeReadOnly(pluginRoot);
+
+      const res = await runLauncher(launcherPath, ['--dev'], {
+        PLUGIN_ROOT: '${PLUGIN_ROOT}', // Also verifies unexpanded PLUGIN_ROOT fallback!
+        PLUGIN_DATA: pluginData,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
+      });
+
+      assert.equal(res.code, 0, `Expected exit 0, got ${res.code}. stderr:\n${res.stderr}`);
+      const out = JSON.parse(res.stdout);
+      assert.equal(out.marker, 'local-dev-build');
+      assert.equal(server.requests.length, 0, 'Local dev override must perform ZERO network requests');
+      assert.deepEqual(snapshotTree(pluginRoot), beforeSnapshot, 'PLUGIN_ROOT/bin must not be modified');
     } finally {
       await server.close();
+      chmodTreeWritable(pluginRoot);
+      fs.rmSync(workDir, { recursive: true, force: true });
     }
   });
 
-  test('handles parallel first-launch Promise.all without leaving temp files', async () => {
-    const { os: targetOs, arch: targetArch, ext } = resolvePlatform(process.platform, process.arch);
-    const version = '0.9.8';
-    const assetName = `${BINARY_BASE_NAME}-${targetOs}-${targetArch}${ext}`;
-    const payload = Buffer.from('#!/bin/sh\necho parallel-ok\n', 'utf8');
-    const expectedHash = sha256Buffer(payload);
+  it('4. handles unset PLUGIN_DATA and unexpanded literal "${PLUGIN_DATA}" using OS user cache dir', async () => {
+    const workDir = makeTempDir('mcp-kit-oscache-');
+    const pluginRoot = path.join(workDir, 'plugin');
+    const isolatedHome = path.join(workDir, 'isolated-home');
+    const isolatedXdg = path.join(workDir, 'isolated-xdg');
+    const isolatedLocalAppData = path.join(workDir, 'isolated-localappdata');
+    fs.mkdirSync(isolatedHome, { recursive: true });
+    fs.mkdirSync(isolatedXdg, { recursive: true });
+    fs.mkdirSync(isolatedLocalAppData, { recursive: true });
 
-    const server = await startFixtureServer({
-      '/checksums.txt': { body: `${expectedHash}  ${assetName}\n`, contentType: 'text/plain' },
-      [`/${assetName}`]: { body: payload },
-    });
+    const assetName = formatAssetName('demo-plugin', '0.1.0', TARGET);
+    const binBytes = buildFixtureBinaryBytes('os-cache-v0.1.0');
+    const server = await startAssetServer({ [assetName]: binBytes });
 
-    const tmpRoot = makeTempDir('gs-parallel-root-');
-    const dataDir = makeTempDir('gs-parallel-data-');
     try {
-      fs.writeFileSync(path.join(tmpRoot, 'plugin.json'), JSON.stringify({ version }));
-      const opts = {
-        pluginRoot: tmpRoot,
-        env: { PLUGIN_DATA: dataDir, GAME_STUDIO_RELEASE_BASE_URL: server.url },
-        argv: [],
-        stderr: { write: () => {} },
+      const launcherPath = createPluginFixture({ rootDir: pluginRoot });
+      chmodTreeReadOnly(pluginRoot);
+
+      const baseEnv = {
+        HOME: isolatedHome,
+        USERPROFILE: isolatedHome,
+        XDG_CACHE_HOME: isolatedXdg,
+        LOCALAPPDATA: isolatedLocalAppData,
+        PLUGIN_ROOT: pluginRoot,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
       };
 
-      const [r1, r2] = await Promise.all([ensureBinary(opts), ensureBinary(opts)]);
-      const expectedName = `${BINARY_BASE_NAME}-v${version}-${targetOs}-${targetArch}${ext}`;
-      assert.equal(r1.binaryPath, path.join(dataDir, 'bin', expectedName));
-      assert.equal(r2.binaryPath, path.join(dataDir, 'bin', expectedName));
-      assert.deepEqual(fs.readdirSync(path.join(dataDir, 'bin')), [expectedName]);
+      const expectedCacheDir = resolveCacheDir({
+        pluginName: 'demo-plugin',
+        env: baseEnv,
+        platform: process.platform,
+      }).cacheDir;
+
+      // Subcase A: PLUGIN_DATA completely unset
+      const resUnset = await runLauncher(launcherPath, ['--ping'], baseEnv);
+      assert.equal(resUnset.code, 0, `Unset PLUGIN_DATA failed: ${resUnset.stderr}`);
+      const outUnset = JSON.parse(resUnset.stdout);
+      assert.equal(outUnset.marker, 'os-cache-v0.1.0');
+      assert.deepEqual(outUnset.argv, ['--ping']);
+      assert.ok(fs.existsSync(path.join(expectedCacheDir, assetName)), `Expected cached binary at ${expectedCacheDir}`);
+
+      // Subcase B: PLUGIN_DATA="${PLUGIN_DATA}" AND unexpanded --data-dir CLI args
+      const resLiteral = await runLauncher(
+        launcherPath,
+        ['--data-dir', '${PLUGIN_DATA}', '--data-dir=${PLUGIN_DATA}', '--ok'],
+        { ...baseEnv, PLUGIN_DATA: '${PLUGIN_DATA}' },
+      );
+      assert.equal(resLiteral.code, 0, `Literal PLUGIN_DATA failed: ${resLiteral.stderr}`);
+      const outLiteral = JSON.parse(resLiteral.stdout);
+      assert.deepEqual(outLiteral.argv, ['--ok']);
+      assert.equal(outLiteral.pluginData, null, 'Unexpanded PLUGIN_DATA must be stripped from child env');
+
+      // Subcase C: valid PLUGIN_DATA strips unexpanded --data-dir placeholders and appends --data-dir <validDataDir>
+      const validDataDir = path.join(workDir, 'valid-data');
+      const resReplaced = await runLauncher(
+        launcherPath,
+        ['--data-dir', '${PLUGIN_DATA}', '--data-dir=${PLUGIN_DATA}', '--check'],
+        { ...baseEnv, PLUGIN_DATA: validDataDir },
+      );
+      assert.equal(resReplaced.code, 0, `Replaced --data-dir failed: ${resReplaced.stderr}`);
+      const outReplaced = JSON.parse(resReplaced.stdout);
+      assert.deepEqual(outReplaced.argv, ['--check', '--data-dir', validDataDir]);
     } finally {
       await server.close();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(dataDir, { recursive: true, force: true });
+      chmodTreeWritable(pluginRoot);
+      fs.rmSync(workDir, { recursive: true, force: true });
     }
   });
 
-  test('pruneOldBinaries removes older v* versions and tolerates ENOENT, EBUSY, and EPERM', () => {
-    const cacheDir = makeTempDir('gs-prune-');
+  it('5. fails fast on SHA-256 checksum mismatch and removes temporary download file', async () => {
+    const workDir = makeTempDir('mcp-kit-badsum-');
+    const pluginRoot = path.join(workDir, 'plugin');
+    const pluginData = path.join(workDir, 'data');
+    const assetName = formatAssetName('demo-plugin', '0.1.0', TARGET);
+    const binBytes = buildFixtureBinaryBytes('tampered-binary');
+    const server = await startAssetServer(
+      { [assetName]: binBytes },
+      { checksumOverrides: { [assetName]: '0'.repeat(64) } },
+    );
+
     try {
-      const current = `${BINARY_BASE_NAME}-v0.9.0-darwin-arm64`;
-      const oldOk = `${BINARY_BASE_NAME}-v0.7.0-darwin-arm64`;
-      const oldEnoent = `${BINARY_BASE_NAME}-v0.6.0-darwin-arm64`;
-      const oldEbusy = `${BINARY_BASE_NAME}-v0.5.0-darwin-arm64`;
-      const oldEperm = `${BINARY_BASE_NAME}-v0.4.0-darwin-arm64`;
-      const inFlightTmp = `.${current}.tmp-123-abcdef`;
-      const unrelated = 'notes.txt';
-
-      for (const name of [current, oldOk, oldEnoent, oldEbusy, oldEperm, inFlightTmp, unrelated]) {
-        fs.writeFileSync(path.join(cacheDir, name), name);
-      }
-
-      const pruned = pruneOldBinaries(cacheDir, current, {
-        readdirSync: fs.readdirSync,
-        unlinkSync(filePath) {
-          const base = path.basename(filePath);
-          if (base === oldEnoent) {
-            const err = new Error('gone');
-            err.code = 'ENOENT';
-            throw err;
-          }
-          if (base === oldEbusy) {
-            const err = new Error('busy');
-            err.code = 'EBUSY';
-            throw err;
-          }
-          if (base === oldEperm) {
-            const err = new Error('perm');
-            err.code = 'EPERM';
-            throw err;
-          }
-          fs.unlinkSync(filePath);
-        },
+      const launcherPath = createPluginFixture({ rootDir: pluginRoot });
+      const res = await runLauncher(launcherPath, [], {
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: pluginData,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
       });
 
-      assert.deepEqual(pruned, [oldOk]);
-      const remaining = new Set(fs.readdirSync(cacheDir));
-      assert.equal(remaining.has(oldOk), false);
-      assert.equal(remaining.has(current), true);
-      assert.equal(remaining.has(inFlightTmp), true);
-      assert.equal(remaining.has(unrelated), true);
+      assert.notEqual(res.code, 0, 'Checksum mismatch must exit non-zero');
+      assert.match(res.stderr, /SHA-256 checksum mismatch/i);
+      assert.match(res.stderr, new RegExp(server.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      assert.equal(res.stdout, '', 'Launcher must never log to stdout');
+
+      const cacheBinDir = path.join(pluginData, 'bin');
+      const leftovers = fs.existsSync(cacheBinDir) ? fs.readdirSync(cacheBinDir) : [];
+      assert.deepEqual(leftovers, [], `Expected zero leftover files in cache dir, found: ${leftovers.join(', ')}`);
     } finally {
-      fs.rmSync(cacheDir, { recursive: true, force: true });
+      await server.close();
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('6. survives concurrent first-launch cache-miss race cleanly', async () => {
+    const workDir = makeTempDir('mcp-kit-race-');
+    const pluginRoot = path.join(workDir, 'plugin');
+    const pluginData = path.join(workDir, 'data');
+    const assetName = formatAssetName('demo-plugin', '0.1.0', TARGET);
+    const binBytes = buildFixtureBinaryBytes('race-v0.1.0');
+    const server = await startAssetServer({ [assetName]: binBytes }, { delayMs: 60 });
+
+    try {
+      const launcherPath = createPluginFixture({ rootDir: pluginRoot });
+      const env = {
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: pluginData,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
+      };
+
+      const [resA, resB] = await Promise.all([
+        runLauncher(launcherPath, ['--worker', 'A'], env),
+        runLauncher(launcherPath, ['--worker', 'B'], env),
+      ]);
+
+      assert.equal(resA.code, 0, `Worker A failed: ${resA.stderr}`);
+      assert.equal(resB.code, 0, `Worker B failed: ${resB.stderr}`);
+      assert.equal(JSON.parse(resA.stdout).marker, 'race-v0.1.0');
+      assert.equal(JSON.parse(resB.stdout).marker, 'race-v0.1.0');
+
+      const cacheFiles = fs.readdirSync(path.join(pluginData, 'bin'));
+      assert.deepEqual(cacheFiles, [assetName], `Expected only target binary in cache, got: ${cacheFiles.join(', ')}`);
+      assert.equal(sha256File(path.join(pluginData, 'bin', assetName)), sha256Buffer(binBytes));
+    } finally {
+      await server.close();
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('7. bootstraps companion binaries strictly via bin/launch.config.json and forwards --companion flags verbatim', async () => {
+    const workDir = makeTempDir('mcp-kit-companions-');
+    const pluginRootA = path.join(workDir, 'plugin-no-cfg');
+    const pluginRootB = path.join(workDir, 'plugin-cfg');
+    const dataA = path.join(workDir, 'data-no-cfg');
+    const dataB = path.join(workDir, 'data-cfg');
+
+    const assets = {
+      [formatAssetName('demo-plugin', '0.1.0', TARGET)]: buildFixtureBinaryBytes('main-default'),
+      [formatAssetName('custom-main', '0.1.0', TARGET)]: buildFixtureBinaryBytes('main-cfg'),
+      [formatAssetName('helper-a', '0.1.0', TARGET)]: buildFixtureBinaryBytes('helper-a'),
+      [formatAssetName('helper-c', '0.1.0', TARGET)]: buildFixtureBinaryBytes('helper-c'),
+    };
+    const server = await startAssetServer(assets);
+
+    try {
+      // Subcase A: --companion is NOT a launcher flag; forwarded verbatim and no companions downloaded.
+      const launcherA = createPluginFixture({ rootDir: pluginRootA });
+      const manifestA = JSON.parse(fs.readFileSync(path.join(pluginRootA, 'plugin.json'), 'utf8'));
+      assert.deepEqual(Object.keys(manifestA).sort(), ['name', 'repository', 'version']);
+
+      const resA = await runLauncher(
+        launcherA,
+        ['--companion', 'helper-a', '--companion=helper-b', '--app-flag', '42'],
+        {
+          PLUGIN_ROOT: pluginRootA,
+          PLUGIN_DATA: dataA,
+          MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
+        },
+      );
+      assert.equal(resA.code, 0, `Default launch failed: ${resA.stderr}`);
+      const outA = JSON.parse(resA.stdout);
+      assert.equal(outA.marker, 'main-default');
+      assert.deepEqual(outA.argv, ['--companion', 'helper-a', '--companion=helper-b', '--app-flag', '42', '--data-dir', dataA]);
+      assert.equal(outA.companions, null, '--companion CLI flag must not trigger companion downloads');
+
+      // Subcase B: bin/launch.config.json (binaryName + companions) under read-only PLUGIN_ROOT.
+      const launcherB = createPluginFixture({
+        rootDir: pluginRootB,
+        launchConfig: {
+          binaryName: 'custom-main',
+          companions: ['helper-a', { name: 'helper-c', cmd: './cmd/helper-c' }],
+        },
+      });
+      const manifestB = JSON.parse(fs.readFileSync(path.join(pluginRootB, 'plugin.json'), 'utf8'));
+      assert.deepEqual(Object.keys(manifestB).sort(), ['name', 'repository', 'version']);
+      chmodTreeReadOnly(pluginRootB);
+
+      const resB = await runLauncher(launcherB, ['--via-config'], {
+        PLUGIN_ROOT: pluginRootB,
+        PLUGIN_DATA: dataB,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
+      });
+      assert.equal(resB.code, 0, `Config companion launch failed: ${resB.stderr}`);
+      const outB = JSON.parse(resB.stdout);
+      assert.equal(outB.marker, 'main-cfg');
+      assert.deepEqual(outB.argv, ['--via-config', '--data-dir', dataB]);
+      assert.ok(fs.existsSync(outB.companions['helper-a']));
+      assert.ok(fs.existsSync(outB.companions['helper-c']));
+    } finally {
+      await server.close();
+      chmodTreeWritable(pluginRootB);
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('8. prunes older versions strictly inside writable cache and never touches PLUGIN_ROOT/bin', async () => {
+    const workDir = makeTempDir('mcp-kit-prune-');
+    const pluginRoot = path.join(workDir, 'plugin');
+    const pluginData = path.join(workDir, 'data');
+    const cacheBinDir = path.join(pluginData, 'bin');
+    fs.mkdirSync(cacheBinDir, { recursive: true });
+
+    const oldAsset = formatAssetName('demo-plugin', '0.0.1', TARGET);
+    const activeAsset = formatAssetName('demo-plugin', '0.1.0', TARGET);
+    const unrelatedFile = 'unrelated-tool-v0.0.1';
+    fs.writeFileSync(path.join(cacheBinDir, oldAsset), 'old-binary');
+    fs.writeFileSync(path.join(cacheBinDir, unrelatedFile), 'keep-me');
+
+    const server = await startAssetServer({
+      [activeAsset]: buildFixtureBinaryBytes('active-v0.1.0'),
+    });
+
+    try {
+      const launcherPath = createPluginFixture({ rootDir: pluginRoot });
+      const pluginRootOld = path.join(pluginRoot, 'bin', oldAsset);
+      fs.writeFileSync(pluginRootOld, 'do-not-delete-from-plugin-root');
+      chmodTreeReadOnly(pluginRoot);
+
+      const res = await runLauncher(launcherPath, [], {
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: pluginData,
+        MCP_APP_KIT_RELEASE_BASE_URL: server.baseUrl,
+      });
+      assert.equal(res.code, 0, `Pruning launch failed: ${res.stderr}`);
+
+      assert.ok(!fs.existsSync(path.join(cacheBinDir, oldAsset)), 'Old version in writable cache must be pruned');
+      assert.ok(fs.existsSync(path.join(cacheBinDir, activeAsset)), 'Active version in writable cache must remain');
+      assert.ok(fs.existsSync(path.join(cacheBinDir, unrelatedFile)), 'Unrelated files in cache must not be pruned');
+      assert.ok(fs.existsSync(pluginRootOld), 'Files inside PLUGIN_ROOT/bin must never be pruned');
+    } finally {
+      await server.close();
+      chmodTreeWritable(pluginRoot);
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('9. exports MCP_APP_KIT_NODE_BIN equal to process.execPath in the child process environment', async () => {
+    const workDir = makeTempDir('mcp-kit-node-bin-');
+    const pluginRoot = path.join(workDir, 'plugin');
+    const pluginData = path.join(workDir, 'data');
+
+    try {
+      const launcherPath = createPluginFixture({ rootDir: pluginRoot });
+      const localBinPath = path.join(pluginRoot, 'bin', `demo-plugin${TARGET.ext}`);
+      fs.writeFileSync(localBinPath, buildFixtureBinaryBytes('node-bin-check'));
+      if (process.platform !== 'win32') {
+        fs.chmodSync(localBinPath, 0o755);
+      }
+
+      const res = await runLauncher(launcherPath, [], {
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: pluginData,
+        MCP_APP_KIT_NODE_BIN: '/stale/node/path',
+      });
+
+      assert.equal(res.code, 0, `Expected exit 0, got ${res.code}. stderr:\n${res.stderr}`);
+      const out = JSON.parse(res.stdout);
+      assert.equal(out.marker, 'node-bin-check');
+      assert.equal(out.nodeBin, process.execPath);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function runSyncLauncher(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SYNC_LAUNCHER_SCRIPT, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('error', reject);
+    child.on('exit', (code, signal) => {
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+}
+
+describe('sync-launcher.mjs CLI', { skip: !fs.existsSync(SYNC_LAUNCHER_SCRIPT) }, () => {
+  it('accepts both a plugin directory and a direct file path for --check and fails cleanly on drift', async () => {
+    const workDir = makeTempDir('mcp-kit-sync-check-');
+    const pluginDir = path.join(workDir, 'plugin');
+    const emptyDir = path.join(workDir, 'empty-plugin');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.mkdirSync(emptyDir, { recursive: true });
+
+    try {
+      const syncRes = await runSyncLauncher([pluginDir]);
+      assert.equal(syncRes.code, 0, `sync failed: ${syncRes.stderr}`);
+
+      const launcherFile = path.join(pluginDir, 'bin', 'launch.mjs');
+      assert.ok(fs.existsSync(launcherFile));
+
+      // --check with plugin directory
+      const checkDirOk = await runSyncLauncher(['--check', pluginDir]);
+      assert.equal(checkDirOk.code, 0, `--check <plugin-dir> failed: ${checkDirOk.stderr}`);
+      assert.match(checkDirOk.stdout, /^OK:/);
+      assert.ok(checkDirOk.stdout.includes(launcherFile));
+
+      // --check with direct file path
+      const checkFileOk = await runSyncLauncher(['--check', launcherFile]);
+      assert.equal(checkFileOk.code, 0, `--check <file-path> failed: ${checkFileOk.stderr}`);
+      assert.match(checkFileOk.stdout, /^OK:/);
+      assert.ok(checkFileOk.stdout.includes(launcherFile));
+
+      // --check with directory missing bin/launch.mjs fails cleanly (no EISDIR)
+      const checkMissingDir = await runSyncLauncher(['--check', emptyDir]);
+      assert.equal(checkMissingDir.code, 1);
+      assert.match(checkMissingDir.stderr, /Target launcher file not found/);
+      assert.doesNotMatch(checkMissingDir.stderr, /EISDIR/);
+
+      // Introduce drift and verify both directory and file forms fail cleanly
+      fs.appendFileSync(launcherFile, '\n// drifted\n', 'utf8');
+
+      const checkDirDrift = await runSyncLauncher(['--check', pluginDir]);
+      assert.equal(checkDirDrift.code, 1);
+      assert.match(checkDirDrift.stderr, /Launcher drift detected/);
+      assert.doesNotMatch(checkDirDrift.stderr, /EISDIR/);
+
+      const checkFileDrift = await runSyncLauncher(['--check', launcherFile]);
+      assert.equal(checkFileDrift.code, 1);
+      assert.match(checkFileDrift.stderr, /Launcher drift detected/);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
     }
   });
 });

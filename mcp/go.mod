@@ -3,15 +3,16 @@ module github.com/danicat/game-studio/mcp
 go 1.26.0
 
 require (
-	cloud.google.com/go/auth v0.9.3
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/danicat/mcp-app-kit v0.1.1
+	github.com/danicat/mcp-app-kit/auth/gemini v0.1.1
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/image v0.48.0
-	golang.org/x/term v0.49.0
-	google.golang.org/genai v1.81.0
+	google.golang.org/genai v1.85.0
 )
 
 require (
 	cloud.google.com/go v0.116.0 // indirect
+	cloud.google.com/go/auth v0.9.3 // indirect
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect
 	github.com/golang/groupcache v0.0.0-20210331224755-41bb18bfe9da // indirect
 	github.com/google/go-cmp v0.7.0 // indirect

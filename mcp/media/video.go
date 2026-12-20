@@ -184,6 +184,12 @@ func GenerateVideo(ctx context.Context, opts VideoOptions) (VideoGenerateReport,
 		authOpts.Timeout = videoTimeout
 	}
 
+	if authOpts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, authOpts.Timeout)
+		defer cancel()
+	}
+
 	client, err := NewClient(ctx, authOpts)
 	if err != nil {
 		return VideoGenerateReport{}, err
@@ -233,7 +239,7 @@ func GenerateVideo(ctx context.Context, opts VideoOptions) (VideoGenerateReport,
 		Body: operations.NewCreateInteractionRequestBody(reqBody),
 	})
 	if err != nil {
-		return VideoGenerateReport{}, wrapAPIError("generating video", cfg.modelID, err)
+		return VideoGenerateReport{}, wrapAPIError("generating video", cfg.modelID, clientBackend(client), err)
 	}
 	if err := checkInteractionResponse(res.Interaction); err != nil {
 		return VideoGenerateReport{}, err

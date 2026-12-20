@@ -28,6 +28,7 @@ import (
 
 	"github.com/danicat/game-studio/mcp/pathjail"
 	"github.com/danicat/game-studio/mcp/playtest"
+	"github.com/danicat/mcp-app-kit/pathguard"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -287,25 +288,7 @@ func makePlaytestSpriteProjectSaveHandler(svc *playtest.Service) mcp.ToolHandler
 		}
 
 		if !skipWrite {
-			if err := os.MkdirAll(filepath.Dir(safeTarget), 0o755); err != nil {
-				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("create project directory: %w", err)
-			}
-			tmpFile, err := os.CreateTemp(filepath.Dir(safeTarget), ".spriteproj-*.tmp")
-			if err != nil {
-				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("create temp project file: %w", err)
-			}
-			tmpPath := tmpFile.Name()
-			if _, err := tmpFile.Write(raw); err != nil {
-				_ = tmpFile.Close()
-				_ = os.Remove(tmpPath)
-				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("write temp project file: %w", err)
-			}
-			if err := tmpFile.Close(); err != nil {
-				_ = os.Remove(tmpPath)
-				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("close temp project file: %w", err)
-			}
-			if err := os.Rename(tmpPath, safeTarget); err != nil {
-				_ = os.Remove(tmpPath)
+			if err := pathguard.WriteFileAtomic(safeTarget, raw, 0o644); err != nil {
 				return nil, PlaytestSpriteProjectSaveOutput{}, fmt.Errorf("save sprite project: %w", err)
 			}
 		}

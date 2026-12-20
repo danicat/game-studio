@@ -27,14 +27,51 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
+	"github.com/danicat/mcp-app-kit/bind"
 )
+
+// EnvTemplate is the documented ${PLUGIN_DATA}/.env template used when initializing
+// Game Studio AI credentials via the setup CLI or side-pane Settings UI.
+const EnvTemplate = `# Game Studio AI Credentials
+# Never commit this file or paste raw API keys into chat.
+#
+# Option 1: Gemini Developer API (API Key)
+# GOOGLE_GENAI_USE_ENTERPRISE="false"
+# GEMINI_API_KEY="your-api-key"
+#
+# Option 2: Vertex AI / Gemini Enterprise (Application Default Credentials)
+# Run "gcloud auth application-default login" in your terminal, then set:
+# GOOGLE_GENAI_USE_ENTERPRISE="true"
+# GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
+# GOOGLE_CLOUD_LOCATION="global"
+`
+
+// NewAuthStore constructs the isolated file-backed Gemini credential store for
+// dataDir using Game Studio's standard .env template.
+func NewAuthStore(dataDir string) (*auth.Store, error) {
+	return auth.NewStore(auth.StoreOptions{
+		DataDir:     dataDir,
+		Provider:    gemini.NewProvider(),
+		EnvTemplate: EnvTemplate,
+	})
+}
+
+// BindResult carries the workspace coordinates delivered by open_playtest for a single-use bind_token.
+type BindResult struct {
+	Workspace string
+	Pkg       string
+	AutoBuild bool
+}
 
 // Config configures the Playtest backend service and its ephemeral loopback WASM runner.
 type Config struct {
 	DataDir             string
 	AppHTMLOverridePath string
 	BuildTimeout        time.Duration
-	SettingsInspector   func(ctx context.Context, envPath string) AppSettingsOutput
+	AuthStore           *auth.Store
 }
 
 // Service manages WASM builds, ephemeral HTTP runner serving, capture storage, and persisted UI preferences.
@@ -44,19 +81,18 @@ type Service struct {
 	buildTimeout        time.Duration
 	token               string
 
-	state *stateStore
+	state     *stateStore
+	authStore *auth.Store
+	binds     *bind.Store[BindResult]
 
-	settingsMu        sync.RWMutex
-	settingsInspector func(ctx context.Context, envPath string) AppSettingsOutput
-	settings          AppSettingsOutput
-	settingsReady     bool
+	toolchainMu sync.Mutex
+	goToolchain string
+	wasmReady   bool
+	inspectGo   func(context.Context) (string, bool)
 
 	buildsMu   sync.RWMutex
 	builds     map[string]wasmBuildRecord
 	buildOrder []string
-
-	bindMu       sync.Mutex
-	pendingBinds map[string]*pendingBindSlot
 
 	listener   net.Listener
 	httpSrv    *http.Server
@@ -89,6 +125,14 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, err
 	}
 
+	authStore := cfg.AuthStore
+	if authStore == nil {
+		authStore, err = NewAuthStore(absDataDir)
+		if err != nil {
+			return nil, fmt.Errorf("initialize auth store: %w", err)
+		}
+	}
+
 	var tokenBytes [32]byte
 	if _, err := rand.Read(tokenBytes[:]); err != nil {
 		return nil, fmt.Errorf("generate runner token: %w", err)
@@ -105,13 +149,12 @@ func NewService(cfg Config) (*Service, error) {
 		buildTimeout:        timeout,
 		token:               hex.EncodeToString(tokenBytes[:]),
 		state:               st,
-		settingsInspector:   cfg.SettingsInspector,
-		builds:              make(map[string]wasmBuildRecord),
-		pendingBinds:        make(map[string]*pendingBindSlot),
-	}
-
-	if svc.settingsInspector != nil {
-		go svc.RefreshAppSettings(context.Background())
+		authStore:           authStore,
+		binds: bind.NewStore[BindResult](bind.Options{
+			TTL:        bind.DefaultTTL,
+			MaxEntries: bind.DefaultMaxEntries,
+		}),
+		builds: make(map[string]wasmBuildRecord),
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -157,91 +200,53 @@ func (s *Service) DataDir() string {
 	return s.dataDir
 }
 
-// EnvFilePath returns the canonical Layer 1 .env path inside dataDir (${PLUGIN_DATA}/.env).
-func (s *Service) EnvFilePath() string {
-	if s == nil || strings.TrimSpace(s.dataDir) == "" {
-		return ""
+// AuthStore returns the isolated file-backed credential store for this service.
+func (s *Service) AuthStore() *auth.Store {
+	if s == nil {
+		return nil
 	}
-	return filepath.Join(s.dataDir, ".env")
+	return s.authStore
 }
 
-// PreferencesFilePath returns the Layer 3 UI ergonomics preferences path (${PLUGIN_DATA}/preferences.json).
-func (s *Service) PreferencesFilePath() string {
-	if s == nil || strings.TrimSpace(s.dataDir) == "" {
-		return ""
+// GoToolchainStatus returns the Go WASM compiler status, caching positive
+// results while retrying on subsequent calls if Go was previously unavailable
+// or timed out.
+func (s *Service) GoToolchainStatus(ctx context.Context) (string, bool) {
+	s.toolchainMu.Lock()
+	defer s.toolchainMu.Unlock()
+
+	if s.wasmReady {
+		return s.goToolchain, true
 	}
-	return filepath.Join(s.dataDir, "preferences.json")
+
+	inspect := s.inspectGo
+	if inspect == nil {
+		inspect = InspectGoToolchain
+	}
+	goVer, wasmReady := inspect(ctx)
+	if wasmReady {
+		s.goToolchain = goVer
+		s.wasmReady = true
+	}
+	return goVer, wasmReady
 }
 
-// SetSettingsInspectorIfUnset registers the Layer 1 credential + toolchain probe only when
-// no SettingsInspector was already configured in NewService, avoiding duplicate startup probes.
-func (s *Service) SetSettingsInspectorIfUnset(fn func(ctx context.Context, envPath string) AppSettingsOutput) {
-	if fn == nil {
-		return
+// FulfillBind delivers a resolved workspace binding to the single-use bind_token slot and wakes any waiting tab.
+// Invalid tokens or empty workspaces are ignored safely.
+func (s *Service) FulfillBind(token string, res BindResult) bool {
+	if s == nil || s.binds == nil || strings.TrimSpace(res.Workspace) == "" {
+		return false
 	}
-	s.settingsMu.Lock()
-	if s.settingsInspector != nil {
-		s.settingsMu.Unlock()
-		return
-	}
-	s.settingsInspector = fn
-	s.settingsReady = false
-	s.settingsMu.Unlock()
-	go s.RefreshAppSettings(context.Background())
+	return s.binds.Fulfill(strings.TrimSpace(token), res) == nil
 }
 
-// RefreshAppSettings runs the Layer 1 credential + toolchain probe synchronously and updates the cache.
-func (s *Service) RefreshAppSettings(ctx context.Context) AppSettingsOutput {
-	s.settingsMu.RLock()
-	fn := s.settingsInspector
-	s.settingsMu.RUnlock()
-
-	if fn == nil {
-		goVer, wasmReady := InspectGoToolchain(ctx)
-		envPath := s.EnvFilePath()
-		_, statErr := os.Stat(envPath)
-		st := AppSettingsOutput{
-			EnvPath:   envPath,
-			EnvExists: statErr == nil,
-			Auth: AppAuthStatus{
-				Configured: false,
-				Backend:    "none",
-				Source:     "None",
-			},
-			GoToolchain: goVer,
-			WasmReady:   wasmReady,
-		}
-		s.settingsMu.Lock()
-		s.settings = st
-		s.settingsReady = true
-		s.settingsMu.Unlock()
-		return st
+// AwaitBind waits up to timeout for open_playtest to fulfill the matching single-use bind_token.
+// Once fulfilled, the slot is deleted immediately so the token cannot be replayed or read by another tab.
+func (s *Service) AwaitBind(ctx context.Context, token string, timeout time.Duration) (BindResult, bool, error) {
+	if s == nil || s.binds == nil {
+		return BindResult{}, false, fmt.Errorf("playtest service is not initialized")
 	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	st := fn(probeCtx, s.EnvFilePath())
-
-	s.settingsMu.Lock()
-	s.settings = st
-	s.settingsReady = true
-	s.settingsMu.Unlock()
-	return st
-}
-
-// GetAppSettings returns the pre-warmed Layer 1 credential + toolchain status without blocking when available,
-// or refreshes synchronously when forceRefresh is true (e.g. to reflect external .env edits).
-func (s *Service) GetAppSettings(ctx context.Context, forceRefresh bool) AppSettingsOutput {
-	if !forceRefresh {
-		s.settingsMu.RLock()
-		ready := s.settingsReady
-		st := s.settings
-		s.settingsMu.RUnlock()
-		if ready {
-			return st
-		}
-	}
-	return s.RefreshAppSettings(ctx)
+	return s.binds.Wait(ctx, strings.TrimSpace(token), timeout)
 }
 
 // LogFilePath returns the persistent Playtest diagnostic log path inside dataDir when configured.
@@ -298,16 +303,6 @@ func (s *Service) UpdatePreferences(muted *bool, dvrDurationSec *int, theme *str
 			st.Theme = NormalizeTheme(*theme)
 		}
 	})
-}
-
-// ReloadState reloads preferences.json fresh from disk into memory.
-func (s *Service) ReloadState() (PersistedState, error) {
-	st, err := s.state.Reload()
-	if err != nil {
-		s.logError("mcp", "failed to reload preferences from disk: %v", err)
-		return PersistedState{}, err
-	}
-	return st, nil
 }
 
 // Close shuts down the ephemeral HTTP bridge cleanly.

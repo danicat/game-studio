@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import { formatConnectMessage } from '@danicat/mcp-app-kit-ui/bind';
+import type { AuthStatusSnapshot } from '@danicat/mcp-app-kit-ui/auth-setup';
 import {
   attachPlaytestContext,
   callPlaytestTool,
@@ -30,9 +32,9 @@ export type AuthBackendId = 'gemini_enterprise' | 'gemini_api' | 'none';
 export interface AuthSettingsInfo {
   configured: boolean;
   backend: AuthBackendId;
-  source: string;
-  project: string;
-  location: string;
+  source?: string;
+  project?: string;
+  location?: string;
   detail: string;
 }
 
@@ -40,8 +42,21 @@ export interface AppSettingsOutput {
   env_path: string;
   env_exists: boolean;
   auth: AuthSettingsInfo;
-  go_toolchain?: string;
-  wasm_ready?: boolean;
+}
+
+export const DEFAULT_ENV_PATH = '~/.gemini/antigravity/plugin_data/game-studio/.env';
+
+export function toAuthStatusSnapshot(settings?: AppSettingsOutput | null): AuthStatusSnapshot {
+  return {
+    configured: Boolean(settings?.auth?.configured),
+    backend: settings?.auth?.backend ?? 'none',
+    envPath: settings?.env_path || DEFAULT_ENV_PATH,
+    envExists: Boolean(settings?.env_exists),
+    source: settings?.auth?.source,
+    project: settings?.auth?.project,
+    location: settings?.auth?.location,
+    detail: settings?.auth?.detail,
+  };
 }
 
 export interface GitWorkspaceMeta {
@@ -91,6 +106,8 @@ export interface PlaytestStatePayload extends OpenPlaytestPayload {
   captureUploadUrl?: string;
   uploadToken?: string;
   settings?: AppSettingsOutput;
+  goToolchain?: string;
+  wasmReady?: boolean;
 }
 
 export interface BuildWasmSuccess {
@@ -211,28 +228,8 @@ export interface PlaytestAwaitBindPayload extends OpenPlaytestPayload {
   bound: boolean;
 }
 
-export function generateBindToken(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  throw new Error('Secure Web Crypto API is unavailable for workspace bind token generation.');
-}
-
-export function formatConnectWorkspaceMessage(bindToken?: string): string {
-  const cleanToken = (bindToken || '').trim();
-  const instruction = cleanToken
-    ? `Open this conversation's active workspace in Game Studio by calling open_playtest with the active workspace path and bind_token "${cleanToken}".`
-    : "Open this conversation's active workspace in Game Studio by calling open_playtest with the active workspace path.";
-  return ['[Game Studio · Connect Workspace]', instruction].join('\n');
-}
-
-export async function requestBindWorkspaceFromAgent(bindToken?: string): Promise<void> {
-  await sendPlaytestMessage(formatConnectWorkspaceMessage(bindToken));
+export function formatConnectWorkspaceMessage(bindToken: string): string {
+  return formatConnectMessage('Game Studio', 'open_playtest', bindToken);
 }
 
 export async function awaitWorkspaceBind(
@@ -242,7 +239,7 @@ export async function awaitWorkspaceBind(
 ): Promise<PlaytestAwaitBindPayload> {
   return await callPlaytestTool<PlaytestAwaitBindPayload>(
     'playtest_await_bind',
-    { bind_token: bindToken, timeoutMs },
+    { bind_token: bindToken, timeout_ms: timeoutMs },
     signal ? { signal } : undefined
   );
 }

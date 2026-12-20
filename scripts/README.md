@@ -13,23 +13,23 @@ Checks that your local machine has the tools needed to build Ebitengine WASM gam
 
 * **Required**: `go` (1.26+), `wasm_exec.js` (in `GOROOT`), and `node` (18+, required for `bin/launch.mjs` and Playtest UI builds).
 * **Recommended (optional)**: [`godoctor`](https://github.com/danicat/godoctor) and [`kungfu`](https://github.com/danicat/kungfu).
-* **Gemini / Vertex AI Auth (optional)**: Checks AI credentials for `image_generate` (Nano Banana 3), `sprite_animate` (Gemini Omni 1.2 Flash), and `music_generate` (Lyria 3). When a local or cached MCP binary is available, it runs `node bin/launch.mjs setup auth --check`; otherwise it inspects `${PLUGIN_DATA:-~/.gemini/antigravity/plugin_data/game-studio}/.env` (and any process environment overrides). To configure credentials, open **Configure AI support** in Game Studio (**Settings `⌘,`**) or run:
+* **Gemini / Vertex AI Auth (optional)**: Checks AI credentials for `image_generate` (Nano Banana 3), `sprite_animate` (Gemini Omni 1.2 Flash), and `music_generate` (Lyria 3). When a local or cached MCP binary is available, it runs `node bin/launch.mjs setup auth --check`; otherwise it inspects `${PLUGIN_DATA:-~/.gemini/antigravity/plugin_data/game-studio}/.env` (and any process environment overrides). To configure credentials, open **Configure AI support** in Game Studio (**Settings `⌘,`**), edit the `.env` file directly for API keys (using the path from `--path`), or run:
 
 ```bash
+node bin/launch.mjs setup auth --path
 node bin/launch.mjs setup auth --check
 node bin/launch.mjs setup auth --enterprise <gcp-project-id> --location global
-node bin/launch.mjs setup auth --set-secret GEMINI_API_KEY
 ```
 
 Optional checks emit `WARN` rather than `FAIL`, so `./scripts/check_env.sh` still exits `0` when all required tools pass.
 
 ## `install.sh`
 
-Downloads a prebuilt `game-studio` release archive from GitHub Releases (macOS or Linux, `arm64` or `amd64`), verifies its SHA-256 checksum against `checksums.txt`, sets executable permissions on `bin/game-studio-mcp` and `bin/launch.mjs`, and installs the plugin into `~/.gemini/config/plugins/game-studio`:
+Downloads a prebuilt `game-studio` release archive from GitHub Releases (macOS or Linux, `arm64` or `amd64`), verifies its SHA-256 checksum against `checksums.txt`, sets executable permissions on `bin/game-studio-mcp` and `bin/launch.mjs` while preserving `bin/launch.config.json`, and installs the plugin into `~/.gemini/config/plugins/game-studio`:
 
 ```bash
 ./scripts/install.sh
-./scripts/install.sh --version v0.9.0 --dir ~/.gemini/config/plugins/game-studio
+./scripts/install.sh --version v0.9.1 --dir ~/.gemini/config/plugins/game-studio
 ./scripts/install.sh --help
 ```
 
@@ -38,6 +38,6 @@ Downloads a prebuilt `game-studio` release archive from GitHub Releases (macOS o
 Cuts a tagged release from a clean `main` branch. It updates the version across `plugin.json`, `package.json`, `skills/*/SKILL.md`, and `mcp/server.go`, rebuilds and runs all JavaScript, launcher, and Go tests plus `agy plugin validate --strict .`, commits the release, and creates an annotated `v<X.Y.Z>` tag:
 
 ```bash
-./scripts/release.sh 0.9.0
-./scripts/release.sh 0.9.0 --push
+./scripts/release.sh 0.9.1
+./scripts/release.sh 0.9.1 --push
 ```

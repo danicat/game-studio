@@ -1,7 +1,7 @@
 {
   "name": "game-studio",
   "displayName": "Game Studio",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Unified Antigravity 2D game development plugin for Go and Ebitengine with game-dev skills, a Go MCP server, and the Game Studio WebAssembly Playtest and Sprite Studio MCP App.",
   "type": "module",
   "repository": {
@@ -17,7 +17,8 @@
     "build": "npm run build:mcp:ui",
     "build:mcp:ui": "tsc --noEmit && vite build --config vite.mcp.config.ts && vite build --config vite.runner.config.ts",
     "build:mcp": "npm run build:mcp:ui && go build -C mcp -o ../bin/game-studio-mcp .",
-    "test": "node --test tests/*.test.mjs bin/launch.test.mjs"
+    "test": "node --test tests/*.test.mjs bin/launch.test.mjs",
+    "smoke": "node -e \"import('@danicat/mcp-app-kit-ui/smoke').then(async ({ runSmokeChecks }) => { const r = await runSmokeChecks('mcp/playtest/assets/app.html', { requireKitTokens: true, requireContainerQueries: true, requireSettingsDialog: true, requireThemeRules: true }); console.log(JSON.stringify({ ok: r.ok, byteSize: r.audit.byteSize, issues: r.audit.issues, browser: r.browser.status }, null, 2)); if (!r.ok) process.exit(1); })\""
   },
   "keywords": [
     "antigravity",
@@ -45,6 +46,7 @@
   "author": "Daniela Petruzalek <daniela@danicat.dev> (https://danicat.dev)",
   "license": "Apache-2.0",
   "devDependencies": {
+    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.1.1/mcp-app-kit-ui-0.1.1.tgz",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "mp4-muxer": "^5.2.2",
     "typescript": "^5.8.0",

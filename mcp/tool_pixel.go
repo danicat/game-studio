@@ -29,6 +29,7 @@ import (
 	"github.com/danicat/game-studio/mcp/pathjail"
 	"github.com/danicat/game-studio/mcp/pixel"
 	"github.com/danicat/game-studio/mcp/playtest"
+	"github.com/danicat/mcp-app-kit/mcpui"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -445,8 +446,6 @@ func makePixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[PixelProc
 		} else if out.OutStripPath != "" {
 			summary += fmt.Sprintf(" -> %s", out.OutStripPath)
 		}
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: summary}},
-		}, out, nil
+		return mcpui.StructuredResult(summary, out)
 	}
 }

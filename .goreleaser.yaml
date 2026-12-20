@@ -85,13 +85,14 @@ archives:
       - src: README.md
       - src: assets/logo.svg
       - src: bin/launch.mjs
+      - src: bin/launch.config.json
       - src: rules/**/*
       - src: skills/**/*
 
   - id: raw-binaries
     formats:
       - binary
-    name_template: "game-studio-mcp-{{ .Os }}-{{ .Arch }}"
+    name_template: "game-studio-mcp-v{{ .Version }}-{{ .Os }}-{{ .Arch }}"
 
 checksum:
   name_template: "checksums.txt"
