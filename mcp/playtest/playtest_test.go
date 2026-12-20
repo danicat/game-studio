@@ -303,15 +303,16 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("expected 404 on removed /playtest/wasm_exec.js endpoint, got %d", recLegacyExec.Code)
 	}
 
-	// Verify HTTP binary capture upload endpoint supports CORS preflight with validated Origin (never *),
-	// X-Playtest-Token header auth, and raw MP4 POST.
+	// Verify HTTP binary capture upload endpoint supports stateless CORS preflight (ACAO: *, no credentials),
+	// X-Playtest-Token header auth, and raw MP4 POST from any sandbox iframe Origin.
 	reqPreflight := newLoopbackReq(http.MethodOptions, "/playtest/captures", nil)
-	reqPreflight.Header.Set("Origin", "null")
+	reqPreflight.Header.Set("Origin", "https://sandbox-abc123.antigravity.local")
 	recPreflight := httptest.NewRecorder()
 	handler.ServeHTTP(recPreflight, reqPreflight)
 	if recPreflight.Code != http.StatusNoContent ||
-		recPreflight.Header().Get("Access-Control-Allow-Origin") != "null" ||
-		recPreflight.Header().Get("Vary") != "Origin" ||
+		recPreflight.Header().Get("Access-Control-Allow-Origin") != "*" ||
+		recPreflight.Header().Get("Access-Control-Allow-Credentials") != "" ||
+		recPreflight.Header().Get("Cache-Control") != "no-store" ||
 		!strings.Contains(recPreflight.Header().Get("Access-Control-Allow-Headers"), "X-Playtest-Token") {
 		t.Fatalf("unexpected OPTIONS /playtest/captures response: code=%d headers=%+v", recPreflight.Code, recPreflight.Header())
 	}
@@ -339,12 +340,12 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		strings.NewReader(string(mp4HttpStub)),
 	)
 	reqUpload.Header.Set("Content-Type", "video/mp4")
-	reqUpload.Header.Set("Origin", svc.Origin())
+	reqUpload.Header.Set("Origin", "https://sandbox-abc123.antigravity.local")
 	reqUpload.Header.Set("X-Playtest-Token", svc.Token())
 	recUpload := httptest.NewRecorder()
 	handler.ServeHTTP(recUpload, reqUpload)
-	if recUpload.Code != http.StatusOK || recUpload.Header().Get("Access-Control-Allow-Origin") != svc.Origin() || recUpload.Header().Get("Vary") != "Origin" {
-		t.Fatalf("expected 200 + echoed Origin CORS on POST /playtest/captures, got %d headers=%+v (%s)", recUpload.Code, recUpload.Header(), recUpload.Body.String())
+	if recUpload.Code != http.StatusOK || recUpload.Header().Get("Access-Control-Allow-Origin") != "*" || recUpload.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("expected 200 + stateless CORS on POST /playtest/captures, got %d headers=%+v (%s)", recUpload.Code, recUpload.Header(), recUpload.Body.String())
 	}
 	var uploadOut SaveCaptureOutput
 	if err := json.Unmarshal(recUpload.Body.Bytes(), &uploadOut); err != nil {
@@ -422,54 +423,70 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 		}
 	}
 
-	// Verify strict Origin validation rejects malicious origins on every route and never emits ACAO: *.
-	for _, route := range []struct {
-		method string
-		path   string
-	}{
-		{http.MethodGet, "/playtest/ref-template"},
-		{http.MethodOptions, "/playtest/captures"},
-		{http.MethodPost, "/playtest/captures?filename=evil.png"},
-		{http.MethodGet, "/playtest/runner?demo=1&token=" + svc.Token()},
-		{http.MethodGet, "/playtest/sprite-image?path=/tmp/foo.png"},
-	} {
-		evilReq := httptest.NewRequest(route.method, svc.Origin()+route.path, nil)
-		evilReq.Header.Set("Origin", "https://evil.example.com")
-		evilReq.Header.Set("X-Playtest-Token", svc.Token())
-		evilRec := httptest.NewRecorder()
-		svc.httpHandler().ServeHTTP(evilRec, evilReq)
-		if evilRec.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 Forbidden for malicious Origin on %s %s, got %d", route.method, route.path, evilRec.Code)
-		}
-		if acao := evilRec.Header().Get("Access-Control-Allow-Origin"); acao == "*" {
-			t.Fatalf("must never emit Access-Control-Allow-Origin: * on %s %s", route.method, route.path)
-		}
+	// Verify external sandbox iframe Origins pass OPTIONS preflight and authenticated requests with ACAO: *
+	// and never emit Access-Control-Allow-Credentials, while missing/bad X-Playtest-Token is strictly rejected.
+	sandboxOrigins := []string{
+		"https://sandbox-9f2a.antigravity.local",
+		"vscode-webview://1234567890abcdef",
+		"null",
+		svc.Origin(),
+		"",
 	}
+	for _, origin := range sandboxOrigins {
+		preReq := httptest.NewRequest(http.MethodOptions, svc.Origin()+"/playtest/ref-template", nil)
+		if origin != "" {
+			preReq.Header.Set("Origin", origin)
+		}
+		preRec := httptest.NewRecorder()
+		svc.httpHandler().ServeHTTP(preRec, preReq)
+		if preRec.Code != http.StatusNoContent {
+			t.Fatalf("Origin %q: expected 204 on OPTIONS /playtest/ref-template, got %d", origin, preRec.Code)
+		}
+		if preRec.Header().Get("Access-Control-Allow-Origin") != "*" || preRec.Header().Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("Origin %q: unexpected CORS headers on OPTIONS: %+v", origin, preRec.Header())
+		}
 
-	// Verify "null", svc.Origin(), and empty Origin are accepted and never emit ACAO: *.
-	for _, tc := range []struct {
-		origin   string
-		wantACAO string
-	}{
-		{origin: "null", wantACAO: "null"},
-		{origin: svc.Origin(), wantACAO: svc.Origin()},
-		{origin: "", wantACAO: ""},
-	} {
 		req := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/ref-template", nil)
-		if tc.origin != "" {
-			req.Header.Set("Origin", tc.origin)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
 		}
 		req.Header.Set("X-Playtest-Token", svc.Token())
 		rec := httptest.NewRecorder()
 		svc.httpHandler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for Origin %q, got %d (%s)", tc.origin, rec.Code, rec.Body.String())
+			t.Fatalf("expected 200 for Origin %q with valid token, got %d (%s)", origin, rec.Code, rec.Body.String())
 		}
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != tc.wantACAO || got == "*" {
-			t.Fatalf("Origin %q: expected ACAO=%q (never *), got %q", tc.origin, tc.wantACAO, got)
+		if rec.Header().Get("Access-Control-Allow-Origin") != "*" || rec.Header().Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("Origin %q: expected ACAO=* and no credentials header, got %+v", origin, rec.Header())
 		}
-		if rec.Header().Get("Vary") != "Origin" {
-			t.Fatalf("Origin %q: expected Vary: Origin, got %q", tc.origin, rec.Header().Get("Vary"))
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("Origin %q: expected Cache-Control: no-store, got %q", origin, rec.Header().Get("Cache-Control"))
+		}
+	}
+
+	// Missing or wrong X-Playtest-Token must still return 403 Forbidden on every token-gated route even with an Origin header.
+	for _, route := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/playtest/ref-template"},
+		{http.MethodPost, "/playtest/captures?filename=unauth.png"},
+		{http.MethodPost, "/playtest/sprite-import?workspace=" + url.QueryEscape(safeProjectsDir) + "&kind=image&filename=a.png"},
+		{http.MethodGet, "/playtest/sprite-image?workspace=" + url.QueryEscape(safeProjectsDir) + "&path=a.png"},
+		{http.MethodGet, "/playtest/runner?demo=1"},
+		{http.MethodGet, "/playtest/wasm?buildId=abc"},
+	} {
+		for _, tok := range []string{"", "wrong-token"} {
+			unauthReq := httptest.NewRequest(route.method, svc.Origin()+route.path, nil)
+			unauthReq.Header.Set("Origin", "https://sandbox-9f2a.antigravity.local")
+			if tok != "" {
+				unauthReq.Header.Set("X-Playtest-Token", tok)
+			}
+			unauthRec := httptest.NewRecorder()
+			svc.httpHandler().ServeHTTP(unauthRec, unauthReq)
+			if unauthRec.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 Forbidden for token=%q on %s %s, got %d", tok, route.method, route.path, unauthRec.Code)
+			}
 		}
 	}
 

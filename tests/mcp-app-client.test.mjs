@@ -363,9 +363,41 @@ test('uploadCaptureToUrl streams binary MP4 and base64 PNG with X-Playtest-Token
       ),
       /payload too large/
     );
+
+    // 403 token failure includes actionable session-refresh recovery hint
+    await assert.rejects(
+      uploadCaptureToUrl(
+        uploadUrl,
+        {
+          filename: 'bad-token.mp4',
+          captureBytes: mp4Bytes,
+          mimeType: 'video/mp4',
+        },
+        'wrong-tok'
+      ),
+      /HTTP 403.*Reload the Game Studio side pane to refresh the local session token/
+    );
   } finally {
     clearCaptureUploadConfig();
     await new Promise((resolve) => srv.close(resolve));
+  }
+
+  // Unreachable / CORS-failed loopback fetch wraps bare TypeError("Failed to fetch") into an actionable error
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new TypeError('Failed to fetch');
+  };
+  try {
+    await assert.rejects(
+      uploadCaptureToUrl(
+        'http://127.0.0.1:1/playtest/captures',
+        { filename: 'offline.png', captureBytes: new Uint8Array([1, 2, 3]), mimeType: 'image/png' },
+        'secret-tok'
+      ),
+      /Capture upload failed: could not reach the local Game Studio server \(Failed to fetch\)\. .*Reload the Game Studio side pane or restart the plugin\./
+    );
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
 

@@ -51,11 +51,8 @@ func (s *Service) httpHandler() http.Handler {
 	mux.HandleFunc("/playtest/ref-template", s.handleRefTemplate)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.isAllowedLoopbackHost(r.Host) {
+			s.logError("http", "403 Forbidden: invalid Host header host=%q method=%s path=%s", r.Host, r.Method, r.URL.Path)
 			writeJSONError(w, http.StatusForbidden, "Forbidden: invalid Host header")
-			return
-		}
-		if !isAllowedLoopbackOrigin(r.Header.Get("Origin"), s.origin) {
-			writeJSONError(w, http.StatusForbidden, "Forbidden: invalid Origin header")
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -91,41 +88,17 @@ func (s *Service) isAllowedLoopbackHost(host string) bool {
 	return lower == "127.0.0.1" || lower == "localhost"
 }
 
-func isAllowedLoopbackOrigin(origin, expectedOrigin string) bool {
-	trimmed := strings.TrimSpace(origin)
-	if trimmed == "" {
-		return true
-	}
-	if trimmed == "null" {
-		return true
-	}
-	expTrimmed := strings.TrimSpace(expectedOrigin)
-	if expTrimmed != "" && strings.EqualFold(trimmed, expTrimmed) {
-		return true
-	}
-	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme == "http" && parsed.Path == "" && parsed.RawQuery == "" && parsed.Fragment == "" {
-		if exp, expErr := url.Parse(expTrimmed); expErr == nil && exp.Scheme == "http" {
-			host := strings.ToLower(parsed.Hostname())
-			if (host == "127.0.0.1" || host == "localhost") && parsed.Port() != "" && parsed.Port() == exp.Port() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func setLoopbackCORSHeaders(w http.ResponseWriter, r *http.Request, methods string) {
-	w.Header().Add("Vary", "Origin")
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-	}
+// setLoopbackCORSHeaders attaches permissive stateless CORS headers for the local IDE
+// loopback bridge (127.0.0.1-only, Host-checked, zero cookies/credentials, token-gated via X-Playtest-Token).
+func setLoopbackCORSHeaders(w http.ResponseWriter, methods string) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", methods)
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Playtest-Token")
 	w.Header().Set("Cache-Control", "no-store")
 }
 
 func (s *Service) handleRefTemplate(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "GET, OPTIONS")
+	setLoopbackCORSHeaders(w, "GET, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -136,6 +109,7 @@ func (s *Service) handleRefTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
 	if !s.hasValidToken(provided) {
+		s.logError("ref-template", "403 Forbidden: invalid or missing X-Playtest-Token host=%q method=%s path=%s", r.Host, r.Method, r.URL.Path)
 		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid template token")
 		return
 	}
@@ -149,7 +123,7 @@ func (s *Service) handleRefTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "GET, OPTIONS")
+	setLoopbackCORSHeaders(w, "GET, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -160,6 +134,7 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
 	if !s.hasValidToken(provided) {
+		s.logError("sprite-image", "403 Forbidden: invalid or missing X-Playtest-Token host=%q method=%s path=%s", r.Host, r.Method, r.URL.Path)
 		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid sprite token")
 		return
 	}
@@ -171,6 +146,7 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 	}
 	ws, err := s.ValidateWorkspacePath(rawWS)
 	if err != nil {
+		s.logError("sprite-image", "403 Forbidden: workspace rejected host=%q method=%s path=%s reason=%v", r.Host, r.Method, r.URL.Path, err)
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -189,6 +165,7 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 	}
 	safePath, err := pathjail.ValidateSubpathAny(targetPath, ws, s.dataDir)
 	if err != nil {
+		s.logError("sprite-image", "403 Forbidden: path rejected host=%q method=%s path=%s reason=%v", r.Host, r.Method, r.URL.Path, err)
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -244,7 +221,7 @@ func (s *Service) handleSpriteImage(w http.ResponseWriter, r *http.Request) {
 // file picker (<input type="file"> or drag-and-drop) into <checkout>/assets/raw/<character>/ with
 // zero osascript subprocess lag.
 func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "POST, OPTIONS")
+	setLoopbackCORSHeaders(w, "POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -255,6 +232,7 @@ func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
 	if !s.hasValidToken(provided) {
+		s.logError("sprite-import", "403 Forbidden: invalid or missing X-Playtest-Token host=%q method=%s path=%s", r.Host, r.Method, r.URL.Path)
 		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid sprite import token")
 		return
 	}
@@ -266,6 +244,7 @@ func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
 	}
 	safeWS, err := s.ValidateWorkspacePath(rawWS)
 	if err != nil {
+		s.logError("sprite-import", "403 Forbidden: workspace rejected host=%q method=%s path=%s reason=%v", r.Host, r.Method, r.URL.Path, err)
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -307,6 +286,7 @@ func (s *Service) handleSpriteImport(w http.ResponseWriter, r *http.Request) {
 	dstPath := filepath.Join(dstDir, dstName)
 	safeDst, err := pathjail.ValidateSubpath(safeWS, dstPath, s.dataDir)
 	if err != nil {
+		s.logError("sprite-import", "403 Forbidden: target path rejected host=%q method=%s path=%s reason=%v", r.Host, r.Method, r.URL.Path, err)
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -350,7 +330,7 @@ func (s *Service) hasValidToken(provided string) bool {
 }
 
 func (s *Service) handleCaptureUpload(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "POST, OPTIONS")
+	setLoopbackCORSHeaders(w, "POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -362,7 +342,7 @@ func (s *Service) handleCaptureUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
 	if !s.hasValidToken(provided) {
-		s.logError("capture-upload", "forbidden request from %s: invalid or missing X-Playtest-Token header", r.RemoteAddr)
+		s.logError("capture-upload", "403 Forbidden: invalid or missing X-Playtest-Token host=%q method=%s path=%s", r.Host, r.Method, r.URL.Path)
 		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid capture upload token")
 		return
 	}
@@ -413,6 +393,7 @@ func (s *Service) authorizeRunnerRequest(w http.ResponseWriter, r *http.Request)
 		provided = r.URL.Query().Get("token")
 	}
 	if !s.hasValidToken(provided) {
+		s.logError("runner", "403 Forbidden: invalid or missing runner token host=%q method=%s path=%s", r.Host, r.Method, r.URL.Path)
 		http.Error(w, "Forbidden: invalid runner token", http.StatusForbidden)
 		return false
 	}
@@ -426,6 +407,7 @@ func (s *Service) authorizeWasmRequest(w http.ResponseWriter, r *http.Request) b
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Playtest-Token"))
 	if !s.hasValidToken(provided) {
+		s.logError("wasm", "403 Forbidden: invalid or missing X-Playtest-Token host=%q method=%s path=%s", r.Host, r.Method, r.URL.Path)
 		http.Error(w, "Forbidden: invalid wasm token", http.StatusForbidden)
 		return false
 	}

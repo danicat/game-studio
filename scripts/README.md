@@ -29,7 +29,7 @@ Downloads a prebuilt `game-studio` release archive from GitHub Releases (macOS o
 
 ```bash
 ./scripts/install.sh
-./scripts/install.sh --version v0.9.1 --dir ~/.gemini/config/plugins/game-studio
+./scripts/install.sh --version v0.9.2 --dir ~/.gemini/config/plugins/game-studio
 ./scripts/install.sh --help
 ```
 
@@ -38,6 +38,6 @@ Downloads a prebuilt `game-studio` release archive from GitHub Releases (macOS o
 Cuts a tagged release from a clean `main` branch. It updates the version across `plugin.json`, `package.json`, `skills/*/SKILL.md`, and `mcp/server.go`, rebuilds and runs all JavaScript, launcher, and Go tests plus `agy plugin validate --strict .`, commits the release, and creates an annotated `v<X.Y.Z>` tag:
 
 ```bash
-./scripts/release.sh 0.9.1
-./scripts/release.sh 0.9.1 --push
+./scripts/release.sh 0.9.2
+./scripts/release.sh 0.9.2 --push
 ```

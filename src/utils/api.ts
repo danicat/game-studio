@@ -450,6 +450,28 @@ function decodeBase64DataUrl(dataUrl: string): { mimeType: string; bytes: Uint8A
   return { mimeType, bytes };
 }
 
+async function loopbackFetch(url: string, init: RequestInit, action: string): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `${action} failed: could not reach the local Game Studio server (${detail}). ` +
+        `The loopback server may have restarted or been blocked by network/CORS policy. Reload the Game Studio side pane or restart the plugin.`
+    );
+  }
+}
+
+function formatLoopbackHttpError(action: string, status: number, detail: string): Error {
+  const cleanDetail = detail.trim() || `HTTP ${status}`;
+  if (status === 401 || status === 403) {
+    return new Error(
+      `${action} failed (HTTP ${status}): ${cleanDetail}. Reload the Game Studio side pane to refresh the local session token.`
+    );
+  }
+  return new Error(`${action} failed (HTTP ${status}): ${cleanDetail}`);
+}
+
 export async function uploadCaptureToUrl(
   baseUrl: string,
   params: SendBugToChatParams,
@@ -487,14 +509,18 @@ export async function uploadCaptureToUrl(
   const targetUrl = new URL(baseUrl);
   targetUrl.searchParams.set('filename', filename);
 
-  const response = await fetch(targetUrl.toString(), {
-    method: 'POST',
-    headers: {
-      'Content-Type': mimeType,
-      'X-Playtest-Token': token,
+  const response = await loopbackFetch(
+    targetUrl.toString(),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': mimeType,
+        'X-Playtest-Token': token,
+      },
+      body: bytes as BufferSource,
     },
-    body: bytes as BufferSource,
-  });
+    'Capture upload'
+  );
 
   const text = await response.text();
   let jsonBody: Record<string, any> | null = null;
@@ -508,7 +534,7 @@ export async function uploadCaptureToUrl(
 
   if (!response.ok) {
     const detail = jsonBody?.error || text || `HTTP ${response.status}`;
-    throw new Error(`Failed to upload capture (${response.status}): ${detail}`);
+    throw formatLoopbackHttpError('Capture upload', response.status, String(detail));
   }
   if (!jsonBody) {
     throw new Error('Capture HTTP upload returned invalid JSON.');
@@ -765,17 +791,22 @@ export async function uploadSpriteImportFile(params: {
   }
   endpoint.searchParams.set('filename', params.file.name || (params.kind === 'image' ? 'import.png' : 'import.mp4'));
 
-  const res = await fetch(endpoint.toString(), {
-    method: 'POST',
-    headers: {
-      'Content-Type': params.file.type || 'application/octet-stream',
-      'X-Playtest-Token': cfg.token,
+  const res = await loopbackFetch(
+    endpoint.toString(),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': params.file.type || 'application/octet-stream',
+        'X-Playtest-Token': cfg.token,
+      },
+      body: params.file,
     },
-    body: params.file,
-  });
+    'Sprite import'
+  );
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((body as { error?: string })?.error || `Sprite import failed (HTTP ${res.status}).`);
+    const detail = (body as { error?: string })?.error || res.statusText || `HTTP ${res.status}`;
+    throw formatLoopbackHttpError('Sprite import', res.status, detail);
   }
   return body as { path: string; filename: string; url: string };
 }
@@ -1257,13 +1288,18 @@ export async function exportSpriteFile(params: {
 export async function fetchRefTemplateBlobUrl(): Promise<string> {
   const { url, token } = await resolveCaptureUploadConfig();
   const target = new URL('/playtest/ref-template', url);
-  const resp = await fetch(target.toString(), {
-    method: 'GET',
-    headers: { 'X-Playtest-Token': token },
-    cache: 'no-store',
-  });
+  const resp = await loopbackFetch(
+    target.toString(),
+    {
+      method: 'GET',
+      headers: { 'X-Playtest-Token': token },
+      cache: 'no-store',
+    },
+    'Load character reference template'
+  );
   if (!resp.ok) {
-    throw new Error(`Failed to load character reference template (HTTP ${resp.status})`);
+    const detail = await resp.text().catch(() => '');
+    throw formatLoopbackHttpError('Load character reference template', resp.status, detail || resp.statusText);
   }
   const blob = await resp.blob();
   return URL.createObjectURL(blob);
@@ -1272,16 +1308,20 @@ export async function fetchRefTemplateBlobUrl(): Promise<string> {
 export async function fetchSpriteImageBlobUrl(imageUrl: string): Promise<string> {
   const { token } = await resolveCaptureUploadConfig();
   const sep = imageUrl.includes('?') ? '&' : '?';
-  const resp = await fetch(`${imageUrl}${sep}_t=${Date.now()}`, {
-    method: 'GET',
-    headers: {
-      'X-Playtest-Token': token,
+  const resp = await loopbackFetch(
+    `${imageUrl}${sep}_t=${Date.now()}`,
+    {
+      method: 'GET',
+      headers: {
+        'X-Playtest-Token': token,
+      },
+      cache: 'no-store',
     },
-    cache: 'no-store',
-  });
+    'Load sprite image'
+  );
   if (!resp.ok) {
     const body = await resp.text().catch(() => '');
-    throw new Error(`Failed to load sprite image (HTTP ${resp.status}): ${body || resp.statusText}`);
+    throw formatLoopbackHttpError('Load sprite image', resp.status, body || resp.statusText);
   }
   const blob = await resp.blob();
   return URL.createObjectURL(blob);
