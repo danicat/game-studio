@@ -110,17 +110,17 @@ seq chime: B5:70ms E6:220ms
 	if err != nil {
 		panic(err)
 	}
-	tmpFile := "/tmp/coin_test.wav"
+	tmpFile := filepath.Join(os.TempDir(), "coin_test.wav")
 	if err := ExportWAV(tmpFile, pcm); err != nil {
 		panic(err)
 	}
-	fmt.Printf("Exported WAV successfully: %s (%d bytes)\n", tmpFile, len(pcm))
+	fmt.Printf("Exported WAV successfully: %s (%d bytes)\n", filepath.Base(tmpFile), len(pcm))
 	if err := os.Remove(tmpFile); err != nil {
 		panic(err)
 	}
 
 	// Output:
-	// Exported WAV successfully: /tmp/coin_test.wav (51156 bytes)
+	// Exported WAV successfully: coin_test.wav (51156 bytes)
 }
 
 func TestSFXDSLAndDSPPostProcessing(t *testing.T) {

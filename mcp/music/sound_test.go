@@ -19,6 +19,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -119,17 +120,17 @@ track low  bass:  C2:4 G2:4 C3:8 G2:8 C2:2
 	if err != nil {
 		panic(err)
 	}
-	tmpFile := "/tmp/fanfare_test.wav"
+	tmpFile := filepath.Join(os.TempDir(), "fanfare_test.wav")
 	if err := ExportWAV(tmpFile, pcm); err != nil {
 		panic(err)
 	}
-	fmt.Printf("Exported WAV successfully: %s (%d bytes)\n", tmpFile, len(pcm))
+	fmt.Printf("Exported WAV successfully: %s (%d bytes)\n", filepath.Base(tmpFile), len(pcm))
 	if err := os.Remove(tmpFile); err != nil {
 		panic(err)
 	}
 
 	// Output:
-	// Exported WAV successfully: /tmp/fanfare_test.wav (352800 bytes)
+	// Exported WAV successfully: fanfare_test.wav (352800 bytes)
 }
 
 func TestMusicDSLParserAndDriftFreeTiming(t *testing.T) {
@@ -473,6 +474,9 @@ track ch6_hat:       (hat:8)*8
 	if score.SynthEngine != "apple" {
 		t.Fatalf("expected SynthEngine='apple', got %q", score.SynthEngine)
 	}
+	if runtime.GOOS != "darwin" {
+		t.Skipf("CoreAudio / AudioToolbox synthesis requires macOS (current: %s)", runtime.GOOS)
+	}
 	pcm, err := synthesizeScore(score)
 	if err != nil {
 		t.Fatalf("SynthesizeScore(appleDSL) failed: %v", err)
@@ -533,31 +537,33 @@ track ch7_drm:            kick:4 snare:4 kick:8 kick:8 snare:4
 		t.Fatalf("invalid default YM2612 PCM length %d", len(pcmDefault))
 	}
 
-	// Render with Apple CoreAudio real instruments (-apple)
-	scoreApple := *score
-	scoreApple.SynthEngine = "apple"
-	pcmApple, err := synthesizeScore(&scoreApple)
-	if err != nil {
-		t.Fatalf("SynthesizeScoreApple(ym2612DSL) failed: %v", err)
-	}
-	if len(pcmApple) != len(pcmDefault) {
-		t.Fatalf("Apple PCM length %d != Default PCM length %d", len(pcmApple), len(pcmDefault))
-	}
+	// Render with Apple CoreAudio real instruments (-apple) on macOS only.
+	if runtime.GOOS == "darwin" {
+		scoreApple := *score
+		scoreApple.SynthEngine = "apple"
+		pcmApple, err := synthesizeScore(&scoreApple)
+		if err != nil {
+			t.Fatalf("SynthesizeScoreApple(ym2612DSL) failed: %v", err)
+		}
+		if len(pcmApple) != len(pcmDefault) {
+			t.Fatalf("Apple PCM length %d != Default PCM length %d", len(pcmApple), len(pcmDefault))
+		}
 
-	// Verify Non-Apple and Apple produce distinct timbral waveforms (not spectrally cloned)
-	var dot, sumDefSq, sumAppSq float64
-	numFrames := len(pcmDefault) / BytesPerFrame
-	for i := range numFrames {
-		idx := i * BytesPerFrame
-		dl := float64(int16(uint16(pcmDefault[idx])|(uint16(pcmDefault[idx+1])<<8))) / 32768.0
-		al := float64(int16(uint16(pcmApple[idx])|(uint16(pcmApple[idx+1])<<8))) / 32768.0
-		dot += dl * al
-		sumDefSq += dl * dl
-		sumAppSq += al * al
-	}
-	corr := math.Abs(dot / math.Sqrt(sumDefSq*sumAppSq))
-	if corr > 0.50 {
-		t.Fatalf("expected Non-Apple and Apple waveforms to have distinct timbres (|r| <= 0.50), got |r| = %.4f", corr)
+		// Verify Non-Apple and Apple produce distinct timbral waveforms (not spectrally cloned)
+		var dot, sumDefSq, sumAppSq float64
+		numFrames := len(pcmDefault) / BytesPerFrame
+		for i := range numFrames {
+			idx := i * BytesPerFrame
+			dl := float64(int16(uint16(pcmDefault[idx])|(uint16(pcmDefault[idx+1])<<8))) / 32768.0
+			al := float64(int16(uint16(pcmApple[idx])|(uint16(pcmApple[idx+1])<<8))) / 32768.0
+			dot += dl * al
+			sumDefSq += dl * dl
+			sumAppSq += al * al
+		}
+		corr := math.Abs(dot / math.Sqrt(sumDefSq*sumAppSq))
+		if corr > 0.50 {
+			t.Fatalf("expected Non-Apple and Apple waveforms to have distinct timbres (|r| <= 0.50), got |r| = %.4f", corr)
+		}
 	}
 
 	// 2. Verify percussion decay hygiene: hat, open_hat, and snare must decay cleanly with zero stationary noise tail

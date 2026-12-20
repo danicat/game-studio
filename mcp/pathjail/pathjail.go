@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -71,7 +72,11 @@ func NormalizePath(input, baseDir string) (string, error) {
 		if p == "" {
 			return "", fmt.Errorf("invalid file:// URI %q: empty path", trimmed)
 		}
-		return filepath.Clean(p), nil
+		if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' &&
+			((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+			p = p[1:]
+		}
+		return filepath.Clean(filepath.FromSlash(p)), nil
 	}
 
 	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~\\") {

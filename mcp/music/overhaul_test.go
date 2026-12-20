@@ -16,6 +16,7 @@ package music
 
 import (
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -79,16 +80,20 @@ func TestMusicSyntaxErrorDoesNotLeakFileToken(t *testing.T) {
 }
 
 func TestMusicPathJailAndMinConstraints(t *testing.T) {
+	blockedOut := "/etc/evil.wav"
+	if runtime.GOOS == "windows" {
+		blockedOut = `C:\Windows\evil.wav`
+	}
 	rep := Synthesize(SynthesizeOptions{
-		DSL:        "title \"X\"\nbpm 120\ninst lead wave=sine vol=0.2\ntrack a inst=lead: C4:4 D4:4 E4:4 F4:4\n",
-		OutWavPath: "/etc/evil.wav",
+		DSL:        "title \"X\"\nbpm 120\ninst lead wave=sine vol=0.2\ntrack a lead: C4:4 D4:4 E4:4 F4:4\n",
+		OutWavPath: blockedOut,
 	})
 	if rep.Passed || !strings.Contains(rep.Error, "access denied") {
 		t.Fatalf("expected path jail error, got %+v", rep)
 	}
 
 	repMin := Synthesize(SynthesizeOptions{
-		DSL:         "title \"Short\"\nbpm 120\ninst lead wave=sine vol=0.2\ntrack a inst=lead: C4:4 D4:4 E4:4 F4:4\n",
+		DSL:         "title \"Short\"\nbpm 120\ninst lead wave=sine vol=0.2\ntrack a lead: C4:4 D4:4 E4:4 F4:4\n",
 		MinChannels: 4,
 	})
 	if repMin.Passed {

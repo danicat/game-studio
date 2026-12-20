@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,11 @@ func TestWorkspaceAndPackageDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	norm, err := NormalizeWorkspacePath("file://" + ws)
+	fileURI := "file://" + filepath.ToSlash(ws)
+	if runtime.GOOS == "windows" {
+		fileURI = "file:///" + filepath.ToSlash(ws)
+	}
+	norm, err := NormalizeWorkspacePath(fileURI)
 	if err != nil {
 		t.Fatalf("NormalizeWorkspacePath(file://): %v", err)
 	}
@@ -357,6 +362,7 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 func TestFsDefaultsAndMp4Capture(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
 	safeProjectsDir := filepath.Join(fakeHome, "projects")
 	if err := os.MkdirAll(safeProjectsDir, 0o755); err != nil {
@@ -383,6 +389,10 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 	}
 
 	// Hardened FS jail: bare $HOME, system paths, and sensitive dot-directories must be rejected
+	sysBlocked := "/etc"
+	if runtime.GOOS == "windows" {
+		sysBlocked = `C:\Windows`
+	}
 	for _, blocked := range []string{
 		fakeHome,
 		"~",
@@ -393,7 +403,7 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 		filepath.Join(fakeHome, ".kube"),
 		filepath.Join(fakeHome, ".docker"),
 		filepath.Join(fakeHome, ".config", "gcloud"),
-		"/etc",
+		sysBlocked,
 	} {
 		if _, err := svc.ValidateWorkspacePath(blocked); err == nil {
 			t.Fatalf("expected FS jail to block ValidateWorkspacePath(%q), but it succeeded", blocked)
@@ -505,7 +515,9 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 func TestDefaultDataDirUsesUserCacheDir(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(fakeHome, ".cache"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(fakeHome, "AppData", "Local"))
 
 	wantCacheDir, err := os.UserCacheDir()
 	if err != nil {
@@ -569,8 +581,10 @@ func TestPreferencesPersistenceReloadAndAuthStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat preferences.json: %v", err)
 	}
-	if perms := info.Mode().Perm(); perms != 0o600 {
-		t.Fatalf("expected preferences.json mode 0600, got %04o", perms)
+	if runtime.GOOS != "windows" {
+		if perms := info.Mode().Perm(); perms != 0o600 {
+			t.Fatalf("expected preferences.json mode 0600, got %04o", perms)
+		}
 	}
 
 	// Verify reloading from disk picks up on-disk edits

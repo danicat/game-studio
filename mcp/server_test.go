@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1162,7 +1163,7 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	if probeCalls != 0 {
 		t.Fatalf("app_configure_enterprise_auth must be save-only (0 probe calls), got %d", probeCalls)
 	}
-	if st, statErr := os.Stat(envPath); statErr != nil || st.Mode().Perm() != 0o600 {
+	if st, statErr := os.Stat(envPath); statErr != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
 		t.Fatalf("expected mode 0600 .env file, got err=%v mode=%v", statErr, st.Mode().Perm())
 	}
 
@@ -1389,7 +1390,7 @@ func TestSetupAuthCLIDelegatesToKit(t *testing.T) {
 		t.Fatalf("setup auth --init returned %d, want 0", code)
 	}
 	envPath := filepath.Join(dataDir, ".env")
-	if info, err := os.Stat(envPath); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(envPath); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Fatalf("expected mode 0600 .env after --init, got err=%v", err)
 	}
 	if code := runSetupAuth(ctx, []string{"--data-dir", dataDir, "--check"}); code == 0 {

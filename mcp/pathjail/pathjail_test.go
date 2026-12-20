@@ -17,6 +17,7 @@ package pathjail
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -32,14 +33,23 @@ func TestValidatePathBlocksSystemAndSecrets(t *testing.T) {
 		t.Fatalf("expected %q, got %q", okFile, got)
 	}
 
-	for _, bad := range []string{
-		"/etc/passwd",
-		"/private/etc/hosts",
-		"/",
+	badPaths := []string{
 		filepath.Join(tmp, ".ssh", "id_rsa"),
 		filepath.Join(tmp, ".config", "gcloud", "application_default_credentials.json"),
 		"foo\x00bar",
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		badPaths = append(badPaths,
+			`C:\Windows\System32\drivers\etc\hosts`,
+			filepath.VolumeName(tmp)+`\`,
+		)
+	} else {
+		badPaths = append(badPaths, "/etc/passwd", "/")
+		if runtime.GOOS == "darwin" {
+			badPaths = append(badPaths, "/private/etc/hosts")
+		}
+	}
+	for _, bad := range badPaths {
 		if _, err := ValidatePath(bad, ""); err == nil {
 			t.Fatalf("expected blocked path %q to fail", bad)
 		}
@@ -150,6 +160,7 @@ func TestEnvAllowedRootsOverride(t *testing.T) {
 func TestEnvAllowedRootsAutoIncludesAntigravityWorktrees(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
 	allowed := filepath.Join(fakeHome, "allowed_projects")
 	worktreeDir := filepath.Join(fakeHome, ".gemini", "antigravity", "worktrees", "game-studio", "feat-branch")
@@ -175,6 +186,7 @@ func TestEnvAllowedRootsAutoIncludesAntigravityWorktrees(t *testing.T) {
 func TestValidatePathAllowsWorktreesAndArbitraryProjectDirs(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv(EnvAllowedRoots, "")
 
 	worktreeDir := filepath.Join(fakeHome, ".gemini", "antigravity", "worktrees", "chibiten", "add_sega_cd_support")
