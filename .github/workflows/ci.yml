@@ -28,7 +28,8 @@ jobs:
       go-dir: 'mcp'
       node-version: '22'
       ui-dir: '.'
-      ui-build-cmd: 'npm ci && npm run build:mcp:ui && npm run typecheck && node --test tests/*.test.mjs && npm run smoke'
+      ui-build-cmd: 'npm ci && npm run build:mcp:ui && npm run typecheck && node --test tests/*.test.mjs'
+      smoke-cmd: 'npm run smoke'
       html-bundle-path: 'mcp/playtest/assets/app.html'
       check-launcher: true
       kit-ref: 'v0.2.2'
