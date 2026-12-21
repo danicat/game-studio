@@ -31,6 +31,9 @@ import (
 	"github.com/danicat/mcp-app-kit/auth"
 	"github.com/danicat/mcp-app-kit/auth/gemini"
 	"github.com/danicat/mcp-app-kit/bind"
+	"github.com/danicat/mcp-app-kit/pathguard"
+	"github.com/danicat/mcp-app-kit/scratch"
+	"github.com/danicat/mcp-app-kit/settings"
 )
 
 // EnvTemplate is the documented ${PLUGIN_DATA}/.env template used when initializing
@@ -81,9 +84,11 @@ type Service struct {
 	buildTimeout        time.Duration
 	token               string
 
-	state     *stateStore
-	authStore *auth.Store
-	binds     *bind.Store[BindResult]
+	state         *stateStore
+	authStore     *auth.Store
+	settingsStore *settings.Store
+	scratchStore  *scratch.Store
+	binds         *bind.Store[BindResult]
 
 	toolchainMu sync.Mutex
 	goToolchain string
@@ -133,6 +138,30 @@ func NewService(cfg Config) (*Service, error) {
 		}
 	}
 
+	settingsStore, err := settings.NewStore(settings.Options{
+		AppName:    "game-studio",
+		DataDir:    absDataDir,
+		PluginRoot: os.Getenv("PLUGIN_ROOT"),
+		Defaults: map[string]any{
+			"muted":          false,
+			"dvrDurationSec": DefaultDvrDurationSec,
+			"theme":          DefaultTheme,
+			"defaultPkg":     "",
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize two-tier settings store: %w", err)
+	}
+
+	scratchStore, err := scratch.NewStore(scratch.Options{
+		DataDir:   absDataDir,
+		AppScheme: "game-studio-scratch",
+		TTL:       scratch.DefaultTTL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize scratch store: %w", err)
+	}
+
 	var tokenBytes [32]byte
 	if _, err := rand.Read(tokenBytes[:]); err != nil {
 		return nil, fmt.Errorf("generate runner token: %w", err)
@@ -150,6 +179,8 @@ func NewService(cfg Config) (*Service, error) {
 		token:               hex.EncodeToString(tokenBytes[:]),
 		state:               st,
 		authStore:           authStore,
+		settingsStore:       settingsStore,
+		scratchStore:        scratchStore,
 		binds: bind.NewStore[BindResult](bind.Options{
 			TTL:        bind.DefaultTTL,
 			MaxEntries: bind.DefaultMaxEntries,
@@ -208,6 +239,46 @@ func (s *Service) AuthStore() *auth.Store {
 	return s.authStore
 }
 
+// ScratchStore returns the isolated ephemeral scratch store for unbound App AI mode.
+func (s *Service) ScratchStore() *scratch.Store {
+	if s == nil {
+		return nil
+	}
+	return s.scratchStore
+}
+
+// ResolveScratchDir returns the isolated scratch directory for sessionID under
+// ${PLUGIN_DATA}/scratch/<session-id>/. When sessionID is empty, a new session is
+// created automatically.
+func (s *Service) ResolveScratchDir(sessionID string) (string, string, error) {
+	if s == nil || s.scratchStore == nil {
+		return "", "", fmt.Errorf("scratch store is not initialized")
+	}
+	id := strings.TrimSpace(sessionID)
+	if id == "" {
+		sess, err := s.scratchStore.NewSession()
+		if err != nil {
+			return "", "", err
+		}
+		return sess.ID, sess.Dir, nil
+	}
+	if err := s.scratchStore.ValidateSessionID(id); err != nil {
+		return "", "", err
+	}
+	baseDir := s.scratchStore.BaseDir()
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return "", "", fmt.Errorf("create scratch base directory: %w", err)
+	}
+	dir := filepath.Join(baseDir, id)
+	if err := pathguard.EnsureConfined([]string{baseDir}, dir); err != nil {
+		return "", "", fmt.Errorf("confine scratch session directory: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", fmt.Errorf("create scratch session directory: %w", err)
+	}
+	return id, dir, nil
+}
+
 // GoToolchainStatus returns the Go WASM compiler status, caching positive
 // results while retrying on subsequent calls if Go was previously unavailable
 // or timed out.
@@ -238,6 +309,15 @@ func (s *Service) FulfillBind(token string, res BindResult) bool {
 		return false
 	}
 	return s.binds.Fulfill(strings.TrimSpace(token), res) == nil
+}
+
+// FailBind explicitly rejects a pending single-use bind_token with a plain-English reason
+// so any waiting tab unlocks immediately instead of spinning until timeout.
+func (s *Service) FailBind(token, reason string) error {
+	if s == nil || s.binds == nil {
+		return fmt.Errorf("playtest service is not initialized")
+	}
+	return bind.FailBind(s.binds, strings.TrimSpace(token), reason)
 }
 
 // AwaitBind waits up to timeout for open_playtest to fulfill the matching single-use bind_token.
@@ -290,9 +370,9 @@ func (s *Service) GetState() PersistedState {
 }
 
 // UpdatePreferences eagerly persists Layer 3 UI ergonomics preferences (mute, DVR duration, and theme)
-// to ${PLUGIN_DATA}/preferences.json.
+// to ${PLUGIN_DATA}/preferences.json and keeps the global tier of the two-tier settings store in sync.
 func (s *Service) UpdatePreferences(muted *bool, dvrDurationSec *int, theme *string) (PersistedState, error) {
-	return s.state.Update(func(st *PersistedState) {
+	st, err := s.state.Update(func(st *PersistedState) {
 		if muted != nil {
 			st.Muted = *muted
 		}
@@ -303,6 +383,196 @@ func (s *Service) UpdatePreferences(muted *bool, dvrDurationSec *int, theme *str
 			st.Theme = NormalizeTheme(*theme)
 		}
 	})
+	if err != nil {
+		return PersistedState{}, err
+	}
+	if s.settingsStore != nil {
+		patch := make(map[string]any, 3)
+		if muted != nil {
+			patch["muted"] = st.Muted
+		}
+		if dvrDurationSec != nil {
+			patch["dvrDurationSec"] = st.DvrDurationSec
+		}
+		if theme != nil {
+			patch["theme"] = st.Theme
+		}
+		if len(patch) > 0 {
+			if _, sErr := s.settingsStore.Save(settings.ScopeGlobal, "", patch); sErr != nil {
+				return PersistedState{}, sErr
+			}
+		}
+	}
+	return st, nil
+}
+
+// LoadTwoTierSettings loads the resolved two-tier preference snapshot (defaults <- global <- workspace).
+func (s *Service) LoadTwoTierSettings(workspace string) (*settings.Snapshot, error) {
+	if s == nil || s.settingsStore == nil {
+		return nil, fmt.Errorf("two-tier settings store is not initialized")
+	}
+	ws := strings.TrimSpace(workspace)
+	if ws != "" {
+		resolved, err := s.ValidateWorkspacePath(ws)
+		if err != nil {
+			return nil, err
+		}
+		ws = resolved
+	}
+	return s.settingsStore.Load(ws)
+}
+
+// SaveTwoTierSettings persists patch to the global or workspace preference tier and returns the updated Snapshot.
+// Global changes to muted, dvrDurationSec, or theme are mirrored to PersistedState for backward compatibility.
+func (s *Service) SaveTwoTierSettings(scope settings.Scope, workspace string, patch map[string]any) (*settings.Snapshot, error) {
+	if s == nil || s.settingsStore == nil {
+		return nil, fmt.Errorf("two-tier settings store is not initialized")
+	}
+	ws := strings.TrimSpace(workspace)
+	if scope == settings.ScopeWorkspace && ws == "" {
+		return nil, fmt.Errorf("workspace path is required for workspace-scoped settings")
+	}
+	if ws != "" {
+		resolved, err := s.ValidateWorkspacePath(ws)
+		if err != nil {
+			return nil, err
+		}
+		ws = resolved
+	}
+	normPatch := normalizeSettingsPatch(patch)
+	snap, err := s.settingsStore.Save(scope, ws, normPatch)
+	if err != nil {
+		return nil, err
+	}
+	if scope == settings.ScopeGlobal && s.state != nil {
+		if syncErr := s.syncGlobalSnapshotToState(snap, normPatch); syncErr != nil {
+			return nil, syncErr
+		}
+	}
+	return snap, nil
+}
+
+// ResetWorkspaceSettingsKey removes a single key override from the bound workspace settings file.
+func (s *Service) ResetWorkspaceSettingsKey(workspace, key string) (*settings.Snapshot, error) {
+	if s == nil || s.settingsStore == nil {
+		return nil, fmt.Errorf("two-tier settings store is not initialized")
+	}
+	ws := strings.TrimSpace(workspace)
+	if ws == "" {
+		return nil, fmt.Errorf("workspace path is required to reset a workspace setting")
+	}
+	resolved, err := s.ValidateWorkspacePath(ws)
+	if err != nil {
+		return nil, err
+	}
+	return s.settingsStore.ResetWorkspaceKey(resolved, key)
+}
+
+// ResetWorkspaceSettings clears all local overrides for the bound workspace.
+func (s *Service) ResetWorkspaceSettings(workspace string) (*settings.Snapshot, error) {
+	if s == nil || s.settingsStore == nil {
+		return nil, fmt.Errorf("two-tier settings store is not initialized")
+	}
+	ws := strings.TrimSpace(workspace)
+	if ws == "" {
+		return nil, fmt.Errorf("workspace path is required to reset workspace settings")
+	}
+	resolved, err := s.ValidateWorkspacePath(ws)
+	if err != nil {
+		return nil, err
+	}
+	return s.settingsStore.ResetWorkspace(resolved)
+}
+
+func normalizeSettingsPatch(patch map[string]any) map[string]any {
+	if len(patch) == 0 {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(patch))
+	for k, v := range patch {
+		if v == nil {
+			out[k] = nil
+			continue
+		}
+		switch k {
+		case "dvrDurationSec":
+			switch n := v.(type) {
+			case int:
+				out[k] = ClampDvrDurationSec(n)
+			case int64:
+				out[k] = ClampDvrDurationSec(int(n))
+			case float64:
+				out[k] = ClampDvrDurationSec(int(n))
+			default:
+				out[k] = v
+			}
+		case "theme":
+			if str, ok := v.(string); ok {
+				out[k] = NormalizeTheme(str)
+			} else {
+				out[k] = v
+			}
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (s *Service) syncGlobalSnapshotToState(snap *settings.Snapshot, patch map[string]any) error {
+	if snap == nil {
+		return nil
+	}
+	var (
+		muted *bool
+		dvr   *int
+		theme *string
+	)
+	if v, ok := snap.Global["muted"]; ok {
+		if b, ok := v.(bool); ok {
+			muted = &b
+		}
+	} else if _, deleted := patch["muted"]; deleted {
+		def := false
+		muted = &def
+	}
+	if v, ok := snap.Global["dvrDurationSec"]; ok {
+		switch n := v.(type) {
+		case float64:
+			d := ClampDvrDurationSec(int(n))
+			dvr = &d
+		case int:
+			d := ClampDvrDurationSec(n)
+			dvr = &d
+		}
+	} else if _, deleted := patch["dvrDurationSec"]; deleted {
+		def := DefaultDvrDurationSec
+		dvr = &def
+	}
+	if v, ok := snap.Global["theme"]; ok {
+		if str, ok := v.(string); ok {
+			norm := NormalizeTheme(str)
+			theme = &norm
+		}
+	} else if _, deleted := patch["theme"]; deleted {
+		def := DefaultTheme
+		theme = &def
+	}
+	if muted == nil && dvr == nil && theme == nil {
+		return nil
+	}
+	_, err := s.state.Update(func(st *PersistedState) {
+		if muted != nil {
+			st.Muted = *muted
+		}
+		if dvr != nil {
+			st.DvrDurationSec = *dvr
+		}
+		if theme != nil {
+			st.Theme = *theme
+		}
+	})
+	return err
 }
 
 // Close shuts down the ephemeral HTTP bridge cleanly.

@@ -42,6 +42,7 @@ export function renderBrandLogoSvg(size = 20, idSuffix = 'hdr'): string {
   </defs>
   <g filter="url(#${haloId})">
     <g transform="translate(4, 10) scale(0.95)">
+      <path d="M64 34 C82 34 106 38 112 58 C117 75 111 97 96 99 C86 100 81 88 73 85 C68 83 60 83 55 85 C47 88 42 100 32 99 C17 97 11 75 16 58 C22 38 46 34 64 34 Z" fill="none" stroke="var(--cv-sticker-edge, #4A355E)" stroke-width="6.4" stroke-linejoin="round"/>
       <path d="M64 34 C82 34 106 38 112 58 C117 75 111 97 96 99 C86 100 81 88 73 85 C68 83 60 83 55 85 C47 88 42 100 32 99 C17 97 11 75 16 58 C22 38 46 34 64 34 Z" fill="#C7D2FE" stroke="#4A355E" stroke-width="5.2" stroke-linejoin="round"/>
       <path d="M44 43 Q64 39 84 43" stroke="#FFFBF5" stroke-width="4.5" stroke-linecap="round"/>
       <circle cx="38" cy="65" r="14" fill="#FFFBF5" stroke="#4A355E" stroke-width="4"/>

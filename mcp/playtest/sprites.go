@@ -115,7 +115,7 @@ type asepriteManifest struct {
 	Meta   asepriteMeta    `json:"meta"`
 }
 
-// SpriteImageURL returns the token-free loopback HTTP GET URL for loading a sprite image or video via X-Playtest-Token.
+// SpriteImageURL returns the token-free loopback HTTP GET URL for loading a sprite image or video via Authorization/X-Playtest-Token.
 func (s *Service) SpriteImageURL(workspace, assetPath string) string {
 	ws := strings.TrimSpace(workspace)
 	ap := strings.TrimSpace(assetPath)
@@ -123,6 +123,16 @@ func (s *Service) SpriteImageURL(workspace, assetPath string) string {
 		return ""
 	}
 	return fmt.Sprintf("%s/playtest/sprite-image?workspace=%s&path=%s", s.origin, url.QueryEscape(ws), url.QueryEscape(ap))
+}
+
+// SpriteScratchImageURL returns the token-free loopback HTTP GET URL for loading an isolated unbound scratch asset.
+func (s *Service) SpriteScratchImageURL(scratchSessionID, assetPath string) string {
+	sid := strings.TrimSpace(scratchSessionID)
+	ap := strings.TrimSpace(assetPath)
+	if s.origin == "" || sid == "" || ap == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/playtest/sprite-image?scratchSessionId=%s&path=%s", s.origin, url.QueryEscape(sid), url.QueryEscape(ap))
 }
 
 // RefTemplateURL returns the loopback HTTP GET URL for the built-in 1920x1080 Character Reference Template PNG.

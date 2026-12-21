@@ -22,7 +22,7 @@ on:
 
 jobs:
   ci:
-    uses: danicat/mcp-app-kit/.github/workflows/ci-go.yml@v0.1.1
+    uses: danicat/mcp-app-kit/.github/workflows/ci-go.yml@v0.2.2
     with:
       go-version: '1.26'
       go-dir: 'mcp'
@@ -31,4 +31,4 @@ jobs:
       ui-build-cmd: 'npm ci && npm run build:mcp:ui && npm run typecheck && node --test tests/*.test.mjs && npm run smoke'
       html-bundle-path: 'mcp/playtest/assets/app.html'
       check-launcher: true
-      kit-ref: 'v0.1.1'
+      kit-ref: 'v0.2.2'

@@ -95,7 +95,7 @@ jobs:
         shell: bash
         env:
           KIT_REPO: danicat/mcp-app-kit
-          KIT_REF: v0.1.1
+          KIT_REF: v0.2.2
         run: |
           set -euo pipefail
           KIT_TMP="${RUNNER_TEMP}/mcp-app-kit-sync"

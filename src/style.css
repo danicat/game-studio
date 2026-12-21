@@ -67,7 +67,8 @@
   --ui-fg-secondary: var(--color-text-secondary, #4A3E5C);
   --ui-fg-muted: var(--color-text-tertiary, #726685);
   --ui-border-base: var(--color-border-primary, #E7E0D7);
-  --ui-border-strong-base: var(--color-border-secondary, #D3C8BC);
+  --ui-border-strong-base: var(--color-border-secondary, #8B7E72);
+  --cv-sticker-edge: #4A355E;
 
   /* Calibrated Accents (honors host ring tokens with Cat-Verse fallbacks) */
   --ui-accent: var(--color-ring-primary, #5B4680);
@@ -153,7 +154,8 @@
   --ui-fg-secondary: var(--color-text-secondary, #CEC8DB);
   --ui-fg-muted: var(--color-text-tertiary, #968FA8);
   --ui-border-base: var(--color-border-primary, #282D3F);
-  --ui-border-strong-base: var(--color-border-secondary, #3B425C);
+  --ui-border-strong-base: var(--color-border-secondary, #6C7599);
+  --cv-sticker-edge: #FFFBF5;
   --ui-accent: var(--color-ring-primary, #7B66AD);
   --ui-on-accent: var(--color-text-inverse, #FFFFFF);
   --ui-info: var(--color-ring-info, #818CF8);
@@ -223,7 +225,8 @@
     --ui-fg-secondary: var(--color-text-secondary, #CEC8DB);
     --ui-fg-muted: var(--color-text-tertiary, #968FA8);
     --ui-border-base: var(--color-border-primary, #282D3F);
-    --ui-border-strong-base: var(--color-border-secondary, #3B425C);
+    --ui-border-strong-base: var(--color-border-secondary, #6C7599);
+    --cv-sticker-edge: #FFFBF5;
     --ui-accent: var(--color-ring-primary, #7B66AD);
     --ui-on-accent: var(--color-text-inverse, #FFFFFF);
     --ui-info: var(--color-ring-info, #818CF8);
@@ -288,7 +291,8 @@
   --ui-fg-secondary: #4A3E5C;
   --ui-fg-muted: #726685;
   --ui-border-base: #E7E0D7;
-  --ui-border-strong-base: #D3C8BC;
+  --ui-border-strong-base: #8B7E72;
+  --cv-sticker-edge: #4A355E;
   --ui-accent: #5B4680;
   --ui-on-accent: #FFFBF5;
   --ui-info: #4F46E5;
@@ -308,7 +312,8 @@
   --ui-fg-secondary: #CEC8DB;
   --ui-fg-muted: #968FA8;
   --ui-border-base: #282D3F;
-  --ui-border-strong-base: #3B425C;
+  --ui-border-strong-base: #6C7599;
+  --cv-sticker-edge: #FFFBF5;
   --ui-accent: #7B66AD;
   --ui-on-accent: #FFFFFF;
   --ui-info: #818CF8;
@@ -499,6 +504,52 @@ body {
   border-color: var(--ui-outline-subtle);
 }
 
+.zone1-bind-slot {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.zone1-bind-slot .kit-bind-toolbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.zone1-bind-slot .kit-bind-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.zone1-bind-slot .kit-bind-pill {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11px;
+  border-radius: 999px;
+  max-width: 170px;
+}
+
+.zone1-bind-slot .kit-bind-mode-badge {
+  font-size: 10px;
+  padding: 2px 7px;
+}
+
+.bind-error-banner-host {
+  padding: 6px 10px;
+  background-color: var(--ui-surface);
+  border-bottom: 1px solid var(--ui-outline-subtle);
+  flex-shrink: 0;
+}
+
+.bind-error-banner-host[hidden] {
+  display: none;
+}
+
 .project-pill {
   display: inline-flex;
   align-items: center;
@@ -618,7 +669,8 @@ body {
 }
 
 .seg-btn[aria-pressed="true"],
-.seg-btn[aria-selected="true"] {
+.seg-btn[aria-selected="true"],
+.seg-btn[aria-pressed="true"] {
   background-color: var(--ui-surface);
   border-color: var(--ui-tonal-border);
   color: var(--ui-tonal-fg);
@@ -1107,6 +1159,35 @@ body {
   color: var(--ui-fg);
 }
 
+.ready-preview-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background-color: var(--ui-tonal-bg);
+  border: 1px solid var(--ui-tonal-border);
+  color: var(--ui-tonal-fg);
+}
+
+.ready-preview-badge.hidden {
+  display: none;
+}
+
+.ready-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ready-preview-row .settings-text-input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
 .ready-unbound-panel,
 .ready-bound-panel {
   display: flex;
@@ -1117,26 +1198,6 @@ body {
 .ready-unbound-panel.hidden,
 .ready-bound-panel.hidden {
   display: none;
-}
-
-#ready-unbound-panel .kit-connect-card {
-  margin: 0;
-  padding: 0;
-  border: none;
-  background: transparent;
-  box-shadow: none;
-  max-width: none;
-  gap: 10px;
-}
-
-#ready-unbound-panel .kit-connect-header {
-  display: none;
-}
-
-#ready-unbound-panel .kit-connect-description {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--ui-fg-secondary);
 }
 
 .ready-bound-target {
@@ -2079,58 +2140,67 @@ body {
 }
 
 /* ============================================================================
- * Native Settings Dialog (<dialog closedby="any">)
+ * Slotted Two-Tier Settings Preferences (Shadow-DOM createSettingsDialog)
  * ========================================================================== */
 
-dialog.studio-dialog {
-  width: min(440px, calc(100vw - 24px));
-  border-color: var(--ui-artboard-border);
-  border-radius: 16px;
-  background-color: var(--ui-surface);
-  color: var(--ui-fg);
-}
-
-dialog.studio-dialog[open] {
+.studio-settings-body {
   display: flex;
   flex-direction: column;
-}
-
-dialog.studio-dialog::backdrop {
-  background: var(--ui-backdrop);
-  backdrop-filter: blur(3px);
-}
-
-dialog.studio-dialog .kit-settings-header {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--ui-outline-subtle);
-  background-color: var(--ui-surface);
-}
-
-dialog.studio-dialog .kit-settings-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--ui-fg);
-}
-
-dialog.studio-dialog .kit-settings-body {
-  padding: 14px;
   gap: 14px;
 }
 
-.dialog-footer {
-  height: 46px;
-  min-height: 46px;
-  padding: 0 14px;
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-section-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ui-fg-muted);
+}
+
+.settings-pref-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ui-fg);
+}
+
+.settings-pkg-input {
+  width: 150px;
+  max-width: 55%;
+}
+
+.settings-override-slot:empty {
+  display: none;
+}
+
+.settings-checkbox {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--ui-accent);
+  cursor: pointer;
+}
+
+.settings-footer-row {
+  padding-top: 10px;
   border-top: 1px solid var(--ui-outline-subtle);
-  background-color: var(--ui-surface-container);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-shrink: 0;
 }
 
 .dialog-save-status {
@@ -2145,180 +2215,8 @@ dialog.studio-dialog .kit-settings-body {
   white-space: nowrap;
 }
 
-.settings-tabs-bar {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
-  gap: 4px;
-  padding: 6px 14px 0;
-  border-bottom: 1px solid var(--ui-outline-subtle);
-  background-color: var(--ui-surface-container);
-  flex-shrink: 0;
-}
-
-.settings-tab-btn {
-  height: 30px;
-  border: none;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--ui-fg-secondary);
-  font-family: var(--ui-font-sans);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: color 0.14s ease, border-color 0.14s ease;
-}
-
-.settings-tab-btn:hover {
-  color: var(--ui-fg);
-}
-
-.settings-tab-btn[aria-selected="true"] {
-  color: var(--ui-tonal-fg);
-  border-bottom-color: var(--ui-accent);
-}
-
-.settings-tab-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.settings-tab-panel[hidden] {
-  display: none;
-}
-
-.settings-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.settings-section-title {
-  font-size: 10.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--ui-fg-muted);
-}
-
-.settings-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--ui-fg);
-}
-
-.settings-divider {
-  border: none;
-  border-top: 1px solid var(--ui-outline-subtle);
-}
-
-.settings-checkbox {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--ui-accent);
-  cursor: pointer;
-}
-
-.settings-mcp-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 4px;
-}
-
-.env-status-card {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 10px 11px;
-  border-radius: 11px;
-  background-color: var(--ui-surface-container);
-  border: 1px solid var(--ui-outline-subtle);
-}
-
-.env-status-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11.5px;
-}
-
-.env-status-row-stack {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-}
-
-.env-status-label {
-  color: var(--ui-fg-muted);
-}
-
-.env-status-value {
-  font-size: 11.5px;
-  color: var(--ui-fg);
-  text-align: right;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 240px;
-}
-
-.env-status-path {
-  font-size: 11px;
-  color: var(--ui-fg-secondary);
-  word-break: break-all;
-  background-color: var(--ui-surface);
-  border: 1px solid var(--ui-outline-subtle);
-  border-radius: 6px;
-  padding: 5px 7px;
-  width: 100%;
-}
-
-.env-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-family: var(--ui-font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  background-color: var(--ui-surface-high);
-  border: 1px solid var(--ui-outline-subtle);
-  color: var(--ui-fg-secondary);
-}
-
-.env-status-pill.ok {
-  background-color: var(--ui-success-bg);
-  border-color: var(--ui-success-border);
-  color: var(--ui-success-fg);
-}
-
-.env-status-pill.warn {
-  background-color: var(--ui-warning-bg);
-  border-color: var(--ui-warning-border);
-  color: var(--ui-warning-fg);
-}
-
-.env-status-hint {
-  font-size: 11px;
-  color: var(--ui-fg-muted);
-  line-height: 1.45;
-}
-
-.env-status-hint code {
-  font-family: var(--ui-font-mono);
-  font-size: 10.5px;
-  padding: 0 4px;
-  border-radius: 4px;
-  background-color: var(--ui-surface-high);
-  color: var(--ui-fg-secondary);
+.sprite-loose-save-row {
+  padding: 8px 10px;
 }
 
 /* ============================================================================
@@ -2407,7 +2305,7 @@ dialog.studio-dialog .kit-settings-body {
   flex-direction: column;
   gap: 6px;
   z-index: 500;
-  max-width: min(320px, calc(100vw - 24px));
+  max-width: min(380px, calc(100vw - 24px));
   pointer-events: none;
 }
 
@@ -2466,9 +2364,11 @@ dialog.studio-dialog .kit-settings-body {
   margin-top: 4px;
   font-family: var(--ui-font-mono);
   font-size: 11px;
+  line-height: 1.45;
+  padding-bottom: 4px;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 100px;
+  max-height: 240px;
   overflow: auto;
   opacity: 0.9;
 }
@@ -3364,8 +3264,12 @@ dialog.studio-dialog .kit-settings-body {
     padding: 4px 8px;
   }
 
+  .zone1-bind-slot .kit-bind-mode-badge {
+    display: none;
+  }
+
   .project-pill {
-    max-width: 144px;
+    max-width: 110px;
     padding: 0 7px;
   }
 
@@ -3405,27 +3309,6 @@ dialog.studio-dialog .kit-settings-body {
 }
 
 /* ============================================================================
- * Unified 2-Tab Configure AI Support Gate Overlay (backed by kit auth-setup.css)
- * ========================================================================== */
-
-.auth-setup-host {
-  position: fixed;
-  inset: 0;
-  z-index: 900;
-  display: flex;
-  container-type: inline-size;
-  container-name: auth-setup;
-}
-
-.auth-setup-host .kit-auth-setup {
-  background-color: var(--ui-stage-mat);
-  background-image: radial-gradient(circle, var(--ui-stage-dot) 1px, transparent 1px);
-  background-size: 16px 16px;
-  background-position: 8px 8px;
-  overflow-y: auto;
-}
-
-/* ============================================================================
  * Focus Rings, Reduced Motion & Forced Colors Accessibility
  * ========================================================================== */
 
@@ -3451,12 +3334,12 @@ dialog.studio-dialog .kit-settings-body {
   .m3-chip[aria-pressed="true"],
   .icon-btn[aria-pressed="true"],
   .seg-btn[aria-pressed="true"],
-  .seg-btn[aria-selected="true"] {
+  .seg-btn[aria-selected="true"],
+.seg-btn[aria-pressed="true"] {
     outline: 2px solid Highlight;
     forced-color-adjust: none;
   }
 
-  dialog.studio-dialog,
   .ready-card,
   .loading-card,
   .building-card,

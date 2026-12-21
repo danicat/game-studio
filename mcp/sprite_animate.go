@@ -497,64 +497,69 @@ func makeSpriteAnimateHandler(svc *playtest.Service) mcp.ToolHandlerFor[SpriteAn
 // PlaytestSpriteGenerateVideoInput runs Step 2a: generates a 3s 720p Omni 1.2 motion reference clip
 // anchored to the character's cached 1280x720 flat-chroma pose (generated once per character via NB3).
 type PlaytestSpriteGenerateVideoInput struct {
-	Workspace      string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName  string `json:"characterName" jsonschema:"Character slug (e.g. hero)"`
-	RefPath        string `json:"refPath" jsonschema:"Absolute path to the Layer 1 character reference image"`
-	AnchorPosePath string `json:"anchorPosePath,omitempty" jsonschema:"Optional cached 1280x720 flat-chroma single-pose anchor PNG"`
-	Action         string `json:"action" jsonschema:"Action name (e.g. idle, run, jump, attack)"`
-	Prompt         string `json:"prompt,omitempty" jsonschema:"Motion description for the Omni 1.2 video reference"`
-	Style          string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd or pixel-art"`
-	ChromaKey      string `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex (#00FF00 or #FF00FF)"`
+	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
+	CharacterName    string `json:"characterName" jsonschema:"Character slug (e.g. hero)"`
+	RefPath          string `json:"refPath" jsonschema:"Absolute path to the Layer 1 character reference image"`
+	AnchorPosePath   string `json:"anchorPosePath,omitempty" jsonschema:"Optional cached 1280x720 flat-chroma single-pose anchor PNG"`
+	Action           string `json:"action" jsonschema:"Action name (e.g. idle, run, jump, attack)"`
+	Prompt           string `json:"prompt,omitempty" jsonschema:"Motion description for the Omni 1.2 video reference"`
+	Style            string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd or pixel-art"`
+	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex (#00FF00 or #FF00FF)"`
 }
 
 // PlaytestSpriteGenerateVideoOutput returns the generated Omni 1.2 MP4 reference video metadata and loopback URL.
 type PlaytestSpriteGenerateVideoOutput struct {
-	Action         string `json:"action"`
-	AnchorPosePath string `json:"anchorPosePath"`
-	VideoPath      string `json:"videoPath"`
-	VideoURL       string `json:"videoUrl"`
-	ChromaKey      string `json:"chromaKey"`
-	BytesWritten   int    `json:"bytesWritten"`
-	DurationSec    int    `json:"durationSec"`
+	Action           string `json:"action"`
+	AnchorPosePath   string `json:"anchorPosePath"`
+	VideoPath        string `json:"videoPath"`
+	VideoURL         string `json:"videoUrl"`
+	ChromaKey        string `json:"chromaKey"`
+	BytesWritten     int    `json:"bytesWritten"`
+	DurationSec      int    `json:"durationSec"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty"`
 }
 
 // PlaytestSpriteExtractActionInput runs Step 2b: extracts target frames from an Omni or imported video,
 // packs Layer 2 editable chroma sheet, and cascades to Layer 3 transparent animated sprite.
 type PlaytestSpriteExtractActionInput struct {
-	Workspace     string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName string `json:"characterName" jsonschema:"Character slug (e.g. hero)"`
-	Action        string `json:"action" jsonschema:"Action name (e.g. idle, run, jump, attack)"`
-	VideoPath     string `json:"videoPath" jsonschema:"Absolute path to the source MP4/MOV/WebM motion reference video"`
-	Frames        int    `json:"frames,omitempty" jsonschema:"Number of frames to extract (3..12)"`
-	Style         string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (256px) or pixel-art (64px)"`
-	ChromaKey     string `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex; auto-detected from video corners when omitted"`
-	DurationMs    int    `json:"durationMs,omitempty" jsonschema:"Optional frame duration in ms"`
-	Looping       *bool  `json:"looping,omitempty" jsonschema:"Optional override for loop-closure cycle selection"`
+	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
+	CharacterName    string `json:"characterName" jsonschema:"Character slug (e.g. hero)"`
+	Action           string `json:"action" jsonschema:"Action name (e.g. idle, run, jump, attack)"`
+	VideoPath        string `json:"videoPath" jsonschema:"Absolute path to the source MP4/MOV/WebM motion reference video"`
+	Frames           int    `json:"frames,omitempty" jsonschema:"Number of frames to extract (3..12)"`
+	Style            string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (256px) or pixel-art (64px)"`
+	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex; auto-detected from video corners when omitted"`
+	DurationMs       int    `json:"durationMs,omitempty" jsonschema:"Optional frame duration in ms"`
+	Looping          *bool  `json:"looping,omitempty" jsonschema:"Optional override for loop-closure cycle selection"`
 }
 
 // PlaytestSpriteExportInput runs Step 4: exports the packed Master Sheet (or active sprite) to .aseprite, .gif, or png+json.
 type PlaytestSpriteExportInput struct {
-	Workspace     string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName string `json:"characterName" jsonschema:"Character slug (e.g. hero)"`
-	SpritePngPath string `json:"spritePngPath" jsonschema:"Absolute path to the Master Sprite Sheet or action PNG to export"`
-	Format        string `json:"format" jsonschema:"Export format: aseprite, gif, or png-json"`
-	OutPath       string `json:"outPath,omitempty" jsonschema:"Optional explicit output file path chosen from a native Save File dialog"`
+	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
+	CharacterName    string `json:"characterName" jsonschema:"Character slug (e.g. hero)"`
+	SpritePngPath    string `json:"spritePngPath" jsonschema:"Absolute path to the Master Sprite Sheet or action PNG to export"`
+	Format           string `json:"format" jsonschema:"Export format: aseprite, gif, or png-json"`
+	OutPath          string `json:"outPath,omitempty" jsonschema:"Optional explicit output file path chosen from a native Save File dialog"`
 }
 
 // PlaytestSpriteExportOutput returns the saved workspace export file path and loopback download URL.
 type PlaytestSpriteExportOutput struct {
-	Format       string `json:"format"`
-	FilePath     string `json:"filePath"`
-	JsonPath     string `json:"jsonPath,omitempty"`
-	Filename     string `json:"filename"`
-	MimeType     string `json:"mimeType"`
-	DownloadURL  string `json:"downloadUrl"`
-	BytesWritten int    `json:"bytesWritten"`
+	Format           string `json:"format"`
+	FilePath         string `json:"filePath"`
+	JsonPath         string `json:"jsonPath,omitempty"`
+	Filename         string `json:"filename"`
+	MimeType         string `json:"mimeType"`
+	DownloadURL      string `json:"downloadUrl"`
+	BytesWritten     int    `json:"bytesWritten"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty"`
 }
 
 func makePlaytestSpriteGenerateVideoHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteGenerateVideoInput, PlaytestSpriteGenerateVideoOutput] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in PlaytestSpriteGenerateVideoInput) (*mcp.CallToolResult, PlaytestSpriteGenerateVideoOutput, error) {
-		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, scratchID, isScratch, err := resolveSpriteWorkRoot(svc, in.Workspace, in.ScratchSessionID)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateVideoOutput{}, err
 		}
@@ -562,7 +567,7 @@ func makePlaytestSpriteGenerateVideoHandler(svc *playtest.Service) mcp.ToolHandl
 		if refPath == "" {
 			return nil, PlaytestSpriteGenerateVideoOutput{}, fmt.Errorf("import or generate a Character Reference in Step 1 first")
 		}
-		safeRef, err := confineWorkspacePath(svc, ws, refPath)
+		safeRef, err := confineWorkRootPath(svc, ws, isScratch, refPath)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateVideoOutput{}, fmt.Errorf("refPath %q: %w", refPath, err)
 		}
@@ -580,7 +585,7 @@ func makePlaytestSpriteGenerateVideoHandler(svc *playtest.Service) mcp.ToolHandl
 		if anchorTarget == "" {
 			anchorTarget = hashedAnchorPosePath(rawDir, safeRef, styleCue, chromaKey)
 		} else {
-			safeAnchor, anchorErr := confineWorkspacePath(svc, ws, anchorTarget)
+			safeAnchor, anchorErr := confineWorkRootPath(svc, ws, isScratch, anchorTarget)
 			if anchorErr != nil {
 				return nil, PlaytestSpriteGenerateVideoOutput{}, fmt.Errorf("anchorPosePath %q: %w", anchorTarget, anchorErr)
 			}
@@ -622,24 +627,25 @@ func makePlaytestSpriteGenerateVideoHandler(svc *playtest.Service) mcp.ToolHandl
 
 		reportToolProgress(ctx, req, 3, 3, "Video reference ready")
 		return nil, PlaytestSpriteGenerateVideoOutput{
-			Action:         actionSlug,
-			AnchorPosePath: anchorPath,
-			VideoPath:      vidRep.OutPath,
-			VideoURL:       svc.SpriteImageURL(ws, vidRep.OutPath),
-			ChromaKey:      chromaKey,
-			BytesWritten:   vidRep.BytesWritten,
-			DurationSec:    vidRep.DurationSec,
+			Action:           actionSlug,
+			AnchorPosePath:   anchorPath,
+			VideoPath:        vidRep.OutPath,
+			VideoURL:         spriteAssetURL(svc, ws, scratchID, isScratch, vidRep.OutPath),
+			ChromaKey:        chromaKey,
+			BytesWritten:     vidRep.BytesWritten,
+			DurationSec:      vidRep.DurationSec,
+			ScratchSessionID: scratchID,
 		}, nil
 	}
 }
 
 func makePlaytestSpriteExtractActionHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteExtractActionInput, PlaytestSpriteGenerateActionOutput] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in PlaytestSpriteExtractActionInput) (*mcp.CallToolResult, PlaytestSpriteGenerateActionOutput, error) {
-		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, scratchID, isScratch, err := resolveSpriteWorkRoot(svc, in.Workspace, in.ScratchSessionID)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, err
 		}
-		safeVideo, err := confineWorkspacePath(svc, ws, in.VideoPath)
+		safeVideo, err := confineWorkRootPath(svc, ws, isScratch, in.VideoPath)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, fmt.Errorf("videoPath %q: %w", in.VideoPath, err)
 		}
@@ -702,25 +708,29 @@ func makePlaytestSpriteExtractActionHandler(svc *playtest.Service) mcp.ToolHandl
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, err
 		}
+		if isScratch {
+			loaded.ImageURL = svc.SpriteScratchImageURL(scratchID, loaded.PngPath)
+		}
 
 		return nil, PlaytestSpriteGenerateActionOutput{
-			Action:         actionSlug,
-			Pipeline:       "omni",
-			VideoPath:      safeVideo,
-			SampledIndices: indices,
-			ChromaPngPath:  chromaPath,
-			ChromaImageURL: svc.SpriteImageURL(ws, chromaPath),
-			ChromaKey:      chromaKey,
-			Cols:           cols,
-			Rows:           rows,
-			Sprite:         loaded,
+			Action:           actionSlug,
+			Pipeline:         "omni",
+			VideoPath:        safeVideo,
+			SampledIndices:   indices,
+			ChromaPngPath:    chromaPath,
+			ChromaImageURL:   spriteAssetURL(svc, ws, scratchID, isScratch, chromaPath),
+			ChromaKey:        chromaKey,
+			Cols:             cols,
+			Rows:             rows,
+			Sprite:           loaded,
+			ScratchSessionID: scratchID,
 		}, nil
 	}
 }
 
 func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteExportInput, PlaytestSpriteExportOutput] {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestSpriteExportInput) (*mcp.CallToolResult, PlaytestSpriteExportOutput, error) {
-		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, scratchID, isScratch, err := resolveSpriteWorkRoot(svc, in.Workspace, in.ScratchSessionID)
 		if err != nil {
 			return nil, PlaytestSpriteExportOutput{}, err
 		}
@@ -728,11 +738,11 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 		if pngPath == "" {
 			return nil, PlaytestSpriteExportOutput{}, fmt.Errorf("generate a Master Sprite Sheet (Step 3) before exporting")
 		}
-		safePngPath, err := confineWorkspacePath(svc, ws, pngPath)
+		safePngPath, err := confineWorkRootPath(svc, ws, isScratch, pngPath)
 		if err != nil {
 			return nil, PlaytestSpriteExportOutput{}, fmt.Errorf("spritePngPath %q: %w", pngPath, err)
 		}
-		sheet, err := svc.LoadSpriteSheet(ws, safePngPath)
+		sheet, err := loadSpriteSheetForWorkRoot(svc, ws, scratchID, isScratch, safePngPath)
 		if err != nil {
 			return nil, PlaytestSpriteExportOutput{}, err
 		}
@@ -771,12 +781,13 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 				return nil, PlaytestSpriteExportOutput{}, statErr
 			}
 			out := PlaytestSpriteExportOutput{
-				Format:       "png-json",
-				FilePath:     destPng,
-				Filename:     filepath.Base(destPng),
-				MimeType:     "image/png",
-				DownloadURL:  svc.SpriteImageURL(ws, destPng),
-				BytesWritten: int(info.Size()),
+				Format:           "png-json",
+				FilePath:         destPng,
+				Filename:         filepath.Base(destPng),
+				MimeType:         "image/png",
+				DownloadURL:      spriteAssetURL(svc, ws, scratchID, isScratch, destPng),
+				BytesWritten:     int(info.Size()),
+				ScratchSessionID: scratchID,
 			}
 			if sheet.HasJson && destJson != "" {
 				out.JsonPath = destJson
@@ -812,12 +823,13 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 					return nil, PlaytestSpriteExportOutput{}, err
 				}
 				return nil, PlaytestSpriteExportOutput{
-					Format:       "aseprite",
-					FilePath:     outPath,
-					Filename:     filepath.Base(outPath),
-					MimeType:     "application/octet-stream",
-					DownloadURL:  svc.SpriteImageURL(ws, outPath),
-					BytesWritten: int(info.Size()),
+					Format:           "aseprite",
+					FilePath:         outPath,
+					Filename:         filepath.Base(outPath),
+					MimeType:         "application/octet-stream",
+					DownloadURL:      spriteAssetURL(svc, ws, scratchID, isScratch, outPath),
+					BytesWritten:     int(info.Size()),
+					ScratchSessionID: scratchID,
 				}, nil
 			}
 
@@ -844,12 +856,13 @@ func makePlaytestSpriteExportHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 				return nil, PlaytestSpriteExportOutput{}, err
 			}
 			return nil, PlaytestSpriteExportOutput{
-				Format:       "gif",
-				FilePath:     outPath,
-				Filename:     filepath.Base(outPath),
-				MimeType:     "image/gif",
-				DownloadURL:  svc.SpriteImageURL(ws, outPath),
-				BytesWritten: int(info.Size()),
+				Format:           "gif",
+				FilePath:         outPath,
+				Filename:         filepath.Base(outPath),
+				MimeType:         "image/gif",
+				DownloadURL:      spriteAssetURL(svc, ws, scratchID, isScratch, outPath),
+				BytesWritten:     int(info.Size()),
+				ScratchSessionID: scratchID,
 			}, nil
 
 		default:

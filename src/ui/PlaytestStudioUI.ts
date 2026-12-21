@@ -16,22 +16,34 @@
 
 import {
   AuthSetupController,
-  createConfigureAISupportView,
-  type ConfigureAISupportViewHandle,
+  createConfigureAISupportDialog,
+  ensureAIAuth,
+  type ConfigureAISupportDialogHandle,
 } from '@danicat/mcp-app-kit-ui/auth-setup';
 import {
-  createConnectWorkspaceView,
+  createWorkspaceBindControl,
+  DEFAULT_BIND_REJECT_REASON,
   type BindWaitBurstResult,
-  type ConnectWorkspaceViewHandle,
+  type WorkspaceBindControlHandle,
 } from '@danicat/mcp-app-kit-ui/bind';
 import {
+  resolveEffectiveSettings,
+  type SettingsScope,
+  type TwoTierSettingsSnapshot,
+} from '@danicat/mcp-app-kit-ui/settings';
+import {
+  DEFAULT_GAME_STUDIO_PREFERENCES,
   getWorkspacePath,
+  isWorkspaceBound,
+  setWorkspaceBound,
   setWorkspacePath,
   setWorkspaceGitMeta,
   setCaptureUploadConfig,
   clearCaptureUploadConfig,
   clearAttachedChatContext,
+  buildDemoRunnerUrl,
   buildWasm,
+  inspectWorkspace,
   sendBugToChat,
   attachBugToChat,
   downloadCaptureFile,
@@ -41,13 +53,16 @@ import {
   formatSpriteContextMessage,
   sendSpriteContextToChat,
   awaitWorkspaceBind,
-  savePreferences,
+  fetchTwoTierSettings,
+  normalizeTwoTierSettingsResponse,
+  saveTwoTierSettings,
   appGetSettings,
   appConfigureEnterpriseAuth,
   appRefreshAuth,
   toAuthStatusSnapshot,
   type AppSettingsOutput,
   type BuildWasmFailure,
+  type GameStudioPreferences,
   type GitWorkspaceMeta,
   type OpenPlaytestPayload,
   type PlaytestAwaitBindPayload,
@@ -498,102 +513,10 @@ class FloatingTooltipController {
   }
 }
 
-export type ConnectWorkspaceTriggerOutcome =
-  | 'triggered'
-  | 'already-in-flight'
-  | 'already-bound'
-  | 'unavailable';
-
-/**
- * Single Connect Workspace bind trigger shared by Zone 1 header pill, Zone 3 card, and Play.
- * Delegates exclusively to the mounted kit `ConnectWorkspaceViewHandle` so concurrent clicks
- * never send duplicate `[Game Studio · Connect Workspace]` messages or overlapping RPCs.
- */
-export function triggerConnectWorkspaceView<T>(
-  view: ConnectWorkspaceViewHandle<T> | null,
-  canSendMessage: boolean
-): ConnectWorkspaceTriggerOutcome {
-  if (!canSendMessage || !view) {
-    return 'unavailable';
-  }
-  const state = view.getState();
-  if (state === 'connecting') {
-    return 'already-in-flight';
-  }
-  if (state === 'bound') {
-    return 'already-bound';
-  }
-  const btn = view.element.querySelector<HTMLButtonElement>('.kit-connect-actions button');
-  if (!btn || btn.disabled) {
-    return 'already-in-flight';
-  }
-  btn.click();
-  return 'triggered';
-}
-
-/**
- * Synchronizes the hard first-launch AI gate against authoritative auth status.
- * Opens or re-locks the gate with `allowDismiss: false` whenever `configured` is false,
- * including when the gate is already open with a stale `allowDismiss: true`.
- */
-export function syncAuthGateController(
-  controller: AuthSetupController,
-  settings: AppSettingsOutput | null,
-  canCallServerTools: boolean
-): void {
-  if (!canCallServerTools || !settings) {
-    return;
-  }
-  const snap = toAuthStatusSnapshot(settings);
-  const ctrlSnap = controller.getSnapshot();
-  if (!snap.configured && (!ctrlSnap.authSetupOpen || ctrlSnap.allowDismiss)) {
-    controller.open({
-      allowDismiss: false,
-      tab: ctrlSnap.authSetupOpen
-        ? ctrlSnap.activeTab
-        : snap.backend === 'gemini_api'
-          ? 'api_key'
-          : 'enterprise',
-    });
-  }
-}
-
-/**
- * Opens Configure AI support from Settings after checking fresh server auth status
- * so an externally deleted `.env` immediately locks `allowDismiss: false` (failing closed on error).
- */
-export async function openAuthSetupWithFreshStatus(params: {
-  controller: AuthSetupController;
-  cachedSettings: AppSettingsOutput | null;
-  canCallServerTools: boolean;
-  fetchSettings: () => Promise<AppSettingsOutput>;
-  onSettingsLoaded?: (settings: AppSettingsOutput) => void;
-}): Promise<void> {
-  let settings = params.cachedSettings;
-  let allowDismiss = Boolean(toAuthStatusSnapshot(settings).configured);
-
-  if (params.canCallServerTools) {
-    try {
-      const fresh = await params.fetchSettings();
-      settings = fresh;
-      params.onSettingsLoaded?.(fresh);
-      allowDismiss = Boolean(toAuthStatusSnapshot(fresh).configured);
-    } catch {
-      // Fail closed when live auth status cannot be verified.
-      allowDismiss = false;
-    }
-  }
-
-  const snap = toAuthStatusSnapshot(settings);
-  params.controller.receiveStatusUpdate(snap);
-  params.controller.open({
-    allowDismiss,
-    tab: snap.backend === 'gemini_api' ? 'api_key' : 'enterprise',
-  });
-}
-
 export class PlaytestStudioUI {
+  private appRootEl: HTMLElement;
   private headerEl: HTMLElement;
+  private bindErrorHostEl!: HTMLElement;
   private annotationBarEl: HTMLElement;
   private viewportEl: HTMLElement;
   private bugBarEl: HTMLElement;
@@ -606,6 +529,8 @@ export class PlaytestStudioUI {
   private activePkg = '.';
   private discoveredPackages: string[] = ['.'];
   private activeGitMeta: GitWorkspaceMeta | null = null;
+  private previewWorkspacePath = '';
+  private isDemoRunning = false;
   private workspaceSpriteProjects: SpriteProjectListItem[] = [];
   private checkoutDrawerOpen = false;
   private isOpeningAuthSetup = false;
@@ -619,12 +544,11 @@ export class PlaytestStudioUI {
   private lastBuildFailure: BuildWasmFailure | null = null;
   private hostCaps: PlaytestHostCapabilities = getHostCapabilities();
   private appSettings: AppSettingsOutput | null = null;
-  private goToolchain = 'Checking...';
-  private wasmReady = false;
-  private authSetupHostEl: HTMLElement;
+  private settingsSnapshot: TwoTierSettingsSnapshot<GameStudioPreferences> =
+    resolveEffectiveSettings(DEFAULT_GAME_STUDIO_PREFERENCES, {}, {}, { workspaceBound: false });
   private authSetupController!: AuthSetupController;
-  private authSetupViewHandle!: ConfigureAISupportViewHandle;
-  private connectWorkspaceView: ConnectWorkspaceViewHandle<PlaytestAwaitBindPayload> | null = null;
+  private authSetupDialog!: ConfigureAISupportDialogHandle;
+  private bindControl!: WorkspaceBindControlHandle<PlaytestAwaitBindPayload>;
   private studioMode: 'playtest' | 'sprites' = 'playtest';
   private lastPlaytestPanel: 'ready' | 'building' | 'game' | 'error' = 'ready';
   private spriteEditor!: SpriteEditorView;
@@ -649,23 +573,25 @@ export class PlaytestStudioUI {
   private logsDrawerEl!: HTMLElement;
 
   constructor(containers: {
+    appRootEl: HTMLElement;
     headerEl: HTMLElement;
     annotationBarEl: HTMLElement;
     viewportEl: HTMLElement;
     bugBarEl: HTMLElement;
-    authSetupHostEl: HTMLElement;
   }) {
+    this.appRootEl = containers.appRootEl;
     this.headerEl = containers.headerEl;
     this.annotationBarEl = containers.annotationBarEl;
     this.viewportEl = containers.viewportEl;
     this.bugBarEl = containers.bugBarEl;
-    this.authSetupHostEl = containers.authSetupHostEl;
     this.tooltipCtrl = new FloatingTooltipController();
 
+    // Shadow-DOM Lazy App AI auth dialog: starts closed, always dismissible back to non-AI mode
     this.authSetupController = new AuthSetupController({
       status: toAuthStatusSnapshot(null),
       open: false,
-      allowDismiss: false,
+      allowDismiss: true,
+      mandatory: false,
       bridge: {
         configureEnterpriseAuth: async ({ project, location }) => {
           const updated = await appConfigureEnterpriseAuth({ project, location });
@@ -686,22 +612,17 @@ export class PlaytestStudioUI {
           };
         },
       },
-      onStateChange: () => {
-        this.syncAuthHostVisibility();
-      },
     });
-    this.authSetupViewHandle = createConfigureAISupportView({
+    this.authSetupDialog = createConfigureAISupportDialog({
       controller: this.authSetupController,
+      mountParent: document.body,
       copyText: copyTextWithFallback,
     });
-    this.authSetupHostEl.innerHTML = '';
-    this.authSetupHostEl.appendChild(this.authSetupViewHandle.element);
-    this.syncAuthHostVisibility();
 
     this.renderHeader();
+    this.mountWorkspaceBindControl();
     this.renderAnnotationBar();
     this.renderViewport();
-    this.mountConnectWorkspaceView();
     this.renderAgentDock();
 
     const spritesToolbarEl = this.annotationBarEl.querySelector(
@@ -710,6 +631,7 @@ export class PlaytestStudioUI {
     this.spriteEditor = new SpriteEditorView(this.spriteEditorStageEl, {
       toolbarEl: spritesToolbarEl,
       onStateChange: () => this.syncDockUI(),
+      ensureAppAIAuth: (reason) => this.ensureAppAIAuth(reason),
     });
 
     const baseCanvas = this.viewportEl.querySelector(
@@ -763,11 +685,8 @@ export class PlaytestStudioUI {
 
   public setHostCapabilities(caps: PlaytestHostCapabilities): void {
     this.hostCaps = caps;
-    this.connectWorkspaceView?.setCanSendMessage(caps.canMessage);
+    this.bindControl?.setCanSendMessage(caps.canMessage);
     this.updateChatCapabilitiesUI();
-    if (caps.canCallServerTools && this.appSettings) {
-      this.syncAuthGateUI();
-    }
   }
 
   private hasSpriteContext(): boolean {
@@ -971,12 +890,14 @@ export class PlaytestStudioUI {
   ): void {
     const prevWS = getWorkspacePath().trim();
     const nextWS = (info?.workspace || '').trim();
-    const workspaceChanged = nextWS !== prevWS;
+    const workspaceChanged = nextWS !== prevWS || (Boolean(nextWS) && !isWorkspaceBound());
 
     if (nextWS) {
-      this.cancelPendingBind();
-    } else if (this.connectWorkspaceView?.getState() === 'bound') {
-      this.mountConnectWorkspaceView();
+      this.previewWorkspacePath = '';
+      this.isDemoRunning = false;
+    } else if (isWorkspaceBound()) {
+      setWorkspaceBound(false);
+      this.bindControl?.setState({ bound: false });
     }
 
     if (workspaceChanged || forceReset) {
@@ -998,7 +919,6 @@ export class PlaytestStudioUI {
         pauseBtn.innerHTML = ICONS.pause;
         pauseBtn.setAttribute('aria-pressed', 'false');
       }
-      this.syncPlaytestActionButtonsUI();
       if (this.studioMode === 'playtest') {
         this.annotationStageEl.classList.add('hidden');
         this.dvrDockEl.classList.add('hidden');
@@ -1028,13 +948,19 @@ export class PlaytestStudioUI {
     if (nextWS !== prevWS) {
       setWorkspacePath(nextWS);
     }
-
-    if (nextWS && this.connectWorkspaceView && this.connectWorkspaceView.getState() !== 'bound') {
-      this.connectWorkspaceView.notifyExternalBound({
+    if (nextWS) {
+      setWorkspaceBound(true);
+      const repoName =
+        this.activeGitMeta?.repoName || nextWS.split('/').filter(Boolean).pop() || nextWS;
+      this.bindControl?.setState({
         bound: true,
         workspace: nextWS,
-        pkg: info?.pkg,
+        repoName,
+        branch: this.activeGitMeta?.branch,
+        isLinkedWorktree: Boolean(this.activeGitMeta?.isWorktree),
       });
+    } else {
+      setWorkspaceBound(false);
     }
 
     if (workspaceChanged || forceReset) {
@@ -1047,9 +973,19 @@ export class PlaytestStudioUI {
     this.syncContextualStripUI();
     this.renderCheckoutDrawer();
     this.syncDockUI();
+
+    if (nextWS && this.hostCaps.canCallServerTools) {
+      void this.syncTwoTierSettings();
+    }
   }
 
   public applyOpenPlaytestPayload(payload: OpenPlaytestPayload): void {
+    const bindErr = (payload.bindError ?? payload.bind_error ?? '').trim();
+    if (bindErr) {
+      this.bindControl?.notifyExternalBindFailed(bindErr);
+      return;
+    }
+
     if (typeof payload.runnerOrigin === 'string' && payload.runnerOrigin.trim()) {
       this.runner.setTrustedRunnerOrigin(payload.runnerOrigin);
     }
@@ -1062,8 +998,22 @@ export class PlaytestStudioUI {
     if (payload.theme) {
       setThemePreference(normalizeThemePreference(payload.theme));
     }
+    if (payload.twoTierSettings) {
+      this.applyTwoTierSettingsSnapshot(
+        normalizeTwoTierSettingsResponse(payload.twoTierSettings, Boolean(payload.workspace?.trim()))
+      );
+    }
 
     const ws = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
+    if (ws && this.bindControl?.isBinding()) {
+      this.bindControl.notifyExternalBound({
+        bound: true,
+        ...payload,
+        workspace: ws,
+      });
+      return;
+    }
+
     const info: WorkspaceInfo | null = ws
       ? {
           workspace: ws,
@@ -1079,7 +1029,7 @@ export class PlaytestStudioUI {
 
     this.applyWorkspaceBinding(info, payload.workspaceSpriteProjects, false);
 
-    if (payload.autoBuild && getWorkspacePath().trim() && !this.isBuilding) {
+    if (payload.autoBuild && isWorkspaceBound() && !this.isBuilding) {
       void this.handleBuildAndRun();
     }
   }
@@ -1090,12 +1040,6 @@ export class PlaytestStudioUI {
     }
     if (typeof state.runnerOrigin === 'string' && state.runnerOrigin.trim()) {
       this.runner.setTrustedRunnerOrigin(state.runnerOrigin);
-    }
-    if (typeof state.goToolchain === 'string' && state.goToolchain.trim()) {
-      this.goToolchain = state.goToolchain.trim();
-    }
-    if (typeof state.wasmReady === 'boolean') {
-      this.wasmReady = state.wasmReady;
     }
     if (state.settings) {
       this.applyAppSettings(state.settings);
@@ -1109,9 +1053,17 @@ export class PlaytestStudioUI {
     if (state.theme) {
       setThemePreference(normalizeThemePreference(state.theme));
     }
+    if (state.twoTierSettings) {
+      this.applyTwoTierSettingsSnapshot(
+        normalizeTwoTierSettingsResponse(
+          state.twoTierSettings,
+          isWorkspaceBound() || Boolean(state.workspace?.trim())
+        )
+      );
+    }
 
     const incomingWS = typeof state.workspace === 'string' ? state.workspace.trim() : '';
-    if (!getWorkspacePath().trim() && incomingWS) {
+    if (!isWorkspaceBound() && incomingWS) {
       this.applyWorkspaceBinding(
         {
           workspace: incomingWS,
@@ -1128,7 +1080,7 @@ export class PlaytestStudioUI {
       );
       return;
     }
-    if (incomingWS && incomingWS === getWorkspacePath().trim()) {
+    if (incomingWS && isWorkspaceBound() && incomingWS === getWorkspacePath().trim()) {
       if (state.git !== undefined) {
         this.activeGitMeta = state.git ?? null;
         setWorkspaceGitMeta(this.activeGitMeta);
@@ -1144,6 +1096,38 @@ export class PlaytestStudioUI {
     this.updateHeaderInputsUI();
     this.syncContextualStripUI();
     this.renderCheckoutDrawer();
+  }
+
+  public async syncTwoTierSettings(): Promise<void> {
+    if (!this.hostCaps.canCallServerTools) return;
+    try {
+      const snap = await fetchTwoTierSettings(isWorkspaceBound() ? getWorkspacePath() : undefined);
+      this.applyTwoTierSettingsSnapshot(snap);
+    } catch {
+      // Non-fatal: retain current effective defaults if server does not have persisted settings yet
+    }
+  }
+
+  private applyTwoTierSettingsSnapshot(
+    snapshot: TwoTierSettingsSnapshot<GameStudioPreferences>
+  ): void {
+    this.settingsSnapshot = snapshot;
+    const eff = snapshot.effective;
+    if (typeof eff.muted === 'boolean') {
+      this.applyMutedState(eff.muted);
+    }
+    if (typeof eff.dvrDurationSec === 'number' && eff.dvrDurationSec > 0) {
+      this.setDvrDurationSec(eff.dvrDurationSec, false);
+    }
+    if (eff.theme) {
+      setThemePreference(normalizeThemePreference(eff.theme));
+    }
+    const nextDefaultPkg = typeof eff.defaultPkg === 'string' ? eff.defaultPkg.trim() : '';
+    if (nextDefaultPkg && nextDefaultPkg !== this.activePkg) {
+      this.activePkg = nextDefaultPkg;
+      this.updateHeaderInputsUI();
+      this.renderCheckoutDrawer();
+    }
   }
 
   private applyMutedState(muted: boolean): void {
@@ -1176,10 +1160,12 @@ export class PlaytestStudioUI {
 
   public teardown(): void {
     this.cancelPendingBind();
-    this.connectWorkspaceView?.destroy();
-    this.connectWorkspaceView = null;
+    this.bindControl?.destroy();
+    this.bindErrorHostEl?.remove();
+    this.authSetupDialog?.destroy();
     this.isBuilding = false;
     this.isDockBusy = false;
+    this.isDemoRunning = false;
     this.pauseSyncPromise = null;
     this.h264Scrubber.cancel();
     this.spriteEditor.destroy();
@@ -1187,25 +1173,30 @@ export class PlaytestStudioUI {
     clearCaptureUploadConfig();
   }
 
+  private getEffectivePlaytestWorkspace(): string {
+    return (isWorkspaceBound() ? getWorkspacePath() : this.previewWorkspacePath).trim();
+  }
+
   /**
-   * Compact Zone 1 target label: bare project directory name (or relative package when distinct).
+   * Compact Zone 1 package label for bound or previewed projects.
    */
   private formatProjectBadgeLabel(workspacePath: string, pkg: string): string {
     const trimmed = (workspacePath || '').trim().replace(/\/+$/, '');
     if (!trimmed) {
-      return 'Connect Workspace';
+      return '';
+    }
+    const cleanPkg = (pkg || '.').trim() || '.';
+    if (cleanPkg !== '.') {
+      return cleanPkg.replace(/^\.\//, '');
     }
     const parts = trimmed.split('/').filter(Boolean);
-    const baseName = parts[parts.length - 1] || trimmed;
-    const cleanPkg = (pkg || '.').trim() || '.';
-    return cleanPkg === '.' ? baseName : cleanPkg.replace(/^\.\//, '');
+    return parts[parts.length - 1] || trimmed;
   }
 
   private toggleCheckoutDrawer(): void {
     this.tooltipCtrl.hide();
-    const ws = getWorkspacePath().trim();
+    const ws = this.getEffectivePlaytestWorkspace();
     if (!ws) {
-      this.triggerConnectWorkspace();
       return;
     }
     this.checkoutDrawerOpen = !this.checkoutDrawerOpen;
@@ -1216,7 +1207,7 @@ export class PlaytestStudioUI {
     const drawerEl = this.viewportEl.querySelector('#workspace-checkout-drawer') as HTMLElement | null;
     const projectPillEl = this.headerEl.querySelector('#playtest-project-label') as HTMLElement | null;
     if (!drawerEl) return;
-    const ws = getWorkspacePath().trim();
+    const ws = this.getEffectivePlaytestWorkspace();
     if (!ws || !this.checkoutDrawerOpen) {
       drawerEl.classList.add('hidden');
       drawerEl.innerHTML = '';
@@ -1305,116 +1296,131 @@ export class PlaytestStudioUI {
       return { status: 'error', message: 'MCP server tool calls are unavailable in this host.' };
     }
     const res = await awaitWorkspaceBind(params.bind_token, params.timeout_ms, signal);
+    if (res?.rejected) {
+      return {
+        status: 'rejected',
+        reason: (res.reason || '').trim() || DEFAULT_BIND_REJECT_REASON,
+      };
+    }
     if (res?.bound && typeof res.workspace === 'string' && res.workspace.trim()) {
       return { status: 'bound', payload: res };
     }
     return { status: 'pending' };
   };
 
-  private mountConnectWorkspaceView(): void {
-    const unboundPanel = this.viewportEl.querySelector('#ready-unbound-panel') as HTMLElement | null;
-    if (!unboundPanel) return;
+  private mountWorkspaceBindControl(): void {
+    const existingErrHost = document.getElementById('bind-error-banner-host');
+    if (existingErrHost) {
+      existingErrHost.remove();
+    }
+    this.bindErrorHostEl = document.createElement('div');
+    this.bindErrorHostEl.id = 'bind-error-banner-host';
+    this.bindErrorHostEl.className = 'bind-error-banner-host';
+    this.bindErrorHostEl.hidden = true;
+    this.headerEl.insertAdjacentElement('afterend', this.bindErrorHostEl);
 
-    this.connectWorkspaceView?.destroy();
-    unboundPanel.innerHTML = '';
-
-    this.connectWorkspaceView = createConnectWorkspaceView<PlaytestAwaitBindPayload>({
+    const bindSlot = this.headerEl.querySelector('#zone1-bind-slot') as HTMLElement | null;
+    this.bindControl = createWorkspaceBindControl<PlaytestAwaitBindPayload>({
       appName: 'Game Studio',
       entrypointTool: 'open_playtest',
+      unboundMode: 'readonly-preview',
       canSendMessage: this.hostCaps.canMessage,
+      lockTarget: this.appRootEl,
+      overlayParent: document.body,
+      errorContainer: this.bindErrorHostEl,
       sendMessage: async (text) => {
         await sendPlaytestMessage(text);
-        StudioNotifier.info('Waiting for chat agent to bind workspace...', 2600);
+        StudioNotifier.info('Waiting for Host AI to bind workspace...', 2600);
       },
       callWaitTool: this.callBindWaitTool,
       burstMs: 15_000,
       maxWaitMs: 45_000,
       onBound: (payload) => {
         const incomingWS = typeof payload?.workspace === 'string' ? payload.workspace.trim() : '';
-        if (!incomingWS || incomingWS === getWorkspacePath().trim()) {
+        if (!incomingWS) {
+          return;
+        }
+        if (isWorkspaceBound() && incomingWS === getWorkspacePath().trim()) {
           return;
         }
         this.applyOpenPlaytestPayload(payload);
         StudioNotifier.success(
-          `Connected ${this.formatProjectBadgeLabel(incomingWS, payload.pkg || '.')}.`,
+          `Bound workspace ${this.formatProjectBadgeLabel(incomingWS, payload.pkg || '.')}.`,
           2400
         );
       },
     });
-
-    unboundPanel.appendChild(this.connectWorkspaceView.element);
-  }
-
-  private cancelPendingBind(): void {
-    this.connectWorkspaceView?.cancel();
-  }
-
-  private triggerConnectWorkspace(): void {
-    const outcome = triggerConnectWorkspaceView(this.connectWorkspaceView, this.hostCaps.canMessage);
-    if (outcome === 'unavailable') {
-      StudioNotifier.info(
-        'Ask the agent in chat to open your project in Game Studio.',
-        2800
-      );
+    if (bindSlot) {
+      bindSlot.innerHTML = '';
+      bindSlot.appendChild(this.bindControl.element);
     }
   }
 
-  private syncAuthHostVisibility(): void {
-    const isOpen = this.authSetupController.getSnapshot().authSetupOpen;
-    this.authSetupHostEl.classList.toggle('hidden', !isOpen);
+  private cancelPendingBind(): void {
+    this.bindControl?.cancelBind();
   }
 
   public applyAppSettings(settings: AppSettingsOutput): void {
     this.appSettings = settings;
     this.authSetupController.receiveStatusUpdate(toAuthStatusSnapshot(settings));
-    this.syncAuthGateUI();
   }
 
-  private syncAuthGateUI(): void {
-    syncAuthGateController(
-      this.authSetupController,
-      this.appSettings,
+  private async ensureAppAIAuth(reason: string): Promise<boolean> {
+    if (
+      !this.authSetupController.getSnapshot().status.configured &&
       this.hostCaps.canCallServerTools
-    );
+    ) {
+      try {
+        const fresh = await appGetSettings();
+        this.applyAppSettings(fresh);
+      } catch {
+        // Proceed to modal so the user can configure or inspect App AI credentials
+      }
+    }
+    const verified = await ensureAIAuth(this.authSetupDialog, { reason });
+    return Boolean(verified?.configured);
   }
 
-  private async openAuthSetupFromSettings(): Promise<void> {
+  private async openAppAIAuthFromSettings(): Promise<void> {
     if (this.isOpeningAuthSetup) {
       return;
     }
     this.isOpeningAuthSetup = true;
     try {
-      await openAuthSetupWithFreshStatus({
-        controller: this.authSetupController,
-        cachedSettings: this.appSettings,
-        canCallServerTools: this.hostCaps.canCallServerTools,
-        fetchSettings: appGetSettings,
-        onSettingsLoaded: (fresh) => {
-          this.appSettings = fresh;
-        },
+      if (this.hostCaps.canCallServerTools) {
+        try {
+          const fresh = await appGetSettings();
+          this.applyAppSettings(fresh);
+        } catch {
+          // Keep cached status and open Configure AI support cleanly
+        }
+      }
+      const snap = toAuthStatusSnapshot(this.appSettings);
+      void this.authSetupDialog.openConfigureAISupport({
+        tab: snap.backend === 'gemini_api' ? 'api_key' : 'enterprise',
       });
     } finally {
       this.isOpeningAuthSetup = false;
     }
   }
 
-  private openSettings(initialTab: 'general' | 'ai' | 'compiler' = 'general'): void {
-    if (this.authSetupController.getSnapshot().authSetupOpen) {
+  private openSettings(): void {
+    if (this.authSetupDialog.isOpen()) {
       return;
     }
     this.tooltipCtrl.hide();
+    const ws = isWorkspaceBound() ? getWorkspacePath().trim() : '';
+    const workspaceLabel = ws
+      ? this.activeGitMeta?.repoName || ws.split('/').filter(Boolean).pop() || ws
+      : undefined;
+
     openStudioSettingsDialog({
-      workspace: getWorkspacePath(),
-      pkg: this.activePkg,
+      workspaceBound: isWorkspaceBound(),
+      workspaceLabel,
       packages: this.discoveredPackages,
-      dvrDurationSec: this.dvrDurationSec,
-      muted: this.runner.isMuted(),
-      theme: getThemePreference(),
+      settingsSnapshot: this.settingsSnapshot,
       appSettings: this.appSettings,
-      goToolchain: this.goToolchain,
-      wasmReady: this.wasmReady,
-      initialTab,
-      refreshSettings: async () => {
+      refreshAppSettings: async () => {
         if (!this.hostCaps.canCallServerTools) {
           return this.appSettings ?? undefined;
         }
@@ -1422,36 +1428,53 @@ export class PlaytestStudioUI {
         this.applyAppSettings(fresh);
         return fresh;
       },
-      onPkgChange: async (nextPkg: string) => {
-        this.activePkg = (nextPkg || '.').trim() || '.';
-        this.updateHeaderInputsUI();
-        this.renderCheckoutDrawer();
+      refreshPreferences: async () => {
+        if (!this.hostCaps.canCallServerTools) {
+          return this.settingsSnapshot;
+        }
+        const fresh = await fetchTwoTierSettings(ws || undefined);
+        this.applyTwoTierSettingsSnapshot(fresh);
+        return fresh;
       },
-      onDvrDurationChange: async (sec: number) => {
-        this.setDvrDurationSec(sec, false);
-        await savePreferences({ dvrDurationSec: this.dvrDurationSec });
-      },
-      onMutedChange: async (muted: boolean) => {
-        this.applyMutedState(muted);
-        await savePreferences({ muted });
-      },
-      onThemeChange: async (theme: StudioThemePreference) => {
-        setThemePreference(theme);
-        await savePreferences({ theme });
+      onSaveSetting: async (
+        scope: SettingsScope,
+        patch: Partial<Record<keyof GameStudioPreferences, unknown>>
+      ) => {
+        if (this.hostCaps.canCallServerTools) {
+          const updated = await saveTwoTierSettings({
+            scope,
+            workspace: ws || undefined,
+            patch,
+          });
+          this.applyTwoTierSettingsSnapshot(updated);
+          return updated;
+        }
+        const nextGlobal = { ...this.settingsSnapshot.global };
+        const nextWorkspace = { ...this.settingsSnapshot.workspace };
+        const target = scope === 'workspace' ? nextWorkspace : nextGlobal;
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === null || v === undefined) {
+            delete target[k as keyof GameStudioPreferences];
+          } else {
+            (target as Record<string, unknown>)[k] = v;
+          }
+        }
+        const localSnap = resolveEffectiveSettings(
+          DEFAULT_GAME_STUDIO_PREFERENCES,
+          nextGlobal,
+          nextWorkspace,
+          { workspaceBound: isWorkspaceBound() }
+        );
+        this.applyTwoTierSettingsSnapshot(localSnap);
+        return localSnap;
       },
       onOpenAuthSetup: () => {
-        void this.openAuthSetupFromSettings();
+        void this.openAppAIAuthFromSettings();
       },
     });
   }
 
   private renderHeader(): void {
-    const ws = getWorkspacePath();
-    const badgeLabel = this.formatProjectBadgeLabel(ws, this.activePkg);
-    const badgeTip = ws
-      ? `${ws} (${this.activePkg || '.'})`
-      : 'Connect this conversation workspace';
-
     this.headerEl.innerHTML = `
       <div class="zone-top-left">
         <button
@@ -1465,38 +1488,36 @@ export class PlaytestStudioUI {
           ${renderBrandLogoSvg(20, 'hdr')}
         </button>
 
+        <div id="zone1-bind-slot" class="zone1-bind-slot"></div>
+
         <button
           type="button"
           id="playtest-project-label"
-          class="project-pill"
+          class="project-pill hidden"
           aria-expanded="false"
-          data-tip="${this.escapeAttr(badgeTip)}"
+          data-tip="Packages and sprite projects"
           data-axis="bottom"
-          aria-label="Inspect bound checkout packages and sprite projects"
+          aria-label="Inspect project packages and sprite projects"
         >
-          <span id="playtest-project-text" class="project-pill-text">${this.escapeHtml(badgeLabel)}</span>
-          <span id="playtest-worktree-badge" class="project-wt-badge hidden"></span>
+          ${ICONS.packageBox}
+          <span id="playtest-project-text" class="project-pill-text">.</span>
         </button>
       </div>
 
       <div class="zone-top-right" role="toolbar" focusgroup="toolbar wrap" aria-label="Studio workspace and settings">
-        <div class="seg-control studio-mode-switch" role="tablist" aria-label="Studio workspace">
+        <div class="seg-control studio-mode-switch" role="group" aria-label="Studio workspace">
           <button
             type="button"
-            role="tab"
             id="btn-mode-playtest"
             class="seg-btn"
             data-studio-mode="playtest"
-            aria-selected="true"
             aria-pressed="true"
           >Playtest</button>
           <button
             type="button"
-            role="tab"
             id="btn-mode-sprites"
             class="seg-btn"
             data-studio-mode="sprites"
-            aria-selected="false"
             aria-pressed="false"
           >Sprites</button>
         </div>
@@ -1572,48 +1593,6 @@ export class PlaytestStudioUI {
                 aria-label="Mute Game Audio"
               >
                 ${ICONS.volume}
-              </button>
-            </div>
-
-            <div class="palette-group" role="toolbar" focusgroup="toolbar wrap" aria-label="Capture and annotate">
-              <button
-                type="button"
-                id="btn-quick-screenshot"
-                class="icon-btn"
-                disabled
-                aria-pressed="false"
-                data-tip="Capture Frame"
-                data-axis="bottom"
-                aria-label="Capture Frame"
-              >
-                ${ICONS.camera}
-              </button>
-
-              <button
-                type="button"
-                id="btn-quick-clip"
-                class="icon-btn"
-                disabled
-                aria-pressed="false"
-                data-tip="Trim Replay Clip"
-                data-axis="bottom"
-                aria-label="Trim Replay Clip"
-              >
-                ${ICONS.record}
-              </button>
-
-              <button
-                type="button"
-                id="btn-annotate-toggle"
-                class="icon-btn"
-                disabled
-                aria-pressed="false"
-                data-tip="Annotate Frame"
-                data-kbd="F8"
-                data-axis="bottom"
-                aria-label="Annotate Frame (F8)"
-              >
-                ${ICONS.annotate}
               </button>
             </div>
           </div>
@@ -1752,72 +1731,71 @@ export class PlaytestStudioUI {
     `;
   }
 
-  private syncPlaytestActionButtonsUI(): void {
-    const isRunning = this.runner.isRunning();
-    const isPaused = isRunning && this.runner.isPaused();
-
-    const screenshotBtn = this.annotationBarEl.querySelector('#btn-quick-screenshot') as HTMLButtonElement | null;
-    const clipBtn = this.annotationBarEl.querySelector('#btn-quick-clip') as HTMLButtonElement | null;
-    const annotateBtn = this.annotationBarEl.querySelector('#btn-annotate-toggle') as HTMLButtonElement | null;
-
-    if (screenshotBtn) {
-      screenshotBtn.disabled = !isRunning;
-      screenshotBtn.setAttribute('aria-pressed', String(isPaused && this.captureMode === 'frame'));
-    }
-    if (clipBtn) {
-      clipBtn.disabled = !isRunning;
-      clipBtn.setAttribute('aria-pressed', String(isPaused && this.captureMode === 'clip'));
-    }
-    if (annotateBtn) {
-      annotateBtn.disabled = !isRunning;
-      annotateBtn.setAttribute('aria-pressed', String(isPaused));
-      const tip = isPaused ? 'Exit Annotation' : 'Annotate Frame';
-      annotateBtn.setAttribute('data-tip', tip);
-      annotateBtn.setAttribute('aria-label', `${tip} (F8)`);
-    }
-  }
-
   private syncContextualStripUI(): void {
     const playtestWrap = this.annotationBarEl.querySelector('#zone2-playtest-controls') as HTMLElement | null;
     const dvrCluster = this.annotationBarEl.querySelector('#playtest-dvr-cluster') as HTMLElement | null;
     const spritesBar = this.annotationBarEl.querySelector('#zone2-sprites-bar') as HTMLElement | null;
-    const hasWorkspace = Boolean(getWorkspacePath().trim());
+    const hasPlaytestTarget = Boolean(this.getEffectivePlaytestWorkspace()) || this.isDemoRunning || this.runner.isRunning();
 
     if (this.studioMode === 'sprites') {
       playtestWrap?.classList.add('hidden');
-      spritesBar?.classList.toggle('hidden', !hasWorkspace);
-      this.annotationBarEl.classList.toggle('hidden', !hasWorkspace);
+      spritesBar?.classList.remove('hidden');
+      this.annotationBarEl.classList.remove('hidden');
       return;
     }
 
     spritesBar?.classList.add('hidden');
-    playtestWrap?.classList.toggle('hidden', !hasWorkspace);
-    const showDvr = hasWorkspace && this.runner.isRunning() && this.runner.isPaused();
+    playtestWrap?.classList.toggle('hidden', !hasPlaytestTarget);
+    const showDvr = hasPlaytestTarget && this.runner.isRunning() && this.runner.isPaused();
     dvrCluster?.classList.toggle('hidden', !showDvr);
     this.dvrDockEl?.classList.toggle('hidden', !showDvr);
     this.viewportFrameEl?.classList.toggle('is-annotating', showDvr);
-    this.syncPlaytestActionButtonsUI();
-    this.annotationBarEl.classList.toggle('hidden', !hasWorkspace);
+    this.annotationBarEl.classList.toggle('hidden', !hasPlaytestTarget);
   }
 
   private renderViewport(): void {
-    const ws = getWorkspacePath();
+    const bound = isWorkspaceBound();
     const clipLengths = [10, 30, 60, 120];
     this.viewportEl.innerHTML = `
-      <!-- 0. Inline Single-Checkout Drawer (Zone 3, strictly scoped to bound checkout) -->
+      <!-- 0. Inline Single-Checkout Drawer (Zone 3, strictly scoped to active project) -->
       <div id="workspace-checkout-drawer" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Checkout packages and sprite projects"></div>
 
-      <!-- 1. Ready / Unbound State -->
+      <!-- 1. Ready / Read-Only Preview State -->
       <div id="viewport-ready-state" class="viewport-state-panel">
         <div class="ready-card">
           <div class="ready-header">
             <div class="ready-logo-chip">${renderBrandLogoSvg(24, 'ready')}</div>
-            <h2 class="ready-title">Playtest</h2>
+            <div>
+              <h2 class="ready-title">Playtest</h2>
+              <span id="ready-mode-badge" class="ready-preview-badge${bound ? ' hidden' : ''}">Read-Only Preview</span>
+            </div>
           </div>
 
-          <div id="ready-unbound-panel" class="ready-unbound-panel${ws ? ' hidden' : ''}"></div>
+          <div id="ready-unbound-panel" class="ready-unbound-panel${bound ? ' hidden' : ''}">
+            <p class="ready-subtitle">
+              Preview any local Go / Ebitengine game folder under your home directory, or try the built-in Playtest Demo. Use <strong>Bind to Workspace</strong> in the top bar to connect this conversation for saving and editing.
+            </p>
+            <div class="ready-preview-row">
+              <input
+                type="text"
+                id="input-preview-folder"
+                class="settings-text-input mono"
+                placeholder="~/projects/my-game"
+                aria-label="Local Go game folder path"
+                spellcheck="false"
+              />
+              <button type="button" id="btn-preview-local-game" class="btn btn-primary btn-sm">
+                ${ICONS.play}<span>Preview Game</span>
+              </button>
+            </div>
+            <div class="ready-actions">
+              <button type="button" id="btn-try-demo" class="btn btn-outline btn-sm">
+                ${ICONS.gamepad}<span>Try Demo</span>
+              </button>
+            </div>
+          </div>
 
-          <div id="ready-bound-panel" class="ready-bound-panel${ws ? '' : ' hidden'}">
+          <div id="ready-bound-panel" class="ready-bound-panel${bound ? '' : ' hidden'}">
             <div class="ready-bound-target">
               <span id="ready-bound-icon">${ICONS.folder}</span>
               <span id="ready-bound-name" class="mono"></span>
@@ -2184,31 +2162,23 @@ export class PlaytestStudioUI {
       void this.handleSendBuildErrorToChat();
     });
 
-    // Pause & Annotate toggle buttons (Zone 2)
+    // Read-Only Preview local folder + Try Demo buttons (Zone 3 Ready Card)
+    this.viewportEl.querySelector('#btn-preview-local-game')?.addEventListener('click', () => {
+      void this.handlePreviewLocalGame();
+    });
+    this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void this.handlePreviewLocalGame();
+      }
+    });
+    this.viewportEl.querySelector('#btn-try-demo')?.addEventListener('click', () => {
+      void this.handleLaunchDemo();
+    });
+
+    // Pause toggle button (Zone 2)
     this.annotationBarEl.querySelector('#btn-pause-toggle')?.addEventListener('click', () => {
       this.runner.togglePause();
-    });
-    this.annotationBarEl.querySelector('#btn-annotate-toggle')?.addEventListener('click', () => {
-      this.runner.togglePause();
-    });
-    this.annotationBarEl.querySelector('#btn-quick-screenshot')?.addEventListener('click', () => {
-      if (!this.runner.isRunning()) return;
-      this.captureMode = 'frame';
-      if (!this.runner.isPaused()) {
-        this.runner.setPaused(true);
-      }
-      this.syncDockUI();
-      this.syncPlaytestActionButtonsUI();
-      this.getComposerElement()?.focus();
-    });
-    this.annotationBarEl.querySelector('#btn-quick-clip')?.addEventListener('click', () => {
-      if (!this.runner.isRunning()) return;
-      this.captureMode = 'clip';
-      if (!this.runner.isPaused()) {
-        this.runner.setPaused(true);
-      }
-      this.syncDockUI();
-      this.syncPlaytestActionButtonsUI();
     });
 
     // Home button (return to Ready Card)
@@ -2229,9 +2199,19 @@ export class PlaytestStudioUI {
     this.annotationBarEl.querySelector('#btn-mute-toggle')?.addEventListener('click', () => {
       const muted = this.runner.toggleMuted();
       this.applyMutedState(muted);
-      void savePreferences({ muted }).catch((err) => {
-        console.warn('[PlaytestStudioUI] Failed to persist mute state:', err);
-      });
+      if (this.hostCaps.canCallServerTools) {
+        void saveTwoTierSettings({
+          scope: 'global',
+          workspace: isWorkspaceBound() ? getWorkspacePath() : undefined,
+          patch: { muted },
+        })
+          .then((snap) => {
+            this.settingsSnapshot = snap;
+          })
+          .catch((err) => {
+            console.warn('[PlaytestStudioUI] Failed to persist mute state:', err);
+          });
+      }
     });
 
     // Logs drawer toggle (Zone 2)
@@ -2358,7 +2338,6 @@ export class PlaytestStudioUI {
         if (Number.isFinite(sec)) {
           this.captureMode = 'clip';
           this.setDvrDurationSec(sec, true);
-          this.syncPlaytestActionButtonsUI();
         }
       });
     });
@@ -2376,12 +2355,10 @@ export class PlaytestStudioUI {
     this.bugBarEl.querySelector('#chip-frame')?.addEventListener('click', () => {
       this.captureMode = 'frame';
       this.syncDockUI();
-      this.syncPlaytestActionButtonsUI();
     });
     this.bugBarEl.querySelector('#chip-clip')?.addEventListener('click', () => {
       this.captureMode = 'clip';
       this.syncDockUI();
-      this.syncPlaytestActionButtonsUI();
     });
     this.bugBarEl.querySelector('#chip-logs')?.addEventListener('click', () => {
       this.includeLogs = !this.includeLogs;
@@ -2449,7 +2426,7 @@ export class PlaytestStudioUI {
       'keydown',
       (e: KeyboardEvent) => {
         if ((e.metaKey || e.ctrlKey) && e.key === ',') {
-          if (this.authSetupController.getSnapshot().authSetupOpen) {
+          if (this.authSetupDialog.isOpen()) {
             return;
           }
           e.preventDefault();
@@ -2615,22 +2592,103 @@ export class PlaytestStudioUI {
     }
   }
 
+  private async handlePreviewLocalGame(): Promise<void> {
+    if (this.isBuilding) return;
+    const inputEl = this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder');
+    const folderPath = (inputEl?.value || '').trim();
+    if (!folderPath) {
+      StudioNotifier.info('Enter a local Go / Ebitengine game folder path under your home directory.', 2400);
+      inputEl?.focus();
+      return;
+    }
+
+    try {
+      const inspected = await inspectWorkspace(folderPath);
+      const resolvedWS = (inspected.workspace || '').trim();
+      if (!resolvedWS) {
+        throw new Error(`Could not inspect "${folderPath}".`);
+      }
+      this.previewWorkspacePath = resolvedWS;
+      this.isDemoRunning = false;
+      this.discoveredPackages =
+        Array.isArray(inspected.packages) && inspected.packages.length > 0
+          ? [...inspected.packages]
+          : [(inspected.pkg || '.').trim() || '.'];
+      this.activePkg = (inspected.pkg || '.').trim() || '.';
+      this.activeGitMeta = inspected.git ?? null;
+      this.updateHeaderInputsUI();
+      this.syncContextualStripUI();
+      await this.handleBuildAndRun();
+    } catch (err: any) {
+      StudioNotifier.error('Could not preview local game', err?.message || String(err));
+    }
+  }
+
+  private async handleLaunchDemo(): Promise<void> {
+    if (this.isBuilding) return;
+    this.isBuilding = true;
+    this.lastBuildFailure = null;
+    this.setBuildButtonsLoading(true);
+    this.showBuildingStateView('demo', 'Starting Demo', 'Loading built-in Playtest calibration scene.');
+    this.syncDockUI();
+
+    try {
+      const { runnerUrl, runnerOrigin } = await buildDemoRunnerUrl(
+        this.dvrDurationSec,
+        this.runner.isMuted()
+      );
+      this.runner.setTrustedRunnerOrigin(runnerOrigin);
+      this.isDemoRunning = true;
+      this.showActiveGameStage();
+      if (this.focusPillEl) {
+        this.focusPillEl.className = 'focus-status-pill paused';
+        this.focusPillEl.innerHTML = `${ICONS.spinner}<span>Starting demo...</span>`;
+      }
+      this.h264Scrubber.cancel();
+      this.annotator.resetHistory();
+      await this.runner.launchBuild('demo', runnerUrl);
+
+      const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
+      if (pauseBtn) {
+        pauseBtn.disabled = false;
+      }
+      this.updateFocusPillUI(this.runner.isFocused());
+      StudioNotifier.success('Playtest Demo running (Read-Only Preview)');
+      this.runner.focus();
+    } catch (err: any) {
+      this.isDemoRunning = false;
+      if (!this.runner.isRunning()) {
+        this.showReadyStateView();
+      }
+      StudioNotifier.error('Failed to launch Playtest Demo', err?.message || String(err));
+    } finally {
+      this.isBuilding = false;
+      this.setBuildButtonsLoading(false);
+      this.syncContextualStripUI();
+      this.syncDockUI();
+    }
+  }
+
   public async handleBuildAndRun(): Promise<void> {
     if (this.isBuilding) {
       return;
     }
 
-    const workspace = getWorkspacePath().trim();
+    const workspace = this.getEffectivePlaytestWorkspace();
     if (!workspace) {
+      if (this.isDemoRunning) {
+        await this.handleLaunchDemo();
+        return;
+      }
       StudioNotifier.info(
-        'Connect this conversation\'s workspace first to compile and run Go WASM.',
+        'Enter a local Go game folder to preview, try the Demo, or click Bind to Workspace in the top bar.',
         2800
       );
-      this.triggerConnectWorkspace();
       return;
     }
 
     this.isBuilding = true;
+    this.isDemoRunning = false;
     this.lastBuildFailure = null;
     this.setBuildButtonsLoading(true);
     this.showBuildingStateView(this.activePkg || '.', 'Building', 'Compiling game package.');
@@ -2641,6 +2699,7 @@ export class PlaytestStudioUI {
       const result = await buildWasm({
         workspace,
         pkg: this.activePkg,
+        preview: !isWorkspaceBound(),
         onProgress: ({ progress, total }) => {
           if (typeof total === 'number' && total > 0 && progress > 0 && progress < total) {
             const pct = Math.min(99, Math.round((progress / total) * 100));
@@ -2679,7 +2738,6 @@ export class PlaytestStudioUI {
       if (pauseBtn) {
         pauseBtn.disabled = false;
       }
-      this.syncPlaytestActionButtonsUI();
       this.updateFocusPillUI(this.runner.isFocused());
 
       StudioNotifier.success(`Game running (${result.pkg})`);
@@ -2692,7 +2750,6 @@ export class PlaytestStudioUI {
     } finally {
       this.isBuilding = false;
       this.setBuildButtonsLoading(false);
-      this.syncPlaytestActionButtonsUI();
       this.syncDockUI();
     }
   }
@@ -2763,10 +2820,18 @@ export class PlaytestStudioUI {
     this.updateDvrScrubberUI();
     this.updateFocusPillUI(this.runner.isFocused());
 
-    if (persist) {
-      void savePreferences({ dvrDurationSec: clamped }).catch((err) => {
-        console.warn('[PlaytestStudioUI] Failed to persist DVR duration:', err);
-      });
+    if (persist && this.hostCaps.canCallServerTools) {
+      void saveTwoTierSettings({
+        scope: 'global',
+        workspace: isWorkspaceBound() ? getWorkspacePath() : undefined,
+        patch: { dvrDurationSec: clamped },
+      })
+        .then((snap) => {
+          this.settingsSnapshot = snap;
+        })
+        .catch((err) => {
+          console.warn('[PlaytestStudioUI] Failed to persist DVR duration:', err);
+        });
     }
   }
 
@@ -2910,7 +2975,6 @@ export class PlaytestStudioUI {
 
     this.headerEl.querySelectorAll<HTMLButtonElement>('[data-studio-mode]').forEach((btn) => {
       const selected = btn.dataset.studioMode === mode;
-      btn.setAttribute('aria-selected', String(selected));
       btn.setAttribute('aria-pressed', String(selected));
     });
 
@@ -2989,6 +3053,7 @@ export class PlaytestStudioUI {
       this.setStudioMode('playtest');
     }
     this.runner.destroy();
+    this.isDemoRunning = false;
     this.lastBuildFailure = null;
     this.annotationStageEl.classList.add('hidden');
     this.dvrDockEl.classList.add('hidden');
@@ -3063,7 +3128,7 @@ export class PlaytestStudioUI {
   }
 
   private showRuntimePanicView(panicMessage: string): void {
-    const ws = getWorkspacePath().trim();
+    const ws = this.getEffectivePlaytestWorkspace() || 'demo';
     this.lastBuildFailure = {
       ok: false,
       status: 422,
@@ -3367,7 +3432,7 @@ export class PlaytestStudioUI {
         mimeType: 'video/mp4',
         note,
         consoleLogs,
-        workspace: getWorkspacePath() || '.',
+        workspace: this.getEffectivePlaytestWorkspace() || (this.isDemoRunning ? 'demo' : '.'),
         pkg: this.activePkg,
         frameOffset: `${mp4Result.frameCount}f @ ${mp4Result.fps}fps (${mp4Result.durationSec}s DVR${audioTag} -> ${endOffset})`,
         resolution: `${mp4Result.width}x${mp4Result.height}`,
@@ -3491,7 +3556,7 @@ export class PlaytestStudioUI {
         imageDataUrl: smartExport.dataUrl,
         note,
         consoleLogs,
-        workspace: getWorkspacePath() || '.',
+        workspace: this.getEffectivePlaytestWorkspace() || (this.isDemoRunning ? 'demo' : '.'),
         pkg: this.activePkg,
         frameOffset,
         resolution: `${smartExport.width}x${smartExport.height}`,
@@ -3565,64 +3630,55 @@ export class PlaytestStudioUI {
   }
 
   private updateHeaderInputsUI(): void {
-    const ws = getWorkspacePath().trim();
+    const bound = isWorkspaceBound();
+    const ws = this.getEffectivePlaytestWorkspace();
     const projectPillEl = this.headerEl.querySelector(
       '#playtest-project-label'
     ) as HTMLElement | null;
     const projectTextEl = this.headerEl.querySelector(
       '#playtest-project-text'
     ) as HTMLElement | null;
-    const wtBadgeEl = this.headerEl.querySelector(
-      '#playtest-worktree-badge'
-    ) as HTMLElement | null;
+
+    const showPkgPill =
+      Boolean(ws) &&
+      (this.discoveredPackages.length > 1 ||
+        this.activePkg !== '.' ||
+        this.workspaceSpriteProjects.length > 0 ||
+        (!bound && Boolean(this.previewWorkspacePath)));
 
     if (projectTextEl) {
-      projectTextEl.textContent = this.formatProjectBadgeLabel(ws, this.activePkg);
-    }
-    if (wtBadgeEl) {
-      if (ws && this.activeGitMeta?.isWorktree) {
-        wtBadgeEl.innerHTML = ICONS.gitBranch;
-        wtBadgeEl.classList.remove('hidden');
-      } else {
-        wtBadgeEl.innerHTML = '';
-        wtBadgeEl.classList.add('hidden');
-      }
+      projectTextEl.textContent = this.activePkg !== '.'
+        ? this.activePkg.replace(/^\.\//, '')
+        : this.formatProjectBadgeLabel(ws, this.activePkg) || '.';
     }
     if (projectPillEl) {
-      const isLinkedWT = Boolean(ws && this.activeGitMeta?.isWorktree);
-      projectPillEl.classList.toggle('is-worktree', isLinkedWT);
-      let tip = 'Connect this conversation\'s active workspace';
-      if (ws) {
-        if (isLinkedWT) {
-          const repo = this.activeGitMeta?.repoName || ws.split('/').filter(Boolean).pop() || ws;
-          const branch = this.activeGitMeta?.branch || 'detached';
-          tip = `${repo} · ${branch}`;
-        } else {
-          tip = `${ws} (${this.activePkg || '.'})`;
-        }
-      }
+      projectPillEl.classList.toggle('hidden', !showPkgPill);
+      const tip = ws ? `${ws} (${this.activePkg || '.'})` : 'Packages and sprite projects';
       projectPillEl.setAttribute('data-tip', tip);
-      projectPillEl.setAttribute('aria-label', ws ? `Target: ${tip}` : tip);
+      projectPillEl.setAttribute('aria-label', `Inspect project packages: ${tip}`);
     }
 
+    const modeBadge = this.viewportEl.querySelector('#ready-mode-badge') as HTMLElement | null;
     const unboundPanel = this.viewportEl.querySelector('#ready-unbound-panel') as HTMLElement | null;
     const boundPanel = this.viewportEl.querySelector('#ready-bound-panel') as HTMLElement | null;
-    if (unboundPanel) unboundPanel.classList.toggle('hidden', Boolean(ws));
-    if (boundPanel) boundPanel.classList.toggle('hidden', !ws);
+    if (modeBadge) modeBadge.classList.toggle('hidden', bound);
+    if (unboundPanel) unboundPanel.classList.toggle('hidden', bound);
+    if (boundPanel) boundPanel.classList.toggle('hidden', !bound);
 
     const switchPkgBtn = this.viewportEl.querySelector('#btn-ready-switch-pkg') as HTMLButtonElement | null;
     if (switchPkgBtn) {
-      switchPkgBtn.classList.toggle('hidden', !ws || this.discoveredPackages.length <= 1);
+      switchPkgBtn.classList.toggle('hidden', !bound || this.discoveredPackages.length <= 1);
     }
 
     const boundIcon = this.viewportEl.querySelector('#ready-bound-icon') as HTMLElement | null;
     const boundName = this.viewportEl.querySelector('#ready-bound-name') as HTMLElement | null;
     if (boundIcon) {
       boundIcon.innerHTML =
-        ws && this.activeGitMeta?.isWorktree ? ICONS.gitBranch : ICONS.folder;
+        bound && this.activeGitMeta?.isWorktree ? ICONS.gitBranch : ICONS.folder;
     }
-    if (boundName && ws) {
-      const repo = this.activeGitMeta?.repoName || ws.split('/').filter(Boolean).pop() || ws;
+    if (boundName && bound) {
+      const boundWS = getWorkspacePath().trim();
+      const repo = this.activeGitMeta?.repoName || boundWS.split('/').filter(Boolean).pop() || boundWS;
       const pkgSuffix = this.activePkg && this.activePkg !== '.' ? ` (${this.activePkg})` : '';
       const branchSuffix =
         this.activeGitMeta?.isWorktree && this.activeGitMeta?.branch

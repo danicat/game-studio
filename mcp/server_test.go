@@ -36,6 +36,7 @@ import (
 	"github.com/danicat/mcp-app-kit/auth"
 	"github.com/danicat/mcp-app-kit/auth/gemini"
 	"github.com/danicat/mcp-app-kit/mcpui"
+	"github.com/danicat/mcp-app-kit/settings"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/genai"
 )
@@ -186,6 +187,10 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"playtest_get_state",
 		"playtest_await_bind",
 		"playtest_build",
+		"playtest_inspect_workspace",
+		"playtest_get_settings",
+		"playtest_save_settings",
+		"playtest_save_loose_asset",
 		"playtest_set_preferences",
 		"app_get_settings",
 		"app_configure_enterprise_auth",
@@ -851,6 +856,10 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		{name: "playtest_get_state", args: map[string]any{}},
 		{name: "playtest_await_bind", args: map[string]any{"bind_token": "tok-cli-denied-1234567890"}},
 		{name: "playtest_build", args: map[string]any{"workspace": gameWS, "pkg": "./examples/demo"}},
+		{name: "playtest_inspect_workspace", args: map[string]any{"workspace": gameWS}},
+		{name: "playtest_get_settings", args: map[string]any{}},
+		{name: "playtest_save_settings", args: map[string]any{"scope": "global", "patch": map[string]any{"theme": "dark"}}},
+		{name: "playtest_save_loose_asset", args: map[string]any{"sourcePath": "ref-template", "destinationPath": "~/Downloads/tpl.png"}},
 		{name: "playtest_set_preferences", args: map[string]any{"theme": "dark"}},
 		{name: "app_get_settings", args: map[string]any{}},
 		{name: "app_configure_enterprise_auth", args: map[string]any{"project": "cli-denied-proj"}},
@@ -2670,6 +2679,389 @@ func TestVisualCraftEnginesAndSpriteNormalizeEndToEnd(t *testing.T) {
 		c, parseErr := pixel.ParseHexColor(hexCol)
 		if parseErr != nil || !pixel.IsRGB333(c) {
 			t.Fatalf("expected RGB333 palette color from playtest_pixel_process, got %q (err=%v)", hexCol, parseErr)
+		}
+	}
+}
+
+func TestOpenPlaytestBindErrorAndAwaitBindRejection(t *testing.T) {
+	ctx := context.Background()
+	session, _ := connectInMemoryMCP(t)
+
+	const (
+		tokWaiterFirst = "bind-reject-waiter-first-1111"
+		tokEarlyReject = "bind-reject-early-2222222222"
+		reasonMsg      = "No active workspace is attached to this conversation. Open a project folder or continue in unbound mode."
+	)
+
+	// 1. Waiter blocks first, then agent replies with open_playtest({bind_token, bind_error}).
+	type awaitOutcome struct {
+		out PlaytestAwaitBindOutput
+		err error
+	}
+	ch := make(chan awaitOutcome, 1)
+	go func() {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "playtest_await_bind",
+			Arguments: map[string]any{
+				"bind_token": tokWaiterFirst,
+				"timeout_ms": 5000,
+			},
+		})
+		if err != nil {
+			ch <- awaitOutcome{err: err}
+			return
+		}
+		ch <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
+	}()
+
+	openRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"bind_token": tokWaiterFirst,
+			"bind_error": reasonMsg,
+		},
+	})
+	if err != nil {
+		t.Fatalf("open_playtest(bind_error) failed: %v", err)
+	}
+	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
+	if !openOut.NeedsWorkspace || openOut.BindError != reasonMsg || openOut.Workspace != "" {
+		t.Fatalf("unexpected open_playtest(bind_error) output: %+v", openOut)
+	}
+
+	got := <-ch
+	if got.err != nil || got.out.Bound || !got.out.Rejected || got.out.Reason != reasonMsg {
+		t.Fatalf("expected immediate rejection from playtest_await_bind, got %+v", got)
+	}
+
+	// 2. Reject-before-await race: open_playtest({bind_token, bind_error}) arrives first,
+	// subsequent playtest_await_bind receives rejected=true immediately and consumes the token once.
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"bind_token": tokEarlyReject,
+			"bind_error": "Unbound scratch chat",
+		},
+	}); err != nil {
+		t.Fatalf("early open_playtest(bind_error) failed: %v", err)
+	}
+	earlyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_await_bind",
+		Arguments: map[string]any{
+			"bind_token": tokEarlyReject,
+			"timeout_ms": 2000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("early playtest_await_bind failed: %v", err)
+	}
+	earlyOut := decodeStructured[PlaytestAwaitBindOutput](t, earlyRes)
+	if earlyOut.Bound || !earlyOut.Rejected || earlyOut.Reason != "Unbound scratch chat" {
+		t.Fatalf("expected early rejection pickup, got %+v", earlyOut)
+	}
+}
+
+func TestTwoTierSettingsMCPTools(t *testing.T) {
+	ctx := context.Background()
+	session, _ := connectInMemoryMCP(t)
+
+	wsDir := filepath.Join(t.TempDir(), "settings-game")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "go.mod"), []byte("module example.com/sg\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default snapshot via playtest_get_settings (unbound).
+	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_get_settings",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("playtest_get_settings failed: %v", err)
+	}
+	snap := decodeStructured[settings.Snapshot](t, getRes)
+	if snap.WorkspaceBound || snap.Effective["theme"] != "host" || snap.Effective["dvrDurationSec"] != float64(30) {
+		t.Fatalf("unexpected default settings snapshot: %+v", snap)
+	}
+
+	// 2. Save global tier via playtest_save_settings and verify open_playtest + playtest_get_state reflect it.
+	saveGlobalRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_save_settings",
+		Arguments: map[string]any{
+			"scope": "global",
+			"patch": map[string]any{
+				"theme":          "dark",
+				"dvrDurationSec": 75,
+				"muted":          true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_save_settings(global) failed: %v", err)
+	}
+	globalSnap := decodeStructured[settings.Snapshot](t, saveGlobalRes)
+	if globalSnap.Effective["theme"] != "dark" || globalSnap.Effective["dvrDurationSec"] != float64(75) || globalSnap.Effective["muted"] != true {
+		t.Fatalf("unexpected global settings snapshot: %+v", globalSnap)
+	}
+
+	// 3. Reject scope="workspace" when unbound.
+	badWsRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_save_settings",
+		Arguments: map[string]any{
+			"scope": "workspace",
+			"patch": map[string]any{"theme": "light"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_save_settings(unbound workspace) transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, badWsRes); !strings.Contains(errTxt, "workspace") {
+		t.Fatalf("expected workspace required error, got %q", errTxt)
+	}
+
+	// 4. Save workspace override and verify effective merge + open_playtest / playtest_get_state twoTierSettings.
+	saveWsRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_save_settings",
+		Arguments: map[string]any{
+			"scope":     "workspace",
+			"workspace": wsDir,
+			"patch": map[string]any{
+				"theme":      "light",
+				"defaultPkg": "./cmd/game",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_save_settings(workspace) failed: %v", err)
+	}
+	wsSnap := decodeStructured[settings.Snapshot](t, saveWsRes)
+	if !wsSnap.WorkspaceBound || wsSnap.Effective["theme"] != "light" || wsSnap.Effective["defaultPkg"] != "./cmd/game" || wsSnap.Global["theme"] != "dark" {
+		t.Fatalf("unexpected workspace settings snapshot: %+v", wsSnap)
+	}
+
+	stateRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_get_state",
+		Arguments: map[string]any{"workspace": wsDir},
+	})
+	if err != nil {
+		t.Fatalf("playtest_get_state(wsDir) failed: %v", err)
+	}
+	stateOut := decodeStructured[PlaytestStateOutput](t, stateRes)
+	if stateOut.TwoTierSettings == nil || stateOut.Theme != "light" || stateOut.TwoTierSettings.Global["theme"] != "dark" {
+		t.Fatalf("expected playtest_get_state to include merged TwoTierSettings, got %+v", stateOut)
+	}
+
+	// 5. Reset single workspace key ("theme") -> inherits global "dark" while preserving "defaultPkg".
+	resetKeyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_save_settings",
+		Arguments: map[string]any{
+			"workspace": wsDir,
+			"resetKey":  "theme",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_save_settings(resetKey) failed: %v", err)
+	}
+	resetKeySnap := decodeStructured[settings.Snapshot](t, resetKeyRes)
+	if resetKeySnap.Effective["theme"] != "dark" || resetKeySnap.Effective["defaultPkg"] != "./cmd/game" {
+		t.Fatalf("unexpected snapshot after resetKey: %+v", resetKeySnap)
+	}
+}
+
+func TestUnboundScratchAppAIReadOnlyPreviewAndSaveLooseAsset(t *testing.T) {
+	ctx := context.Background()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	session, svc := connectInMemoryMCP(t)
+
+	// 1. Read-only preview under $HOME: playtest_inspect_workspace & playtest_build with preview=true.
+	previewGame := filepath.Join(fakeHome, "Games", "preview-shooter")
+	if err := os.MkdirAll(previewGame, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previewGame, "go.mod"), []byte("module example.com/preview\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previewGame, "main.go"), []byte("package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"preview\") }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inspRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_inspect_workspace",
+		Arguments: map[string]any{
+			"workspace": "~/Games/preview-shooter",
+			"preview":   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_inspect_workspace(preview) failed: %v", err)
+	}
+	inspOut := decodeStructured[PlaytestInspectWorkspaceOutput](t, inspRes)
+	if !inspOut.ReadOnlyPreview || !inspOut.HasGoMod || inspOut.Pkg != "." {
+		t.Fatalf("unexpected preview inspect output: %+v", inspOut)
+	}
+
+	buildRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_build",
+		Arguments: map[string]any{
+			"workspace": "~/Games/preview-shooter",
+			"preview":   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_build(preview) failed: %v", err)
+	}
+	buildOut := decodeStructured[playtest.BuildResult](t, buildRes)
+	if !buildOut.OK || buildOut.WasmBytes <= 0 {
+		t.Fatalf("unexpected preview build output: %+v", buildOut)
+	}
+
+	// Preview rejects paths outside $HOME and sensitive dirs.
+	outsidePreview := filepath.Join(t.TempDir(), "outside-home-game")
+	if err := os.MkdirAll(outsidePreview, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badPrevRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_inspect_workspace",
+		Arguments: map[string]any{
+			"workspace": outsidePreview,
+			"preview":   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_inspect_workspace(outside) transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, badPrevRes); !strings.Contains(errTxt, "escapes home") {
+		t.Fatalf("expected home escape error on outside preview, got %q", errTxt)
+	}
+
+	// 2. Unbound App AI scratch workflow: generate ref with empty workspace -> writes inside ${PLUGIN_DATA}/scratch/<id>/.
+	pngData := makeMinimalPNG(t, 64, 64)
+	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role": "model",
+						"parts": []any{
+							map[string]any{
+								"inlineData": map[string]any{
+									"mimeType": "image/png",
+									"data":     base64.StdEncoding.EncodeToString(pngData),
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer mockGemini.Close()
+	if err := svc.AuthStore().WriteKeys(map[string]string{auth.EnvGeminiAPIKey: "scratch-test-key"}, nil); err != nil {
+		t.Fatalf("AuthStore.WriteKeys failed: %v", err)
+	}
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", mockGemini.URL)
+
+	refRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_generate_ref",
+		Arguments: map[string]any{
+			"characterName": "slime",
+			"prompt":        "cute bouncy slime",
+		},
+	})
+	if err != nil {
+		t.Fatalf("unbound playtest_sprite_generate_ref failed: %v", err)
+	}
+	refOut := decodeStructured[PlaytestSpriteGenerateRefOutput](t, refRes)
+	if refOut.ScratchSessionID == "" ||
+		!strings.HasPrefix(refOut.RefPath, svc.ScratchStore().BaseDir()) ||
+		!strings.Contains(refOut.ImageURL, "scratchSessionId="+refOut.ScratchSessionID) {
+		t.Fatalf("unexpected unbound scratch generate_ref output: %+v", refOut)
+	}
+
+	// Verify ScratchStore reads back the nested generated file and the registered MCP resource template serves scratch blobs.
+	nestedBytes, _, err := svc.ScratchStore().ReadFile(refOut.ScratchSessionID, "assets/raw/slime/reference.png")
+	if err != nil || len(nestedBytes) == 0 {
+		t.Fatalf("ScratchStore.ReadFile(nested reference.png) failed: err=%v len=%d", err, len(nestedBytes))
+	}
+	rootMeta, err := svc.ScratchStore().WriteFile(refOut.ScratchSessionID, "slime_ref.png", nestedBytes, "image/png")
+	if err != nil {
+		t.Fatalf("ScratchStore.WriteFile failed: %v", err)
+	}
+	readScratch, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: rootMeta.URI})
+	if err != nil {
+		t.Fatalf("ReadResource(%q) failed: %v", rootMeta.URI, err)
+	}
+	if len(readScratch.Contents) != 1 || !bytes.Equal(readScratch.Contents[0].Blob, nestedBytes) || readScratch.Contents[0].MIMEType != "image/png" {
+		t.Fatalf("expected matching PNG blob from scratch resource %q", rootMeta.URI)
+	}
+
+	// 3. playtest_save_loose_asset: save scratch asset & ref-template safely under $HOME.
+	saveScratchRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_save_loose_asset",
+		Arguments: map[string]any{
+			"sourcePath":       refOut.RefPath,
+			"destinationPath":  "~/Downloads/slime_ref.png",
+			"scratchSessionId": refOut.ScratchSessionID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_save_loose_asset(scratch) failed: %v", err)
+	}
+	saveOut := decodeStructured[PlaytestSaveLooseAssetOutput](t, saveScratchRes)
+	if saveOut.BytesWritten <= 0 || !strings.HasSuffix(saveOut.SavedPath, filepath.Join("Downloads", "slime_ref.png")) {
+		t.Fatalf("unexpected save_loose_asset output: %+v", saveOut)
+	}
+	if _, statErr := os.Stat(saveOut.SavedPath); statErr != nil {
+		t.Fatalf("expected saved file at %q: %v", saveOut.SavedPath, statErr)
+	}
+
+	// Built-in ref-template save without <a download>.
+	saveTplRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_save_loose_asset",
+		Arguments: map[string]any{
+			"sourcePath":      "ref-template",
+			"destinationPath": "Desktop/character_reference_template.png",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_save_loose_asset(ref-template) failed: %v", err)
+	}
+	tplOut := decodeStructured[PlaytestSaveLooseAssetOutput](t, saveTplRes)
+	if tplOut.BytesWritten != len(playtest.CharacterReferenceTemplatePNG()) {
+		t.Fatalf("expected ref-template bytes=%d, got %+v", len(playtest.CharacterReferenceTemplatePNG()), tplOut)
+	}
+
+	// Reject destination outside $HOME and sensitive ~/.ssh directory.
+	for _, badDest := range []string{
+		filepath.Join(t.TempDir(), "escape.png"),
+		"~/.ssh/authorized_keys",
+		filepath.Join(fakeHome, ".ssh", "evil.png"),
+		"~",
+	} {
+		badSaveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "playtest_save_loose_asset",
+			Arguments: map[string]any{
+				"sourcePath":      "ref-template",
+				"destinationPath": badDest,
+			},
+		})
+		if err != nil {
+			t.Fatalf("playtest_save_loose_asset(%q) transport error: %v", badDest, err)
+		}
+		if errTxt := callToolErrorText(t, badSaveRes); errTxt == "" {
+			t.Fatalf("expected error for forbidden destinationPath %q", badDest)
 		}
 	}
 }

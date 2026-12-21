@@ -33,7 +33,10 @@ import (
 	"github.com/danicat/game-studio/mcp/sfx"
 	"github.com/danicat/game-studio/mcp/sprite"
 	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/bind"
 	"github.com/danicat/mcp-app-kit/mcpui"
+	"github.com/danicat/mcp-app-kit/pathguard"
+	"github.com/danicat/mcp-app-kit/settings"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -42,7 +45,7 @@ const (
 	playtestCapturePattern = "playtest://captures/{captureId}/{filename}"
 )
 
-var version = "0.9.2"
+var version = "0.9.3"
 
 // MusicSynthesizeInput defines arguments for the music_synthesize tool.
 type MusicSynthesizeInput struct {
@@ -161,6 +164,7 @@ type OpenPlaytestInput struct {
 	Pkg       string `json:"pkg,omitempty" jsonschema:"Optional relative Go main package path inside workspace (such as . or ./cmd/game)"`
 	AutoBuild bool   `json:"autoBuild,omitempty" jsonschema:"Compile and launch the game automatically when opening the Playtest view"`
 	BindToken string `json:"bind_token,omitempty" jsonschema:"Optional single-use workspace-binding token provided by a [Game Studio · Connect Workspace] message"`
+	BindError string `json:"bind_error,omitempty" jsonschema:"Optional plain-English rejection reason when replying to [Game Studio · Connect Workspace] with no active workspace attached"`
 }
 
 // OpenPlaytestOutput provides non-secret initial Playtest state to the MCP App iframe.
@@ -169,6 +173,7 @@ type OpenPlaytestInput struct {
 type OpenPlaytestOutput struct {
 	Workspace               string                     `json:"workspace"`
 	NeedsWorkspace          bool                       `json:"needsWorkspace,omitempty"`
+	BindError               string                     `json:"bindError,omitempty"`
 	Pkg                     string                     `json:"pkg"`
 	Packages                []string                   `json:"packages"`
 	HasGoMod                bool                       `json:"hasGoMod"`
@@ -179,6 +184,7 @@ type OpenPlaytestOutput struct {
 	DvrDurationSec          int                        `json:"dvrDurationSec"`
 	Theme                   string                     `json:"theme"`
 	RunnerOrigin            string                     `json:"runnerOrigin"`
+	TwoTierSettings         *settings.Snapshot         `json:"twoTierSettings,omitempty"`
 }
 
 // PlaytestAwaitBindInput defines arguments for the app-only playtest_await_bind tool.
@@ -187,10 +193,12 @@ type PlaytestAwaitBindInput struct {
 	TimeoutMs int    `json:"timeout_ms,omitempty" jsonschema:"Optional wait duration in milliseconds (clamped to server max wait)"`
 }
 
-// PlaytestAwaitBindOutput returns whether open_playtest fulfilled the matching single-use bind_token,
-// along with the resolved OpenPlaytestOutput payload when bound.
+// PlaytestAwaitBindOutput returns whether open_playtest fulfilled or explicitly rejected the matching
+// single-use bind_token, along with the resolved OpenPlaytestOutput payload when bound.
 type PlaytestAwaitBindOutput struct {
-	Bound bool `json:"bound"`
+	Bound    bool   `json:"bound"`
+	Rejected bool   `json:"rejected,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 	OpenPlaytestOutput
 }
 
@@ -214,6 +222,49 @@ type PlaytestStateOutput struct {
 type PlaytestBuildInput struct {
 	Workspace string `json:"workspace" jsonschema:"Go project workspace directory path"`
 	Pkg       string `json:"pkg,omitempty" jsonschema:"Optional relative Go main package path"`
+	Preview   bool   `json:"preview,omitempty" jsonschema:"When true, compile a local Go/Ebitengine game directory under $HOME in read-only preview mode"`
+}
+
+// PlaytestInspectWorkspaceInput defines arguments for the app-only playtest_inspect_workspace tool.
+type PlaytestInspectWorkspaceInput struct {
+	Workspace string `json:"workspace" jsonschema:"Local Go/Ebitengine game workspace directory path (e.g. ~/projects/mygame or absolute path)"`
+	Pkg       string `json:"pkg,omitempty" jsonschema:"Optional relative Go main package path inside workspace"`
+	Preview   bool   `json:"preview,omitempty" jsonschema:"When true, enforce $HOME read-only standalone preview validation via pathguard.ResolveStandaloneRead"`
+}
+
+// PlaytestInspectWorkspaceOutput summarizes a Go workspace inspected for bound execution or unbound read-only preview.
+type PlaytestInspectWorkspaceOutput struct {
+	playtest.WorkspaceInfo
+	WorkspaceSpriteProjects []SpriteProjectListItem `json:"workspaceSpriteProjects,omitempty"`
+	ReadOnlyPreview         bool                    `json:"readOnlyPreview,omitempty"`
+}
+
+// PlaytestGetSettingsInput defines arguments for the app-only playtest_get_settings tool.
+type PlaytestGetSettingsInput struct {
+	Workspace string `json:"workspace,omitempty" jsonschema:"Optional bound Go workspace directory path to include workspace-local setting overrides"`
+}
+
+// PlaytestSaveSettingsInput defines arguments for the app-only playtest_save_settings tool.
+type PlaytestSaveSettingsInput struct {
+	Scope          string         `json:"scope,omitempty" jsonschema:"Settings tier to write: global (default) or workspace"`
+	Workspace      string         `json:"workspace,omitempty" jsonschema:"Bound Go workspace directory path (required when scope is workspace or resetting workspace overrides)"`
+	Patch          map[string]any `json:"patch,omitempty" jsonschema:"Key-value preference patch to merge into the target tier (set a key to null to delete it)"`
+	ResetKey       string         `json:"resetKey,omitempty" jsonschema:"Optional single key override to remove from workspace settings"`
+	ResetWorkspace bool           `json:"resetWorkspace,omitempty" jsonschema:"When true, clear all workspace-local setting overrides"`
+}
+
+// PlaytestSaveLooseAssetInput defines arguments for the app-only playtest_save_loose_asset tool.
+type PlaytestSaveLooseAssetInput struct {
+	SourcePath       string `json:"sourcePath" jsonschema:"Source asset path inside the active workspace, scratch session, or plugin data dir (or special keyword \"ref-template\" for the built-in 1920x1080 character reference template PNG)"`
+	DestinationPath  string `json:"destinationPath" jsonschema:"Destination file path under $HOME (e.g. ~/Downloads/hero.png, Downloads/hero.png, or an absolute path inside $HOME)"`
+	Workspace        string `json:"workspace,omitempty" jsonschema:"Optional bound Go workspace directory path"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional unbound scratch session ID"`
+}
+
+// PlaytestSaveLooseAssetOutput confirms a standalone file written safely under $HOME.
+type PlaytestSaveLooseAssetOutput struct {
+	SavedPath    string `json:"savedPath"`
+	BytesWritten int    `json:"bytesWritten"`
 }
 
 // PlaytestSetPreferencesInput defines arguments for the app-only playtest_set_preferences tool.
@@ -225,55 +276,59 @@ type PlaytestSetPreferencesInput struct {
 
 // PlaytestSpriteGenerateRefInput generates or normalizes a Character Reference sheet with Nano Banana 3.
 type PlaytestSpriteGenerateRefInput struct {
-	Workspace       string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName   string `json:"characterName" jsonschema:"Short character slug (e.g. hero, knight, slime)"`
-	Prompt          string `json:"prompt" jsonschema:"Character description (when generating from text) or conversion/normalization instruction (when sourceImagePath is provided, e.g. 'paprika in chibi form')"`
-	SourceImagePath string `json:"sourceImagePath,omitempty" jsonschema:"Optional imported source image/concept sheet to convert and normalize into the standardized 4-view right-facing turnaround template"`
-	Style           string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (default) or pixel-art"`
+	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
+	CharacterName    string `json:"characterName" jsonschema:"Short character slug (e.g. hero, knight, slime)"`
+	Prompt           string `json:"prompt" jsonschema:"Character description (when generating from text) or conversion/normalization instruction (when sourceImagePath is provided, e.g. 'paprika in chibi form')"`
+	SourceImagePath  string `json:"sourceImagePath,omitempty" jsonschema:"Optional imported source image/concept sheet to convert and normalize into the standardized 4-view right-facing turnaround template"`
+	Style            string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (default) or pixel-art"`
 }
 
 // PlaytestSpriteGenerateRefOutput returns the generated Character Reference image metadata.
 type PlaytestSpriteGenerateRefOutput struct {
-	CharacterName string `json:"characterName"`
-	RefPath       string `json:"refPath"`
-	ImageURL      string `json:"imageUrl"`
-	Width         int    `json:"width"`
-	Height        int    `json:"height"`
+	CharacterName    string `json:"characterName"`
+	RefPath          string `json:"refPath"`
+	ImageURL         string `json:"imageUrl"`
+	Width            int    `json:"width"`
+	Height           int    `json:"height"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty"`
 }
 
 // PlaytestSpriteGenerateActionOutput returns both the editable Layer 2 chroma-key sheet and the cascaded Layer 3 transparent sprite.
 type PlaytestSpriteGenerateActionOutput struct {
-	Action         string                   `json:"action"`
-	Pipeline       string                   `json:"pipeline,omitempty"`
-	AnchorPosePath string                   `json:"anchorPosePath,omitempty"`
-	VideoPath      string                   `json:"videoPath,omitempty"`
-	SampledIndices []int                    `json:"sampledIndices,omitempty"`
-	ChromaPngPath  string                   `json:"chromaPngPath"`
-	ChromaImageURL string                   `json:"chromaImageUrl"`
-	ChromaKey      string                   `json:"chromaKey"`
-	Cols           int                      `json:"cols"`
-	Rows           int                      `json:"rows"`
-	Sprite         playtest.SpriteSheetData `json:"sprite"`
-	GaitQC         *sprite.GaitQCReport     `json:"gait_qc,omitempty"`
+	Action           string                   `json:"action"`
+	Pipeline         string                   `json:"pipeline,omitempty"`
+	AnchorPosePath   string                   `json:"anchorPosePath,omitempty"`
+	VideoPath        string                   `json:"videoPath,omitempty"`
+	SampledIndices   []int                    `json:"sampledIndices,omitempty"`
+	ChromaPngPath    string                   `json:"chromaPngPath"`
+	ChromaImageURL   string                   `json:"chromaImageUrl"`
+	ChromaKey        string                   `json:"chromaKey"`
+	Cols             int                      `json:"cols"`
+	Rows             int                      `json:"rows"`
+	Sprite           playtest.SpriteSheetData `json:"sprite"`
+	GaitQC           *sprite.GaitQCReport     `json:"gait_qc,omitempty"`
+	ScratchSessionID string                   `json:"scratchSessionId,omitempty"`
 }
 
 // PlaytestSpriteMaskEditInput runs a full-sheet Nano Banana 3 binary-mask edit directly on Layer 2
 // (the opaque chroma-key sheet) so neighboring frames preserve continuity, then cascades to Layer 3.
 type PlaytestSpriteMaskEditInput struct {
-	Workspace     string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName string `json:"characterName,omitempty" jsonschema:"Character slug (e.g. hero)"`
-	Action        string `json:"action,omitempty" jsonschema:"Animation action name (e.g. idle)"`
-	ChromaPngPath string `json:"chromaPngPath" jsonschema:"Path to the Layer 2 opaque chroma-key sheet PNG to edit"`
-	OutPngPath    string `json:"outPngPath,omitempty" jsonschema:"Optional Layer 3 transparent sprite output PNG path"`
-	Cols          int    `json:"cols" jsonschema:"Grid columns in the Layer 2 chroma sheet"`
-	Rows          int    `json:"rows" jsonschema:"Grid rows in the Layer 2 chroma sheet"`
-	ChromaKey     string `json:"chromaKey,omitempty" jsonschema:"Solid chroma-key hex color of the Layer 2 sheet (e.g. #FF00FF)"`
-	Style         string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd or pixel-art"`
-	DurationMs    int    `json:"durationMs,omitempty" jsonschema:"Frame duration in ms for the cascaded Layer 3 manifest"`
-	FrameIndex    int    `json:"frameIndex" jsonschema:"0-based frame index to fix inside the Layer 2 grid"`
-	MaskPngBase64 string `json:"maskPngBase64" jsonschema:"Base64-encoded binary PNG mask for the selected cell (white=edit, black=preserve)"`
-	Prompt        string `json:"prompt" jsonschema:"What to fix inside the painted mask region"`
-	RefPath       string `json:"refPath,omitempty" jsonschema:"Optional Layer 1 character reference image path for identity consistency"`
+	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
+	CharacterName    string `json:"characterName,omitempty" jsonschema:"Character slug (e.g. hero)"`
+	Action           string `json:"action,omitempty" jsonschema:"Animation action name (e.g. idle)"`
+	ChromaPngPath    string `json:"chromaPngPath" jsonschema:"Path to the Layer 2 opaque chroma-key sheet PNG to edit"`
+	OutPngPath       string `json:"outPngPath,omitempty" jsonschema:"Optional Layer 3 transparent sprite output PNG path"`
+	Cols             int    `json:"cols" jsonschema:"Grid columns in the Layer 2 chroma sheet"`
+	Rows             int    `json:"rows" jsonschema:"Grid rows in the Layer 2 chroma sheet"`
+	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Solid chroma-key hex color of the Layer 2 sheet (e.g. #FF00FF)"`
+	Style            string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd or pixel-art"`
+	DurationMs       int    `json:"durationMs,omitempty" jsonschema:"Frame duration in ms for the cascaded Layer 3 manifest"`
+	FrameIndex       int    `json:"frameIndex" jsonschema:"0-based frame index to fix inside the Layer 2 grid"`
+	MaskPngBase64    string `json:"maskPngBase64" jsonschema:"Base64-encoded binary PNG mask for the selected cell (white=edit, black=preserve)"`
+	Prompt           string `json:"prompt" jsonschema:"What to fix inside the painted mask region"`
+	RefPath          string `json:"refPath,omitempty" jsonschema:"Optional Layer 1 character reference image path for identity consistency"`
 }
 
 // PlaytestSpritePackActionSpec describes one Layer 2 chroma sheet to include in the unified Layer 3 Master Atlas.
@@ -290,49 +345,53 @@ type PlaytestSpritePackActionSpec struct {
 
 // PlaytestSpritePackAtlasInput packs all active Layer 2 chroma sheets into one uniform-scale Layer 3 Master Atlas.
 type PlaytestSpritePackAtlasInput struct {
-	Workspace     string                         `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName string                         `json:"characterName" jsonschema:"Character slug used for internal/assets/<character>.png and .json"`
-	Style         string                         `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (default, 256px) or pixel-art (64px)"`
-	ChromaKey     string                         `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex color shared across Layer 2 sheets"`
-	FrameSize     int                            `json:"frameSize,omitempty" jsonschema:"Optional explicit square frame size override"`
-	Actions       []PlaytestSpritePackActionSpec `json:"actions" jsonschema:"Ordered list of Layer 2 action sheets to cascade into the Master Atlas"`
+	Workspace        string                         `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
+	ScratchSessionID string                         `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
+	CharacterName    string                         `json:"characterName" jsonschema:"Character slug used for internal/assets/<character>.png and .json"`
+	Style            string                         `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (default, 256px) or pixel-art (64px)"`
+	ChromaKey        string                         `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex color shared across Layer 2 sheets"`
+	FrameSize        int                            `json:"frameSize,omitempty" jsonschema:"Optional explicit square frame size override"`
+	Actions          []PlaytestSpritePackActionSpec `json:"actions" jsonschema:"Ordered list of Layer 2 action sheets to cascade into the Master Atlas"`
 }
 
 // PlaytestSpritePackAtlasOutput returns the packed Master Atlas sprite data and QA report.
 type PlaytestSpritePackAtlasOutput struct {
-	AtlasPngPath  string                   `json:"atlasPngPath"`
-	AtlasJsonPath string                   `json:"atlasJsonPath"`
-	Sprite        playtest.SpriteSheetData `json:"sprite"`
-	Report        sprite.SynthReport       `json:"report"`
-	GaitQC        *sprite.GaitQCReport     `json:"gait_qc,omitempty"`
+	AtlasPngPath     string                   `json:"atlasPngPath"`
+	AtlasJsonPath    string                   `json:"atlasJsonPath"`
+	Sprite           playtest.SpriteSheetData `json:"sprite"`
+	Report           sprite.SynthReport       `json:"report"`
+	GaitQC           *sprite.GaitQCReport     `json:"gait_qc,omitempty"`
+	ScratchSessionID string                   `json:"scratchSessionId,omitempty"`
 }
 
 // PlaytestPixelProcessInput defines arguments for the app-only playtest_pixel_process wrapper.
 type PlaytestPixelProcessInput struct {
-	Workspace     string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
-	CharacterName string `json:"characterName,omitempty" jsonschema:"Character slug (e.g. hero)"`
-	Action        string `json:"action,omitempty" jsonschema:"Action name (e.g. idle, run)"`
-	FilePath      string `json:"filePath" jsonschema:"Source sprite strip PNG path"`
-	OutPngPath    string `json:"outPngPath,omitempty" jsonschema:"Optional output 1:1 pixel PNG path"`
-	OutJsonPath   string `json:"outJsonPath,omitempty" jsonschema:"Optional output Aseprite JSON manifest path"`
-	SlotCols      int    `json:"slotCols,omitempty" jsonschema:"Grid column count"`
-	SlotRows      int    `json:"slotRows,omitempty" jsonschema:"Grid row count"`
-	TargetCellW   int    `json:"targetCellW,omitempty" jsonschema:"Target virtual pixel width per slot"`
-	TargetCellH   int    `json:"targetCellH,omitempty" jsonschema:"Target virtual pixel height per slot"`
-	ChromaKey     string `json:"chromaKey,omitempty" jsonschema:"Chroma key mode: auto, none, or #RRGGBB"`
-	RGB333        bool   `json:"rgb333,omitempty" jsonschema:"Snap color channels to Mega Drive 3-bit RGB333 steps"`
-	Dither        string `json:"dither,omitempty" jsonschema:"Ordered dithering mode: none, bayer2, or bayer4"`
-	MaxColors     int    `json:"maxColors,omitempty" jsonschema:"Optional median-cut N-color budget"`
-	DurationMs    int    `json:"durationMs,omitempty" jsonschema:"Frame duration in ms"`
-	Stabilize     bool   `json:"stabilize,omitempty" jsonschema:"Run 2D core-band stabilization after pixel extraction"`
+	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
+	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
+	CharacterName    string `json:"characterName,omitempty" jsonschema:"Character slug (e.g. hero)"`
+	Action           string `json:"action,omitempty" jsonschema:"Action name (e.g. idle, run)"`
+	FilePath         string `json:"filePath" jsonschema:"Source sprite strip PNG path"`
+	OutPngPath       string `json:"outPngPath,omitempty" jsonschema:"Optional output 1:1 pixel PNG path"`
+	OutJsonPath      string `json:"outJsonPath,omitempty" jsonschema:"Optional output Aseprite JSON manifest path"`
+	SlotCols         int    `json:"slotCols,omitempty" jsonschema:"Grid column count"`
+	SlotRows         int    `json:"slotRows,omitempty" jsonschema:"Grid row count"`
+	TargetCellW      int    `json:"targetCellW,omitempty" jsonschema:"Target virtual pixel width per slot"`
+	TargetCellH      int    `json:"targetCellH,omitempty" jsonschema:"Target virtual pixel height per slot"`
+	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Chroma key mode: auto, none, or #RRGGBB"`
+	RGB333           bool   `json:"rgb333,omitempty" jsonschema:"Snap color channels to Mega Drive 3-bit RGB333 steps"`
+	Dither           string `json:"dither,omitempty" jsonschema:"Ordered dithering mode: none, bayer2, or bayer4"`
+	MaxColors        int    `json:"maxColors,omitempty" jsonschema:"Optional median-cut N-color budget"`
+	DurationMs       int    `json:"durationMs,omitempty" jsonschema:"Frame duration in ms"`
+	Stabilize        bool   `json:"stabilize,omitempty" jsonschema:"Run 2D core-band stabilization after pixel extraction"`
 }
 
 // PlaytestPixelProcessOutput returns pixel_process metrics, reloaded SpriteSheetData, and Gait QC report.
 type PlaytestPixelProcessOutput struct {
-	Result          PixelProcessOutput       `json:"result"`
-	Sprite          playtest.SpriteSheetData `json:"sprite"`
-	GaitQC          *sprite.GaitQCReport     `json:"gait_qc,omitempty"`
-	StabilizeResult *sprite.StabilizeResult  `json:"stabilize_result,omitempty"`
+	Result           PixelProcessOutput       `json:"result"`
+	Sprite           playtest.SpriteSheetData `json:"sprite"`
+	GaitQC           *sprite.GaitQCReport     `json:"gait_qc,omitempty"`
+	StabilizeResult  *sprite.StabilizeResult  `json:"stabilize_result,omitempty"`
+	ScratchSessionID string                   `json:"scratchSessionId,omitempty"`
 }
 
 // NewServer constructs the Game Studio MCP server and registers all audio, sprite, media, and Playtest MCP App tools/resources.
@@ -422,6 +481,16 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 		}, nil
 	})
 
+	if scratchStore := playtestSvc.ScratchStore(); scratchStore != nil {
+		if err := scratchStore.RegisterResourceTemplate(
+			server,
+			"Game Studio Scratch Asset",
+			"Isolated ephemeral scratch asset generated in unbound App AI mode",
+		); err != nil {
+			panic(fmt.Sprintf("register scratch resource template: %v", err))
+		}
+	}
+
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "music_synthesize",
 		Description: "Synthesize, validate, and analyze a .music DSL score to sample-exact 16-bit 44.1 kHz stereo WAV and optional per-track binary stems",
@@ -491,6 +560,26 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 		Name:        "playtest_build",
 		Description: "App-only: compile a Go Ebitengine workspace package to WASM for live Playtest execution",
 	}, makePlaytestBuildHandler(playtestSvc))
+
+	mcpui.AddAppTool(server, &mcp.Tool{
+		Name:        "playtest_inspect_workspace",
+		Description: "App-only: inspect a Go Ebitengine project workspace (bound or read-only preview under $HOME) and list runnable packages",
+	}, makePlaytestInspectWorkspaceHandler(playtestSvc))
+
+	mcpui.AddAppTool(server, &mcp.Tool{
+		Name:        "playtest_get_settings",
+		Description: "App-only: load the resolved two-tier preference snapshot (defaults <- global <- workspace)",
+	}, makePlaytestGetSettingsHandler(playtestSvc))
+
+	mcpui.AddAppTool(server, &mcp.Tool{
+		Name:        "playtest_save_settings",
+		Description: "App-only: persist preferences to the global or workspace tier, or reset workspace overrides",
+	}, makePlaytestSaveSettingsHandler(playtestSvc))
+
+	mcpui.AddAppTool(server, &mcp.Tool{
+		Name:        "playtest_save_loose_asset",
+		Description: "App-only: save a workspace, scratch, plugin data, or ref-template asset safely under $HOME via pathguard",
+	}, makePlaytestSaveLooseAssetHandler(playtestSvc))
 
 	mcpui.AddAppTool(server, &mcp.Tool{
 		Name:        "playtest_set_preferences",
@@ -813,11 +902,45 @@ func makeMusicGenerateHandler(svc *playtest.Service) mcp.ToolHandlerFor[MusicGen
 	}
 }
 
+func applyTwoTierSettingsToOutput(out *OpenPlaytestOutput, snap *settings.Snapshot) {
+	if out == nil || snap == nil {
+		return
+	}
+	out.TwoTierSettings = snap
+	applyLayer := func(layer map[string]any) {
+		if len(layer) == 0 {
+			return
+		}
+		if v, ok := layer["muted"]; ok {
+			if b, ok := v.(bool); ok {
+				out.Muted = b
+			}
+		}
+		if v, ok := layer["dvrDurationSec"]; ok {
+			switch n := v.(type) {
+			case float64:
+				out.DvrDurationSec = playtest.ClampDvrDurationSec(int(n))
+			case int:
+				out.DvrDurationSec = playtest.ClampDvrDurationSec(n)
+			}
+		}
+		if v, ok := layer["theme"]; ok {
+			if str, ok := v.(string); ok {
+				out.Theme = playtest.NormalizeTheme(str)
+			}
+		}
+	}
+	applyLayer(snap.Global)
+	applyLayer(snap.Workspace)
+}
+
 func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlaytestInput, OpenPlaytestOutput] {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in OpenPlaytestInput) (*mcp.CallToolResult, OpenPlaytestOutput, error) {
 		st := svc.GetState()
 		reqWS := strings.TrimSpace(in.Workspace)
 		reqPkg := strings.TrimSpace(in.Pkg)
+		bindToken := strings.TrimSpace(in.BindToken)
+		bindErr := strings.TrimSpace(in.BindError)
 
 		out := OpenPlaytestOutput{
 			AutoBuild:      in.AutoBuild,
@@ -825,6 +948,19 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 			DvrDurationSec: playtest.ClampDvrDurationSec(st.DvrDurationSec),
 			Theme:          playtest.NormalizeTheme(st.Theme),
 			RunnerOrigin:   svc.Origin(),
+		}
+
+		if bindErr != "" {
+			if bindToken != "" {
+				_ = svc.FailBind(bindToken, bindErr)
+			}
+			out.NeedsWorkspace = true
+			out.BindError = bindErr
+			if snap, err := svc.LoadTwoTierSettings(""); err == nil {
+				applyTwoTierSettingsToOutput(&out, snap)
+			}
+			summary := fmt.Sprintf("Opened Game Studio Playtest UI in unbound mode (%s).", bindErr)
+			return mcpui.StructuredResult(summary, out)
 		}
 
 		if reqWS != "" {
@@ -838,7 +974,7 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 			out.HasGoMod = info.HasGoMod
 			out.Git = info.Git
 			out.WorkspaceSpriteProjects = DiscoverWorkspaceSpriteProjects(svc, info.Workspace)
-			if bindToken := strings.TrimSpace(in.BindToken); bindToken != "" {
+			if bindToken != "" {
 				svc.FulfillBind(bindToken, playtest.BindResult{
 					Workspace: info.Workspace,
 					Pkg:       info.Pkg,
@@ -849,6 +985,10 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 
 		if out.Workspace == "" {
 			out.NeedsWorkspace = true
+		}
+
+		if snap, err := svc.LoadTwoTierSettings(out.Workspace); err == nil {
+			applyTwoTierSettingsToOutput(&out, snap)
 		}
 
 		summary := "Opened Game Studio Playtest UI (unbound; ask the agent to call open_playtest with this conversation's workspace path)."
@@ -865,9 +1005,9 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 }
 
 func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st playtest.PersistedState, workspace, pkg string) PlaytestStateOutput {
-	var settings auth.SettingsPayload
+	var authSettings auth.SettingsPayload
 	if store := svc.AuthStore(); store != nil {
-		settings = store.Settings()
+		authSettings = store.Settings()
 	}
 	goToolchain, wasmReady := svc.GoToolchainStatus(ctx)
 	out := PlaytestStateOutput{
@@ -879,7 +1019,7 @@ func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st pla
 		},
 		CaptureUploadURL: svc.CaptureUploadURL(),
 		UploadToken:      svc.Token(),
-		Settings:         settings,
+		Settings:         authSettings,
 		GoToolchain:      goToolchain,
 		WasmReady:        wasmReady,
 	}
@@ -893,6 +1033,10 @@ func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st pla
 			out.Git = info.Git
 			out.WorkspaceSpriteProjects = DiscoverWorkspaceSpriteProjects(svc, info.Workspace)
 		}
+	}
+
+	if snap, err := svc.LoadTwoTierSettings(out.Workspace); err == nil {
+		applyTwoTierSettingsToOutput(&out.OpenPlaytestOutput, snap)
 	}
 
 	return out
@@ -910,6 +1054,18 @@ func makePlaytestAwaitBindHandler(svc *playtest.Service) mcp.ToolHandlerFor[Play
 		wait := time.Duration(in.TimeoutMs) * time.Millisecond
 		res, bound, err := svc.AwaitBind(ctx, in.BindToken, wait)
 		if err != nil {
+			if errors.Is(err, bind.ErrRejected) {
+				reason := bind.DefaultRejectReason
+				var rejErr *bind.RejectedError
+				if errors.As(err, &rejErr) && strings.TrimSpace(rejErr.Reason) != "" {
+					reason = rejErr.Reason
+				}
+				return nil, PlaytestAwaitBindOutput{
+					Bound:    false,
+					Rejected: true,
+					Reason:   reason,
+				}, nil
+			}
 			return nil, PlaytestAwaitBindOutput{}, err
 		}
 		if !bound || strings.TrimSpace(res.Workspace) == "" {
@@ -920,21 +1076,25 @@ func makePlaytestAwaitBindHandler(svc *playtest.Service) mcp.ToolHandlerFor[Play
 			return nil, PlaytestAwaitBindOutput{}, err
 		}
 		st := svc.GetState()
+		openOut := OpenPlaytestOutput{
+			Workspace:               info.Workspace,
+			Pkg:                     info.Pkg,
+			Packages:                info.Packages,
+			HasGoMod:                info.HasGoMod,
+			Git:                     info.Git,
+			WorkspaceSpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
+			AutoBuild:               res.AutoBuild,
+			Muted:                   st.Muted,
+			DvrDurationSec:          playtest.ClampDvrDurationSec(st.DvrDurationSec),
+			Theme:                   playtest.NormalizeTheme(st.Theme),
+			RunnerOrigin:            svc.Origin(),
+		}
+		if snap, sErr := svc.LoadTwoTierSettings(info.Workspace); sErr == nil {
+			applyTwoTierSettingsToOutput(&openOut, snap)
+		}
 		return nil, PlaytestAwaitBindOutput{
-			Bound: true,
-			OpenPlaytestOutput: OpenPlaytestOutput{
-				Workspace:               info.Workspace,
-				Pkg:                     info.Pkg,
-				Packages:                info.Packages,
-				HasGoMod:                info.HasGoMod,
-				Git:                     info.Git,
-				WorkspaceSpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
-				AutoBuild:               res.AutoBuild,
-				Muted:                   st.Muted,
-				DvrDurationSec:          playtest.ClampDvrDurationSec(st.DvrDurationSec),
-				Theme:                   playtest.NormalizeTheme(st.Theme),
-				RunnerOrigin:            svc.Origin(),
-			},
+			Bound:              true,
+			OpenPlaytestOutput: openOut,
 		}, nil
 	}
 }
@@ -966,7 +1126,15 @@ func makePlaytestBuildHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playtest
 			}()
 		}
 
-		res, err := svc.CompileGoWasm(ctx, in.Workspace, in.Pkg)
+		var (
+			res playtest.BuildResult
+			err error
+		)
+		if in.Preview {
+			res, err = svc.CompileGoWasmPreview(ctx, in.Workspace, in.Pkg)
+		} else {
+			res, err = svc.CompileGoWasm(ctx, in.Workspace, in.Pkg)
+		}
 		if err != nil {
 			return nil, playtest.BuildResult{}, err
 		}
@@ -976,6 +1144,163 @@ func makePlaytestBuildHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playtest
 			reportToolProgress(ctx, req, 100, 100, "WASM compilation failed")
 		}
 		return nil, res, nil
+	}
+}
+
+func makePlaytestInspectWorkspaceHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestInspectWorkspaceInput, PlaytestInspectWorkspaceOutput] {
+	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestInspectWorkspaceInput) (*mcp.CallToolResult, PlaytestInspectWorkspaceOutput, error) {
+		var (
+			info playtest.WorkspaceInfo
+			err  error
+		)
+		if in.Preview {
+			info, err = svc.ResolvePreviewWorkspace(in.Workspace, in.Pkg)
+		} else {
+			info, err = svc.ResolveWorkspace(in.Workspace, in.Pkg)
+		}
+		if err != nil {
+			return nil, PlaytestInspectWorkspaceOutput{}, err
+		}
+		return nil, PlaytestInspectWorkspaceOutput{
+			WorkspaceInfo:           info,
+			WorkspaceSpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
+			ReadOnlyPreview:         in.Preview,
+		}, nil
+	}
+}
+
+func makePlaytestGetSettingsHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestGetSettingsInput, settings.Snapshot] {
+	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestGetSettingsInput) (*mcp.CallToolResult, settings.Snapshot, error) {
+		snap, err := svc.LoadTwoTierSettings(in.Workspace)
+		if err != nil {
+			return nil, settings.Snapshot{}, err
+		}
+		return nil, *snap, nil
+	}
+}
+
+func makePlaytestSaveSettingsHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSaveSettingsInput, settings.Snapshot] {
+	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestSaveSettingsInput) (*mcp.CallToolResult, settings.Snapshot, error) {
+		var (
+			snap *settings.Snapshot
+			err  error
+		)
+		switch {
+		case in.ResetWorkspace:
+			snap, err = svc.ResetWorkspaceSettings(in.Workspace)
+		case strings.TrimSpace(in.ResetKey) != "":
+			snap, err = svc.ResetWorkspaceSettingsKey(in.Workspace, strings.TrimSpace(in.ResetKey))
+		default:
+			scope := settings.Scope(strings.ToLower(strings.TrimSpace(in.Scope)))
+			if scope == "" {
+				scope = settings.ScopeGlobal
+			}
+			if scope == settings.ScopeWorkspace && strings.TrimSpace(in.Workspace) == "" {
+				return nil, settings.Snapshot{}, fmt.Errorf("workspace path is required when scope is \"workspace\"")
+			}
+			snap, err = svc.SaveTwoTierSettings(scope, in.Workspace, in.Patch)
+		}
+		if err != nil {
+			return nil, settings.Snapshot{}, err
+		}
+		return nil, *snap, nil
+	}
+}
+
+func makePlaytestSaveLooseAssetHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSaveLooseAssetInput, PlaytestSaveLooseAssetOutput] {
+	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestSaveLooseAssetInput) (*mcp.CallToolResult, PlaytestSaveLooseAssetOutput, error) {
+		srcRaw := strings.TrimSpace(in.SourcePath)
+		if srcRaw == "" {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("sourcePath is required for playtest_save_loose_asset")
+		}
+		destRaw := strings.TrimSpace(in.DestinationPath)
+		if destRaw == "" {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("destinationPath is required for playtest_save_loose_asset")
+		}
+
+		var data []byte
+		if strings.EqualFold(srcRaw, "ref-template") {
+			data = playtest.CharacterReferenceTemplatePNG()
+		} else {
+			var roots []string
+			var primaryRoot string
+			if wsRaw := strings.TrimSpace(in.Workspace); wsRaw != "" {
+				ws, err := svc.ValidateWorkspacePath(wsRaw)
+				if err != nil {
+					return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("workspace %q: %w", wsRaw, err)
+				}
+				roots = append(roots, ws)
+				primaryRoot = ws
+			}
+			if sidRaw := strings.TrimSpace(in.ScratchSessionID); sidRaw != "" {
+				_, scratchDir, err := svc.ResolveScratchDir(sidRaw)
+				if err != nil {
+					return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("scratchSessionId %q: %w", sidRaw, err)
+				}
+				roots = append(roots, scratchDir)
+				if primaryRoot == "" {
+					primaryRoot = scratchDir
+				}
+			}
+			if dataDir := strings.TrimSpace(svc.DataDir()); dataDir != "" {
+				roots = append(roots, dataDir)
+				if primaryRoot == "" {
+					primaryRoot = dataDir
+				}
+			}
+			candidate := srcRaw
+			if primaryRoot != "" && !filepath.IsAbs(candidate) &&
+				!strings.HasPrefix(candidate, "file://") &&
+				candidate != "~" &&
+				!strings.HasPrefix(candidate, "~/") &&
+				!strings.HasPrefix(candidate, "~\\") {
+				candidate = filepath.Join(primaryRoot, filepath.FromSlash(candidate))
+			}
+			safeSrc, err := pathjail.ValidateSubpathAny(candidate, roots...)
+			if err != nil {
+				return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("sourcePath %q: %w", srcRaw, err)
+			}
+			info, statErr := os.Stat(safeSrc)
+			if statErr != nil {
+				return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("stat sourcePath %q: %w", srcRaw, statErr)
+			}
+			if info.IsDir() {
+				return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("sourcePath %q must be a file, not a directory", srcRaw)
+			}
+			raw, readErr := os.ReadFile(safeSrc)
+			if readErr != nil {
+				return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("read sourcePath %q: %w", srcRaw, readErr)
+			}
+			data = raw
+		}
+
+		homeDir, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(homeDir) == "" {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("resolve user home directory: %w", err)
+		}
+		guard, err := pathguard.New(pathguard.Config{
+			PluginRoot: os.Getenv("PLUGIN_ROOT"),
+		})
+		if err != nil {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("initialize pathguard: %w", err)
+		}
+		resolvedDest, err := guard.ResolveStandaloneWrite(homeDir, destRaw)
+		if err != nil {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("invalid destinationPath %q: %w", destRaw, err)
+		}
+		if resolvedHome, hErr := guard.ResolveRoot(homeDir); hErr == nil && resolvedDest == resolvedHome {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("destinationPath %q must point to a file inside $HOME, not $HOME itself", destRaw)
+		}
+		if info, statErr := os.Stat(resolvedDest); statErr == nil && info.IsDir() {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("destinationPath %q is a directory", destRaw)
+		}
+		if err := pathguard.WriteFileAtomic(resolvedDest, data, 0o644); err != nil {
+			return nil, PlaytestSaveLooseAssetOutput{}, fmt.Errorf("write destinationPath %q: %w", resolvedDest, err)
+		}
+		return nil, PlaytestSaveLooseAssetOutput{
+			SavedPath:    resolvedDest,
+			BytesWritten: len(data),
+		}, nil
 	}
 }
 
@@ -995,6 +1320,47 @@ func resolveActiveWorkspaceDir(svc *playtest.Service, rawWorkspace string) (stri
 		return "", fmt.Errorf("no workspace bound to this Game Studio view; connect this conversation's workspace first")
 	}
 	return svc.ValidateWorkspacePath(ws)
+}
+
+func resolveSpriteWorkRoot(svc *playtest.Service, rawWorkspace, rawScratchSessionID string) (rootDir string, scratchID string, isScratch bool, err error) {
+	ws := strings.TrimSpace(rawWorkspace)
+	if ws != "" {
+		safeWS, err := svc.ValidateWorkspacePath(ws)
+		if err != nil {
+			return "", "", false, err
+		}
+		return safeWS, "", false, nil
+	}
+	sid, dir, err := svc.ResolveScratchDir(rawScratchSessionID)
+	if err != nil {
+		return "", "", false, err
+	}
+	return dir, sid, true, nil
+}
+
+func spriteAssetURL(svc *playtest.Service, rootDir, scratchID string, isScratch bool, assetPath string) string {
+	if isScratch {
+		return svc.SpriteScratchImageURL(scratchID, assetPath)
+	}
+	return svc.SpriteImageURL(rootDir, assetPath)
+}
+
+func confineWorkRootPath(svc *playtest.Service, rootDir string, isScratch bool, rawPath string) (string, error) {
+	if isScratch {
+		return pathjail.ValidateSubpath(rootDir, strings.TrimSpace(rawPath), svc.DataDir())
+	}
+	return confineWorkspacePath(svc, rootDir, rawPath)
+}
+
+func loadSpriteSheetForWorkRoot(svc *playtest.Service, rootDir, scratchID string, isScratch bool, pngPath string) (playtest.SpriteSheetData, error) {
+	loaded, err := svc.LoadSpriteSheet(rootDir, pngPath)
+	if err != nil {
+		return playtest.SpriteSheetData{}, err
+	}
+	if isScratch {
+		loaded.ImageURL = svc.SpriteScratchImageURL(scratchID, loaded.PngPath)
+	}
+	return loaded, nil
 }
 
 func stylePromptCue(style string) (cue string, frameSize int, isPixel bool) {
@@ -1052,7 +1418,7 @@ func cascadeChromaToTransparent(svc *playtest.Service, ws, chromaPngPath, outPng
 
 func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteGenerateRefInput, PlaytestSpriteGenerateRefOutput] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestSpriteGenerateRefInput) (*mcp.CallToolResult, PlaytestSpriteGenerateRefOutput, error) {
-		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, scratchID, isScratch, err := resolveSpriteWorkRoot(svc, in.Workspace, in.ScratchSessionID)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateRefOutput{}, err
 		}
@@ -1079,7 +1445,7 @@ func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandler
 		inputImages := []string{tplPath}
 		var fullPrompt string
 		if srcImg != "" {
-			safeSrc, srcErr := confineWorkspacePath(svc, ws, srcImg)
+			safeSrc, srcErr := confineWorkRootPath(svc, ws, isScratch, srcImg)
 			if srcErr != nil {
 				return nil, PlaytestSpriteGenerateRefOutput{}, fmt.Errorf("sourceImagePath %q: %w", srcImg, srcErr)
 			}
@@ -1119,18 +1485,19 @@ func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandler
 		}
 
 		return nil, PlaytestSpriteGenerateRefOutput{
-			CharacterName: charSlug,
-			RefPath:       rep.OutPath,
-			ImageURL:      svc.SpriteImageURL(ws, rep.OutPath),
-			Width:         rep.Width,
-			Height:        rep.Height,
+			CharacterName:    charSlug,
+			RefPath:          rep.OutPath,
+			ImageURL:         spriteAssetURL(svc, ws, scratchID, isScratch, rep.OutPath),
+			Width:            rep.Width,
+			Height:           rep.Height,
+			ScratchSessionID: scratchID,
 		}, nil
 	}
 }
 
 func makePlaytestSpriteMaskEditHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpriteMaskEditInput, PlaytestSpriteGenerateActionOutput] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestSpriteMaskEditInput) (*mcp.CallToolResult, PlaytestSpriteGenerateActionOutput, error) {
-		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, scratchID, isScratch, err := resolveSpriteWorkRoot(svc, in.Workspace, in.ScratchSessionID)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, err
 		}
@@ -1227,27 +1594,31 @@ func makePlaytestSpriteMaskEditHandler(svc *playtest.Service) mcp.ToolHandlerFor
 		if err != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, err
 		}
+		if isScratch {
+			loaded.ImageURL = svc.SpriteScratchImageURL(scratchID, loaded.PngPath)
+		}
 		gaitQC, qcErr := measureSpriteFileGaitQC(loaded.PngPath, loaded.FrameWidth, loaded.FrameHeight, 0)
 		if qcErr != nil {
 			return nil, PlaytestSpriteGenerateActionOutput{}, qcErr
 		}
 
 		return nil, PlaytestSpriteGenerateActionOutput{
-			Action:         actionSlug,
-			ChromaPngPath:  safeChroma,
-			ChromaImageURL: svc.SpriteImageURL(ws, safeChroma),
-			ChromaKey:      chromaKey,
-			Cols:           cols,
-			Rows:           rows,
-			Sprite:         loaded,
-			GaitQC:         gaitQC,
+			Action:           actionSlug,
+			ChromaPngPath:    safeChroma,
+			ChromaImageURL:   spriteAssetURL(svc, ws, scratchID, isScratch, safeChroma),
+			ChromaKey:        chromaKey,
+			Cols:             cols,
+			Rows:             rows,
+			Sprite:           loaded,
+			GaitQC:           gaitQC,
+			ScratchSessionID: scratchID,
 		}, nil
 	}
 }
 
 func makePlaytestSpritePackAtlasHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSpritePackAtlasInput, PlaytestSpritePackAtlasOutput] {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestSpritePackAtlasInput) (*mcp.CallToolResult, PlaytestSpritePackAtlasOutput, error) {
-		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, scratchID, isScratch, err := resolveSpriteWorkRoot(svc, in.Workspace, in.ScratchSessionID)
 		if err != nil {
 			return nil, PlaytestSpritePackAtlasOutput{}, err
 		}
@@ -1336,7 +1707,7 @@ func makePlaytestSpritePackAtlasHandler(svc *playtest.Service) mcp.ToolHandlerFo
 			return nil, PlaytestSpritePackAtlasOutput{}, err
 		}
 
-		loaded, err := svc.LoadSpriteSheet(ws, atlasPng)
+		loaded, err := loadSpriteSheetForWorkRoot(svc, ws, scratchID, isScratch, atlasPng)
 		if err != nil {
 			return nil, PlaytestSpritePackAtlasOutput{}, err
 		}
@@ -1346,11 +1717,12 @@ func makePlaytestSpritePackAtlasHandler(svc *playtest.Service) mcp.ToolHandlerFo
 		}
 
 		return nil, PlaytestSpritePackAtlasOutput{
-			AtlasPngPath:  atlasPng,
-			AtlasJsonPath: atlasJson,
-			Sprite:        loaded,
-			Report:        rep,
-			GaitQC:        gaitQC,
+			AtlasPngPath:     atlasPng,
+			AtlasJsonPath:    atlasJson,
+			Sprite:           loaded,
+			Report:           rep,
+			GaitQC:           gaitQC,
+			ScratchSessionID: scratchID,
 		}, nil
 	}
 }
@@ -1381,12 +1753,12 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 		if strings.TrimSpace(in.FilePath) == "" {
 			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("filePath is required for playtest_pixel_process")
 		}
-		ws, err := resolveActiveWorkspaceDir(svc, in.Workspace)
+		ws, scratchID, isScratch, err := resolveSpriteWorkRoot(svc, in.Workspace, in.ScratchSessionID)
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, err
 		}
 
-		safeIn, err := confineWorkspacePath(svc, ws, in.FilePath)
+		safeIn, err := confineWorkRootPath(svc, ws, isScratch, in.FilePath)
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("invalid filePath: %w", err)
 		}
@@ -1397,7 +1769,7 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 			actionSlug := playtest.SanitizeCharacterSlug(in.Action, "idle")
 			outPng = filepath.Join(ws, "assets", "raw", charSlug, fmt.Sprintf("%s.png", actionSlug))
 		}
-		safeOutPng, err := confineWorkspacePath(svc, ws, outPng)
+		safeOutPng, err := confineWorkRootPath(svc, ws, isScratch, outPng)
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("invalid outPngPath: %w", err)
 		}
@@ -1407,7 +1779,7 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 			ext := filepath.Ext(safeOutPng)
 			outJson = strings.TrimSuffix(safeOutPng, ext) + ".json"
 		}
-		safeOutJson, err := confineWorkspacePath(svc, ws, outJson)
+		safeOutJson, err := confineWorkRootPath(svc, ws, isScratch, outJson)
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, fmt.Errorf("invalid outJsonPath: %w", err)
 		}
@@ -1482,16 +1854,17 @@ func makePlaytestPixelProcessHandler(svc *playtest.Service) mcp.ToolHandlerFor[P
 			}
 		}
 
-		loaded, err := svc.LoadSpriteSheet(ws, pxOut.OutPngPath)
+		loaded, err := loadSpriteSheetForWorkRoot(svc, ws, scratchID, isScratch, pxOut.OutPngPath)
 		if err != nil {
 			return nil, PlaytestPixelProcessOutput{}, err
 		}
 
 		return nil, PlaytestPixelProcessOutput{
-			Result:          pxOut,
-			Sprite:          loaded,
-			GaitQC:          gaitQC,
-			StabilizeResult: stabRes,
+			Result:           pxOut,
+			Sprite:           loaded,
+			GaitQC:           gaitQC,
+			StabilizeResult:  stabRes,
+			ScratchSessionID: scratchID,
 		}, nil
 	}
 }

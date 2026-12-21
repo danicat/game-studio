@@ -16,7 +16,6 @@
 
 import '@danicat/mcp-app-kit-ui/tokens.css';
 import '@danicat/mcp-app-kit-ui/primitives.css';
-import '@danicat/mcp-app-kit-ui/auth-setup.css';
 import './style.css';
 import { PlaytestStudioUI, StudioNotifier } from './ui/PlaytestStudioUI.ts';
 import {
@@ -32,6 +31,7 @@ import {
 async function syncPlaytestSession(ui: PlaytestStudioUI): Promise<void> {
   const state = await fetchPlaytestSessionState();
   ui.applyPlaytestState(state);
+  await ui.syncTwoTierSettings();
 }
 
 async function initGameStudio(): Promise<void> {
@@ -40,14 +40,17 @@ async function initGameStudio(): Promise<void> {
     document.body.classList.add('studio-container');
 
     const appRootEl = document.getElementById('app-root');
-
     const headerEl = document.getElementById('header-bar');
     const annotationBarEl = document.getElementById('annotation-bar');
     const viewportEl = document.getElementById('viewport-container');
     const bugBarEl = document.getElementById('bug-report-bar');
-    const authSetupHostEl = document.getElementById('auth-setup-host');
+    const legacyAuthHost = document.getElementById('auth-setup-host');
+    if (legacyAuthHost) {
+      legacyAuthHost.classList.add('hidden');
+      legacyAuthHost.hidden = true;
+    }
 
-    if (!appRootEl || !headerEl || !annotationBarEl || !viewportEl || !bugBarEl || !authSetupHostEl) {
+    if (!appRootEl || !headerEl || !annotationBarEl || !viewportEl || !bugBarEl) {
       throw new Error(
         'Required DOM containers not found for Game Studio. Missing: ' +
           [
@@ -56,7 +59,6 @@ async function initGameStudio(): Promise<void> {
             !annotationBarEl && '#annotation-bar',
             !viewportEl && '#viewport-container',
             !bugBarEl && '#bug-report-bar',
-            !authSetupHostEl && '#auth-setup-host',
           ]
             .filter(Boolean)
             .join(', ')
@@ -64,11 +66,11 @@ async function initGameStudio(): Promise<void> {
     }
 
     const ui = new PlaytestStudioUI({
+      appRootEl,
       headerEl,
       annotationBarEl,
       viewportEl,
       bugBarEl,
-      authSetupHostEl,
     });
 
     const handlers: ConnectMcpAppHandlers = {

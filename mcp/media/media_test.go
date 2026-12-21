@@ -40,6 +40,7 @@ import (
 
 func clearAuthEnv(t *testing.T) {
 	t.Helper()
+	cleanHome := t.TempDir()
 	for _, key := range []string{
 		"GEMINI_API_KEY",
 		"GOOGLE_API_KEY",
@@ -52,10 +53,18 @@ func clearAuthEnv(t *testing.T) {
 		"GOOGLE_APPLICATION_CREDENTIALS",
 		"GOOGLE_GEMINI_BASE_URL",
 		"GOOGLE_VERTEX_BASE_URL",
+		"PLUGIN_DATA",
 	} {
 		t.Setenv(key, "")
 	}
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent_adc.json"))
+	t.Setenv("HOME", cleanHome)
+	t.Setenv("USERPROFILE", cleanHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(cleanHome, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(cleanHome, ".cache"))
+	t.Setenv("APPDATA", filepath.Join(cleanHome, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(cleanHome, "AppData", "Local"))
+	t.Setenv("CLOUDSDK_CONFIG", filepath.Join(cleanHome, ".config", "gcloud"))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(cleanHome, "nonexistent_adc.json"))
 }
 
 func makeValidWAV(t *testing.T, sampleRate uint32, channels, bitsPerSample uint16, dataBytes int) []byte {

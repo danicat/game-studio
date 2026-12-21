@@ -104,6 +104,20 @@ func (s *Service) CompileGoWasm(ctx context.Context, workspace, pkg string) (Bui
 	if err != nil {
 		return BuildResult{}, err
 	}
+	return s.compileGoWasmResolved(ctx, resolvedWorkspace, pkg)
+}
+
+// CompileGoWasmPreview compiles a read-only preview Go workspace under $HOME into dataDir/wasm-cache
+// without mutating the previewed repository.
+func (s *Service) CompileGoWasmPreview(ctx context.Context, workspace, pkg string) (BuildResult, error) {
+	resolvedWorkspace, err := s.ValidateStandalonePreviewPath(workspace)
+	if err != nil {
+		return BuildResult{}, err
+	}
+	return s.compileGoWasmResolved(ctx, resolvedWorkspace, pkg)
+}
+
+func (s *Service) compileGoWasmResolved(ctx context.Context, resolvedWorkspace, pkg string) (BuildResult, error) {
 	resolvedPkg, err := DiscoverMainPackage(resolvedWorkspace, pkg)
 	if err != nil {
 		return BuildResult{}, err

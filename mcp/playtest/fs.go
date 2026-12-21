@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/mcp-app-kit/pathguard"
 	"github.com/danicat/mcp-app-kit/worktree"
 )
 
@@ -326,6 +327,56 @@ func (s *Service) ValidateWorkspacePath(workspaceInput string) (string, error) {
 	return pathjail.ValidatePath(workspaceInput, "", s.dataDir)
 }
 
+// ValidateStandalonePreviewPath validates a local Go/Ebitengine game directory under $HOME
+// for unbound read-only preview using pathguard.Guard.ResolveStandaloneRead.
+func (s *Service) ValidateStandalonePreviewPath(workspaceInput string) (string, error) {
+	raw := strings.TrimSpace(workspaceInput)
+	if raw == "" {
+		return "", fmt.Errorf("missing or empty \"workspace\" directory path for read-only preview")
+	}
+	if strings.HasPrefix(raw, "file://") {
+		norm, err := pathjail.NormalizePath(raw, "")
+		if err != nil {
+			return "", err
+		}
+		raw = norm
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(homeDir) == "" {
+		return "", fmt.Errorf("resolve user home directory: %w", err)
+	}
+	guard, err := pathguard.New(pathguard.Config{
+		PluginRoot: os.Getenv("PLUGIN_ROOT"),
+	})
+	if err != nil {
+		return "", fmt.Errorf("initialize pathguard: %w", err)
+	}
+	resolved, err := guard.ResolveStandaloneRead(homeDir, raw)
+	if err != nil {
+		return "", fmt.Errorf("access denied: %w", err)
+	}
+	resolvedHome, err := guard.ResolveRoot(homeDir)
+	if err == nil && resolved == resolvedHome {
+		return "", fmt.Errorf("access denied: bare home directory %q is not a valid game workspace", resolved)
+	}
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return "", fmt.Errorf("workspace directory does not exist: %q", resolved)
+		}
+		return "", fmt.Errorf("stat workspace directory %q: %w", resolved, statErr)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("workspace path is not a directory: %q", resolved)
+	}
+	if roots := pathjail.AllowedRoots(s.dataDir); len(roots) > 0 {
+		if err := pathguard.EnsureConfined(roots, resolved); err != nil {
+			return "", fmt.Errorf("access denied: path %q is outside allowed workspace directories: %w", resolved, err)
+		}
+	}
+	return resolved, nil
+}
+
 // ResolveWorkspace normalizes workspaceInput, enforces workspace path confinement,
 // discovers its main package(s), and checks for go.mod.
 func (s *Service) ResolveWorkspace(workspaceInput, requestedPkg string) (WorkspaceInfo, error) {
@@ -333,6 +384,19 @@ func (s *Service) ResolveWorkspace(workspaceInput, requestedPkg string) (Workspa
 	if err != nil {
 		return WorkspaceInfo{}, err
 	}
+	return s.resolveWorkspaceInfo(resolvedPath, requestedPkg)
+}
+
+// ResolvePreviewWorkspace resolves a read-only preview Go workspace under $HOME without mutating it.
+func (s *Service) ResolvePreviewWorkspace(workspaceInput, requestedPkg string) (WorkspaceInfo, error) {
+	resolvedPath, err := s.ValidateStandalonePreviewPath(workspaceInput)
+	if err != nil {
+		return WorkspaceInfo{}, err
+	}
+	return s.resolveWorkspaceInfo(resolvedPath, requestedPkg)
+}
+
+func (s *Service) resolveWorkspaceInfo(resolvedPath, requestedPkg string) (WorkspaceInfo, error) {
 
 	packages := DiscoverRunnableGoPackages(resolvedPath)
 	pkg := "."

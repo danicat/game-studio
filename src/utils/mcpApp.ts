@@ -344,6 +344,12 @@ export async function connectMcpApp(
     return currentCapabilities;
   }
 
+  if (typeof window !== 'undefined' && window.parent === window) {
+    currentCapabilities = deriveHostCapabilities(false, undefined, undefined);
+    handlers.onHostCapabilitiesChange?.(currentCapabilities);
+    return currentCapabilities;
+  }
+
   const appVersion =
     typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0-dev';
   const app = new App(

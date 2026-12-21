@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,8 @@ import (
 	"time"
 
 	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/bind"
+	"github.com/danicat/mcp-app-kit/settings"
 )
 
 func TestWorkspaceAndPackageDiscovery(t *testing.T) {
@@ -800,5 +803,179 @@ func TestSpriteImageHTTPConfinementAndRejectsJSON(t *testing.T) {
 	// 6. Valid PNG inside dataDir -> 200 image/png
 	if rec := doGet(svc.SpriteImageURL(wsDir, dataPng)); rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("expected 200 image/png for dataDir PNG, got %d ct=%q (%s)", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+}
+
+func TestLoopbackBearerAuthPNACORSAndScratchIsolation(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "scratch-http-data")
+	svc, err := NewService(Config{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	handler := svc.httpHandler()
+
+	// 1. OPTIONS preflight returns Private Network Access header, Authorization in ACAH,
+	// merges Access-Control-Request-Headers, and never emits Access-Control-Allow-Credentials.
+	preReq := httptest.NewRequest(http.MethodOptions, svc.Origin()+"/playtest/sprite-import", nil)
+	preReq.Header.Set("Origin", "https://sandbox-v2.antigravity.local")
+	preReq.Header.Set("Access-Control-Request-Private-Network", "true")
+	preReq.Header.Set("Access-Control-Request-Headers", "Authorization, X-Custom-Trace")
+	preRec := httptest.NewRecorder()
+	handler.ServeHTTP(preRec, preReq)
+	if preRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on OPTIONS, got %d", preRec.Code)
+	}
+	if preRec.Header().Get("Access-Control-Allow-Origin") != "*" ||
+		preRec.Header().Get("Access-Control-Allow-Private-Network") != "true" ||
+		preRec.Header().Get("Access-Control-Allow-Credentials") != "" ||
+		preRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected CORS/PNA headers: %+v", preRec.Header())
+	}
+	acah := preRec.Header().Get("Access-Control-Allow-Headers")
+	for _, want := range []string{"Authorization", "Content-Type", "X-Playtest-Token", "Cache-Control", "Pragma", "X-Custom-Trace"} {
+		if !strings.Contains(acah, want) {
+			t.Fatalf("expected Access-Control-Allow-Headers %q to contain %q", acah, want)
+		}
+	}
+
+	// 2. Create two scratch sessions; import PNG into session A using Authorization: Bearer <token>.
+	sidA, dirA, err := svc.ResolveScratchDir("")
+	if err != nil {
+		t.Fatalf("ResolveScratchDir A failed: %v", err)
+	}
+	sidB, dirB, err := svc.ResolveScratchDir("")
+	if err != nil {
+		t.Fatalf("ResolveScratchDir B failed: %v", err)
+	}
+	pngStub := []byte("\x89PNG\r\n\x1a\nscratch-bearer-payload")
+	importURL := fmt.Sprintf("%s/playtest/sprite-import?scratchSessionId=%s&kind=image&character=slime&filename=ref.png", svc.Origin(), url.QueryEscape(sidA))
+	impReq := httptest.NewRequest(http.MethodPost, importURL, bytes.NewReader(pngStub))
+	impReq.Header.Set("Authorization", "Bearer "+svc.Token())
+	impReq.Header.Set("Content-Type", "image/png")
+	impRec := httptest.NewRecorder()
+	handler.ServeHTTP(impRec, impReq)
+	if impRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on scratch sprite-import with Bearer auth, got %d (%s)", impRec.Code, impRec.Body.String())
+	}
+	var impOut struct {
+		Path             string `json:"path"`
+		Filename         string `json:"filename"`
+		URL              string `json:"url"`
+		ScratchSessionID string `json:"scratchSessionId"`
+	}
+	if err := json.Unmarshal(impRec.Body.Bytes(), &impOut); err != nil {
+		t.Fatalf("decode scratch sprite-import response: %v", err)
+	}
+	if impOut.ScratchSessionID != sidA || !strings.HasPrefix(impOut.Path, dirA) || !strings.Contains(impOut.URL, "scratchSessionId="+url.QueryEscape(sidA)) {
+		t.Fatalf("unexpected scratch sprite-import output: %+v (dirA=%q)", impOut, dirA)
+	}
+
+	// 3. Fetch imported PNG via /playtest/sprite-image?scratchSessionId=... using Authorization: Bearer.
+	getReq := httptest.NewRequest(http.MethodGet, impOut.URL, nil)
+	getReq.Header.Set("Authorization", "Bearer "+svc.Token())
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK || !bytes.Equal(getRec.Body.Bytes(), pngStub) || getRec.Header().Get("Access-Control-Allow-Private-Network") != "true" {
+		t.Fatalf("unexpected scratch sprite-image GET: code=%d len=%d headers=%+v", getRec.Code, getRec.Body.Len(), getRec.Header())
+	}
+
+	// 4. Cross-session isolation: session B cannot read session A's file, and invalid session IDs are rejected.
+	crossReq := httptest.NewRequest(http.MethodGet, svc.SpriteScratchImageURL(sidB, impOut.Path), nil)
+	crossReq.Header.Set("Authorization", "Bearer "+svc.Token())
+	crossRec := httptest.NewRecorder()
+	handler.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 reading session A file from session B (%s), got %d (%s)", dirB, crossRec.Code, crossRec.Body.String())
+	}
+
+	badSidReq := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/sprite-image?scratchSessionId=../escape&path=a.png", nil)
+	badSidReq.Header.Set("Authorization", "Bearer "+svc.Token())
+	badSidRec := httptest.NewRecorder()
+	handler.ServeHTTP(badSidRec, badSidReq)
+	if badSidRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for traversal scratchSessionId, got %d", badSidRec.Code)
+	}
+
+	// 5. Authorization: Bearer works on /playtest/ref-template and /playtest/captures too.
+	refReq := httptest.NewRequest(http.MethodGet, svc.RefTemplateURL(), nil)
+	refReq.Header.Set("Authorization", "Bearer "+svc.Token())
+	refRec := httptest.NewRecorder()
+	handler.ServeHTTP(refRec, refReq)
+	if refRec.Code != http.StatusOK || refRec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("expected 200 image/png on /playtest/ref-template with Bearer token, got %d", refRec.Code)
+	}
+}
+
+func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "settings-data")
+	wsDir := filepath.Join(t.TempDir(), "bound-game")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(Config{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// FailBind wakes waiter with *bind.RejectedError wrapping bind.ErrRejected.
+	const tok = "reject-token-service-1234567890"
+	if err := svc.FailBind(tok, "No folder open."); err != nil {
+		t.Fatalf("FailBind failed: %v", err)
+	}
+	_, bound, err := svc.AwaitBind(context.Background(), tok, 200*time.Millisecond)
+	if bound || !errors.Is(err, bind.ErrRejected) {
+		t.Fatalf("expected bind.ErrRejected from AwaitBind after FailBind, got bound=%v err=%v", bound, err)
+	}
+	var rej *bind.RejectedError
+	if !errors.As(err, &rej) || rej.Reason != "No folder open." {
+		t.Fatalf("expected RejectedError reason %q, got %v", "No folder open.", err)
+	}
+
+	// Two-tier settings: global save syncs to PersistedState; workspace overrides overlay cleanly; reset restores global.
+	snap, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{
+		"theme":          "dark",
+		"dvrDurationSec": 90,
+		"muted":          true,
+	})
+	if err != nil {
+		t.Fatalf("SaveTwoTierSettings(global) failed: %v", err)
+	}
+	if snap.Effective["theme"] != "dark" || svc.GetState().Theme != "dark" || svc.GetState().DvrDurationSec != 90 || !svc.GetState().Muted {
+		t.Fatalf("global settings failed to sync with PersistedState: snap=%+v state=%+v", snap, svc.GetState())
+	}
+
+	// Workspace save fails fast when unbound.
+	if _, err := svc.SaveTwoTierSettings(settings.ScopeWorkspace, "", map[string]any{"defaultPkg": "./cmd/game"}); err == nil {
+		t.Fatalf("expected workspace-scoped save without workspace to fail fast")
+	}
+
+	wsSnap, err := svc.SaveTwoTierSettings(settings.ScopeWorkspace, wsDir, map[string]any{
+		"theme":      "light",
+		"defaultPkg": "./cmd/game",
+	})
+	if err != nil {
+		t.Fatalf("SaveTwoTierSettings(workspace) failed: %v", err)
+	}
+	if !wsSnap.WorkspaceBound || wsSnap.Effective["theme"] != "light" || wsSnap.Effective["defaultPkg"] != "./cmd/game" || wsSnap.Global["theme"] != "dark" {
+		t.Fatalf("unexpected workspace snapshot: %+v", wsSnap)
+	}
+
+	resetKeySnap, err := svc.ResetWorkspaceSettingsKey(wsDir, "theme")
+	if err != nil {
+		t.Fatalf("ResetWorkspaceSettingsKey failed: %v", err)
+	}
+	if resetKeySnap.Effective["theme"] != "dark" || resetKeySnap.Effective["defaultPkg"] != "./cmd/game" {
+		t.Fatalf("unexpected snapshot after resetting theme key: %+v", resetKeySnap)
+	}
+
+	resetAllSnap, err := svc.ResetWorkspaceSettings(wsDir)
+	if err != nil {
+		t.Fatalf("ResetWorkspaceSettings failed: %v", err)
+	}
+	if len(resetAllSnap.Overrides) != 0 || resetAllSnap.Effective["defaultPkg"] != "" {
+		t.Fatalf("unexpected snapshot after resetting workspace: %+v", resetAllSnap)
 	}
 }

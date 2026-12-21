@@ -22,10 +22,12 @@ import {
   generateSpriteReference,
   generateSpriteVideo,
   getWorkspacePath,
+  isWorkspaceBound,
   loadSpriteProject,
   maskEditSpriteFrame,
   packSpriteMasterAtlas,
   runPixelProcess,
+  saveLooseAsset,
   saveSpriteProject,
   uploadSpriteImportFile,
   type GaitQCReport,
@@ -203,11 +205,16 @@ export class SpriteEditorView {
   private readonly rootEl: HTMLElement;
   private readonly toolbarEl: HTMLElement | null;
   private readonly onStateChange?: () => void;
+  private readonly ensureAppAIAuth?: (reason: string) => Promise<boolean>;
 
   // Canonical checkout project state
   private projectPath = '';
   private projectWorkspace = '';
   private projectFilename = '';
+  private scratchSessionId = '';
+  private looseSaveSourcePath = '';
+  private looseSaveTitle = 'Save Asset under $HOME';
+  private isSavingLooseAsset = false;
   private workspaceSpriteProjects: SpriteProjectListItem[] = [];
   private galleryThumbBlobs = new Map<string, string>();
   private galleryOpen = false;
@@ -294,11 +301,13 @@ export class SpriteEditorView {
     options?: {
       toolbarEl?: HTMLElement | null;
       onStateChange?: () => void;
+      ensureAppAIAuth?: (reason: string) => Promise<boolean>;
     }
   ) {
     this.rootEl = rootEl;
     this.toolbarEl = options?.toolbarEl ?? null;
     this.onStateChange = options?.onStateChange;
+    this.ensureAppAIAuth = options?.ensureAppAIAuth;
     this.maskCanvas = document.createElement('canvas');
     this.maskCanvas.width = 256;
     this.maskCanvas.height = 256;
@@ -483,7 +492,79 @@ export class SpriteEditorView {
   }
 
   private getSpriteWorkspace(): string {
+    if (!isWorkspaceBound()) {
+      return '';
+    }
     return this.projectWorkspace || getWorkspacePath().trim();
+  }
+
+  private isBoundWorkspace(): boolean {
+    return isWorkspaceBound() && Boolean(this.getSpriteWorkspace());
+  }
+
+  private ensureScratchSessionId(): string {
+    if (!this.scratchSessionId) {
+      const bytes = new Uint8Array(12);
+      if (typeof globalThis.crypto?.getRandomValues === 'function') {
+        globalThis.crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i++) {
+          bytes[i] = Math.floor(Math.random() * 256);
+        }
+      }
+      this.scratchSessionId =
+        'scratch-' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    return this.scratchSessionId;
+  }
+
+  private activeScratchSessionId(): string | undefined {
+    return this.isBoundWorkspace() ? undefined : this.ensureScratchSessionId();
+  }
+
+  private getActiveExportableAsset(): { sourcePath: string; suggestedFilename: string; title: string } | null {
+    const slug =
+      (this.characterName || 'hero')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_') || 'hero';
+    if (this.stageView === 'master' && this.atlasPngPath) {
+      return {
+        sourcePath: this.atlasPngPath,
+        suggestedFilename: `${slug}_master.png`,
+        title: 'Save Master Sheet under $HOME',
+      };
+    }
+    const active = this.getActiveAction();
+    if (this.stageView === 'action' && active?.sprite?.pngPath) {
+      return {
+        sourcePath: active.sprite.pngPath,
+        suggestedFilename: `${slug}_${active.name}.png`,
+        title: `Save ${active.name} Sprite under $HOME`,
+      };
+    }
+    if (this.refPath) {
+      return {
+        sourcePath: this.refPath,
+        suggestedFilename: `${slug}_reference.png`,
+        title: 'Save Character Reference under $HOME',
+      };
+    }
+    if (this.atlasPngPath) {
+      return {
+        sourcePath: this.atlasPngPath,
+        suggestedFilename: `${slug}_master.png`,
+        title: 'Save Master Sheet under $HOME',
+      };
+    }
+    if (active?.sprite?.pngPath) {
+      return {
+        sourcePath: active.sprite.pngPath,
+        suggestedFilename: `${slug}_${active.name}.png`,
+        title: `Save ${active.name} Sprite under $HOME`,
+      };
+    }
+    return null;
   }
 
   private renderSurfaceSwitchMarkup(id: string): string {
@@ -524,6 +605,7 @@ export class SpriteEditorView {
         <div class="zone2-row-right">
           <div class="palette-group" role="toolbar" focusgroup="toolbar wrap" aria-label="Sprite canvas tools">
             <button type="button" id="btn-project-save" class="icon-btn" data-tip="Save Project" data-kbd="⌘S" data-axis="bottom" aria-label="Save Sprite Project">${ICONS.save}</button>
+            <button type="button" id="btn-save-loose-asset" class="icon-btn" disabled data-tip="Save copy under $HOME" data-axis="bottom" aria-label="Save asset copy under $HOME">${ICONS.download}</button>
             <button type="button" id="btn-sprite-compare" class="icon-btn" aria-pressed="false" disabled data-tip="Compare Reference" data-axis="bottom" aria-label="Compare against Character Reference">${ICONS.compare}</button>
             <button type="button" id="btn-sprite-mask" class="icon-btn" aria-pressed="false" disabled data-tip="Mask Fix" data-axis="bottom" aria-label="Paint mask on chroma layer">${ICONS.pen}</button>
             <button type="button" id="btn-sprite-guides" class="icon-btn" aria-pressed="true" data-tip="Alignment Guides" data-axis="bottom" aria-label="Toggle foot and center guides">${ICONS.grid}</button>
@@ -550,11 +632,23 @@ export class SpriteEditorView {
           <div class="checkout-drawer-head">
             <div class="checkout-drawer-title">${ICONS.grid}<span>Turnaround Template</span></div>
             <div class="sprite-inline-drawer-actions">
-              <button type="button" id="btn-download-template" class="btn btn-xs btn-primary">${ICONS.download}<span>Download</span></button>
+              <button type="button" id="btn-download-template" class="btn btn-xs btn-primary">${ICONS.download}<span>Save Copy</span></button>
               <button type="button" id="btn-close-template" class="icon-btn" aria-label="Close template">${ICONS.close}</button>
             </div>
           </div>
           <img id="img-ref-template" class="sprite-template-img" alt="Character turnaround template" />
+        </div>
+
+        <!-- Inline Save Loose Asset under $HOME Drawer -->
+        <div id="drawer-save-loose" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Save asset under home directory">
+          <div class="checkout-drawer-head">
+            <div class="checkout-drawer-title">${ICONS.download}<span id="save-loose-title">Save Asset under $HOME</span></div>
+            <button type="button" id="btn-close-save-loose" class="icon-btn" aria-label="Close save copy drawer">${ICONS.close}</button>
+          </div>
+          <div class="sprite-inline-row sprite-loose-save-row">
+            <input type="text" id="input-save-loose-path" class="settings-text-input mono" placeholder="~/Desktop/hero.png" aria-label="Destination path under home directory" spellcheck="false" />
+            <button type="button" id="btn-confirm-save-loose" class="btn btn-xs btn-primary">${ICONS.save}<span>Save</span></button>
+          </div>
         </div>
 
         <!-- Unified Visual Tab Bar: [Ref] | [idle] [run] [+] | [Master] -->
@@ -780,6 +874,26 @@ export class SpriteEditorView {
     this.q('#btn-project-save')?.addEventListener('click', () => {
       void this.handleSaveProject(false);
     });
+    this.q('#btn-save-loose-asset')?.addEventListener('click', () => {
+      const target = this.getActiveExportableAsset();
+      if (!target) {
+        StudioNotifier.info('Generate or import a sprite asset first.', 2200);
+        return;
+      }
+      this.openLooseSaveDrawer(target);
+    });
+    this.q('#btn-close-save-loose')?.addEventListener('click', () => {
+      this.q('#drawer-save-loose')?.classList.add('hidden');
+    });
+    this.q('#btn-confirm-save-loose')?.addEventListener('click', () => {
+      void this.handleConfirmLooseAssetSave();
+    });
+    this.q<HTMLInputElement>('#input-save-loose-path')?.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Enter') {
+        e.preventDefault();
+        void this.handleConfirmLooseAssetSave();
+      }
+    });
 
     this.rootEl.addEventListener('keydown', (e) => {
       const ke = e as KeyboardEvent;
@@ -851,24 +965,16 @@ export class SpriteEditorView {
       }
     });
 
-    // Instant native <input type="file"> pickers (zero osascript lag)
+    // Instant native <input type="file"> pickers (works in both bound workspaces and unbound scratch)
     const refFileInput = this.q<HTMLInputElement>('#input-import-ref-file');
     const videoFileInput = this.q<HTMLInputElement>('#input-import-video-file');
     const triggerRefPick = () => {
-      if (!this.getSpriteWorkspace()) {
-        StudioNotifier.info('Connect a workspace first before importing reference art.', 2400);
-        return;
-      }
       if (refFileInput) {
         refFileInput.value = '';
         refFileInput.click();
       }
     };
     const triggerVideoPick = () => {
-      if (!this.getSpriteWorkspace()) {
-        StudioNotifier.info('Connect a workspace first before importing a video.', 2400);
-        return;
-      }
       if (videoFileInput) {
         videoFileInput.value = '';
         videoFileInput.click();
@@ -1144,7 +1250,7 @@ export class SpriteEditorView {
    */
   private async maybePersistOnAssetMutation(): Promise<void> {
     this.markDirty();
-    if (!this.getSpriteWorkspace() || !this.hasPersistedAssets() || this.isSavingProject) {
+    if (!this.isBoundWorkspace() || !this.hasPersistedAssets() || this.isSavingProject) {
       return;
     }
     await this.handleSaveProject(true);
@@ -1152,11 +1258,16 @@ export class SpriteEditorView {
 
   private async handleSaveProject(silent = false): Promise<void> {
     if (this.isSavingProject) return;
-    const ws = this.getSpriteWorkspace();
-    if (!ws) {
-      if (!silent) StudioNotifier.info('Connect a workspace first to save sprite projects.', 2400);
+    if (!this.isBoundWorkspace()) {
+      if (!silent) {
+        StudioNotifier.info(
+          'Bind a workspace in the top bar to save sprite projects into a repository.',
+          2600
+        );
+      }
       return;
     }
+    const ws = this.getSpriteWorkspace();
     this.isSavingProject = true;
     this.syncToolbarUI();
     try {
@@ -1492,35 +1603,80 @@ export class SpriteEditorView {
     }
   }
 
-  private async handleDownloadTemplate(): Promise<void> {
-    try {
-      if (!this.templateBlobUrl) {
-        this.templateBlobUrl = await fetchRefTemplateBlobUrl();
-      }
-      const a = document.createElement('a');
-      a.href = this.templateBlobUrl;
-      a.download = 'character_reference_template.png';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    } catch (err: any) {
-      StudioNotifier.error('Failed to download template', err?.message || String(err));
+  private openLooseSaveDrawer(opts: {
+    sourcePath: string;
+    suggestedFilename: string;
+    title: string;
+  }): void {
+    this.looseSaveSourcePath = opts.sourcePath;
+    this.looseSaveTitle = opts.title;
+    const drawer = this.q('#drawer-save-loose');
+    const titleEl = this.q('#save-loose-title');
+    const inputEl = this.q<HTMLInputElement>('#input-save-loose-path');
+    if (titleEl) titleEl.textContent = this.looseSaveTitle;
+    if (inputEl) {
+      inputEl.value = `~/Desktop/${opts.suggestedFilename}`;
     }
+    drawer?.classList.remove('hidden');
+    inputEl?.focus();
+    inputEl?.select();
+  }
+
+  private async handleConfirmLooseAssetSave(): Promise<void> {
+    if (this.isSavingLooseAsset || !this.looseSaveSourcePath) return;
+    const inputEl = this.q<HTMLInputElement>('#input-save-loose-path');
+    const destinationPath = (inputEl?.value || '').trim();
+    if (!destinationPath) {
+      StudioNotifier.info('Enter a destination path under your home directory.', 2200);
+      inputEl?.focus();
+      return;
+    }
+    this.isSavingLooseAsset = true;
+    const saveBtn = this.q<HTMLButtonElement>('#btn-confirm-save-loose');
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML = `${ICONS.spinner}<span>Saving...</span>`;
+    }
+    try {
+      const res = await saveLooseAsset({
+        sourcePath: this.looseSaveSourcePath,
+        destinationPath,
+        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        scratchSessionId: this.activeScratchSessionId(),
+      });
+      this.q('#drawer-save-loose')?.classList.add('hidden');
+      StudioNotifier.success(`Saved copy to ${res.savedPath || destinationPath}`, 2800);
+    } catch (err: any) {
+      StudioNotifier.error('Failed to save asset copy', err?.message || String(err));
+    } finally {
+      this.isSavingLooseAsset = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.innerHTML = `${ICONS.save}<span>Save</span>`;
+      }
+    }
+  }
+
+  private async handleDownloadTemplate(): Promise<void> {
+    this.q('#drawer-ref-template')?.classList.add('hidden');
+    this.openLooseSaveDrawer({
+      sourcePath: 'ref-template',
+      suggestedFilename: 'character_reference_template.png',
+      title: 'Save Turnaround Template under $HOME',
+    });
   }
 
   private async handleImportRefFile(file: File): Promise<void> {
     if (this.isImportingRef) return;
-    const ws = this.getSpriteWorkspace();
-    if (!ws) {
-      StudioNotifier.info('Connect a workspace first.', 2200);
-      return;
-    }
+    const ws = this.isBoundWorkspace() ? this.getSpriteWorkspace() : '';
+    const scratchSessionId = this.activeScratchSessionId();
     this.isImportingRef = true;
     try {
       const imported = await uploadSpriteImportFile({
         file,
         kind: 'image',
-        workspace: ws,
+        workspace: ws || undefined,
+        scratchSessionId,
         characterName: this.characterName,
       });
       this.sourceRefPath = imported.path;
@@ -1561,11 +1717,22 @@ export class SpriteEditorView {
       promptInput?.focus();
       return;
     }
+    if (this.ensureAppAIAuth) {
+      const authorized = await this.ensureAppAIAuth(
+        hasSource
+          ? 'Normalizing an imported reference sheet requires App AI.'
+          : 'Generating a character reference sheet requires App AI.'
+      );
+      if (!authorized) {
+        return;
+      }
+    }
     this.isGeneratingRef = true;
     this.syncRefView();
     try {
       const res = await generateSpriteReference({
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        scratchSessionId: this.activeScratchSessionId(),
         characterName: this.characterName,
         prompt,
         sourceImagePath: this.sourceRefPath || undefined,
@@ -1594,6 +1761,14 @@ export class SpriteEditorView {
       this.syncUI();
       return;
     }
+    if (this.ensureAppAIAuth) {
+      const authorized = await this.ensureAppAIAuth(
+        'Generating a motion animation clip requires App AI.'
+      );
+      if (!authorized) {
+        return;
+      }
+    }
 
     action.generatingVideo = true;
     action.statusMessage = 'Generating video...';
@@ -1606,7 +1781,8 @@ export class SpriteEditorView {
         action.prompt = promptInput.value.trim() || defaultMetaForAction(action.name).defaultPrompt;
       }
       const res = await generateSpriteVideo({
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        scratchSessionId: this.activeScratchSessionId(),
         characterName: this.characterName,
         action: action.name,
         refPath: this.refPath,
@@ -1636,17 +1812,15 @@ export class SpriteEditorView {
 
   private async handleImportVideoFile(action: ActionEntry, file: File): Promise<void> {
     if (!action || this.isImportingVideo) return;
-    const ws = this.getSpriteWorkspace();
-    if (!ws) {
-      StudioNotifier.info('Connect a workspace first.', 2200);
-      return;
-    }
+    const ws = this.isBoundWorkspace() ? this.getSpriteWorkspace() : '';
+    const scratchSessionId = this.activeScratchSessionId();
     this.isImportingVideo = true;
     try {
       const imported = await uploadSpriteImportFile({
         file,
         kind: 'video',
-        workspace: ws,
+        workspace: ws || undefined,
+        scratchSessionId,
         characterName: this.characterName,
         action: action.name,
       });
@@ -1695,7 +1869,8 @@ export class SpriteEditorView {
 
     try {
       const res = await extractSpriteAction({
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        scratchSessionId: this.activeScratchSessionId(),
         characterName: this.characterName,
         action: action.name,
         videoPath: action.videoPath,
@@ -1750,6 +1925,15 @@ export class SpriteEditorView {
       return;
     }
 
+    if (this.ensureAppAIAuth) {
+      const authorized = await this.ensureAppAIAuth(
+        'Fixing masked sprite regions requires App AI.'
+      );
+      if (!authorized) {
+        return;
+      }
+    }
+
     this.isApplyingMask = true;
     const applyBtn = this.q<HTMLButtonElement>('#btn-mask-apply');
     if (applyBtn) {
@@ -1758,7 +1942,8 @@ export class SpriteEditorView {
     }
     try {
       const updated = await maskEditSpriteFrame({
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        scratchSessionId: this.activeScratchSessionId(),
         characterName: this.characterName,
         action: active.name,
         chromaPngPath: active.chromaPngPath,
@@ -1809,7 +1994,8 @@ export class SpriteEditorView {
       const slotCols = action.chromaCols || action.sprite?.cols || action.framesCount || 1;
       const slotRows = action.chromaRows || action.sprite?.rows || 1;
       const res = await runPixelProcess({
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        scratchSessionId: this.activeScratchSessionId(),
         characterName: this.characterName,
         action: action.name,
         filePath: srcPath,
@@ -1867,7 +2053,8 @@ export class SpriteEditorView {
         excludedFrames: a.excludedFrames.size > 0 ? Array.from(a.excludedFrames) : undefined,
       }));
       const packed = await packSpriteMasterAtlas({
-        workspace: this.getSpriteWorkspace() || undefined,
+        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        scratchSessionId: this.activeScratchSessionId(),
         characterName: this.characterName,
         style: this.style,
         actions: specs,
@@ -1897,11 +2084,14 @@ export class SpriteEditorView {
    */
   private async handleExport(format: SpriteExportFormat): Promise<void> {
     if (this.exportingFormat) return;
-    const ws = this.getSpriteWorkspace();
-    if (!ws) {
-      StudioNotifier.info('Connect a workspace first.', 2200);
+    if (!this.isBoundWorkspace()) {
+      StudioNotifier.info(
+        'Bind a workspace in the top bar to export directly into assets/sprites/, or use Save Copy under $HOME.',
+        2800
+      );
       return;
     }
+    const ws = this.getSpriteWorkspace();
     const targetPng = this.atlasPngPath || this.getActiveAction()?.sprite?.pngPath || '';
     if (!targetPng) {
       StudioNotifier.info('Pack a master sheet or extract an action first.', 2200);
@@ -2164,8 +2354,21 @@ export class SpriteEditorView {
     const onCanvas = this.stageView !== 'ref' && Boolean(this.getCurrentSpriteData());
     const active = this.getActiveAction();
     const hasChroma = this.stageView === 'action' && Boolean(active?.chromaPngPath);
+    const bound = this.isBoundWorkspace();
+    const looseBtn = this.q<HTMLButtonElement>('#btn-save-loose-asset');
 
-    if (saveBtn) saveBtn.disabled = this.isSavingProject || this.isLoadingProject || !this.getSpriteWorkspace();
+    if (saveBtn) {
+      saveBtn.disabled = !bound || this.isSavingProject || this.isLoadingProject;
+      saveBtn.setAttribute(
+        'data-tip',
+        bound
+          ? 'Save Project'
+          : 'Bind a workspace in the top bar to save projects to a repository'
+      );
+    }
+    if (looseBtn) {
+      looseBtn.disabled = !this.getActiveExportableAsset() || this.isSavingLooseAsset;
+    }
     if (compareBtn) {
       compareBtn.disabled = !onCanvas || !this.refBlobUrl;
       compareBtn.setAttribute('aria-pressed', String(this.compareRef && Boolean(this.refBlobUrl)));
@@ -2436,9 +2639,18 @@ export class SpriteEditorView {
         : `${ICONS.layers}<span>Pack Master</span>`;
     }
     const hasExportable = Boolean(this.atlasPngPath || active?.sprite?.pngPath);
+    const bound = this.isBoundWorkspace();
     for (const sel of ['#btn-export-aseprite', '#btn-export-png-json', '#btn-export-gif']) {
       const b = this.q<HTMLButtonElement>(sel);
-      if (b) b.disabled = !hasExportable || this.exportingFormat !== null;
+      if (b) {
+        b.disabled = !bound || !hasExportable || this.exportingFormat !== null;
+        b.setAttribute(
+          'data-tip',
+          bound
+            ? 'Export to assets/sprites/<character>/'
+            : 'Bind a workspace in the top bar to export directly to assets/sprites/'
+        );
+      }
     }
 
     // Atlas tag pills & FPS slider
