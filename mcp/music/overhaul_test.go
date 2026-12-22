@@ -36,6 +36,7 @@ func TestIsPercussionInstrumentWordBoundary(t *testing.T) {
 }
 
 func TestDelayAndLPFSweepModifiers(t *testing.T) {
+	t.Setenv("AGY_GAME_STUDIO_ALLOWED_ROOTS", "")
 	dsl := `
 title "Echo and Sweep Test"
 bpm 120

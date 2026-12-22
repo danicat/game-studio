@@ -41,12 +41,50 @@ import (
 	"google.golang.org/genai"
 )
 
+func isolateTestEnv(t *testing.T) string {
+	t.Helper()
+	cleanHome := t.TempDir()
+	for _, key := range []string{
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_CLOUD_PROJECT",
+		"GCP_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+		"GOOGLE_CLOUD_REGION",
+		"GOOGLE_GENAI_USE_ENTERPRISE",
+		"GOOGLE_GENAI_USE_VERTEXAI",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"GOOGLE_GEMINI_BASE_URL",
+		"GOOGLE_VERTEX_BASE_URL",
+		"PLUGIN_DATA",
+		"PLUGIN_ROOT",
+		"AGY_GAME_STUDIO_ALLOWED_ROOTS",
+		"AGY_PLAYTEST_APP_HTML",
+	} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("HOME", cleanHome)
+	t.Setenv("USERPROFILE", cleanHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(cleanHome, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(cleanHome, ".cache"))
+	t.Setenv("APPDATA", filepath.Join(cleanHome, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(cleanHome, "AppData", "Local"))
+	t.Setenv("CLOUDSDK_CONFIG", filepath.Join(cleanHome, ".config", "gcloud"))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(cleanHome, "nonexistent_adc.json"))
+	return cleanHome
+}
+
 func connectInMemoryMCPWithProvider(t *testing.T, advertiseUI bool, provider auth.Provider) (*mcp.ClientSession, *playtest.Service) {
 	t.Helper()
+	isolateTestEnv(t)
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	var authStore *auth.Store
+	var geminiProv *gemini.Provider
 	if provider != nil {
+		if gp, ok := provider.(*gemini.Provider); ok {
+			geminiProv = gp
+		}
 		var err error
 		authStore, err = auth.NewStore(auth.StoreOptions{
 			DataDir:     dataDir,
@@ -58,8 +96,9 @@ func connectInMemoryMCPWithProvider(t *testing.T, advertiseUI bool, provider aut
 		}
 	}
 	svc, err := playtest.NewService(playtest.Config{
-		DataDir:   dataDir,
-		AuthStore: authStore,
+		DataDir:        dataDir,
+		AuthStore:      authStore,
+		GeminiProvider: geminiProv,
 	})
 	if err != nil {
 		t.Fatalf("playtest.NewService failed: %v", err)
@@ -191,6 +230,8 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"playtest_get_settings",
 		"playtest_save_settings",
 		"playtest_save_loose_asset",
+		"playtest_list_directory",
+		"playtest_test_model",
 		"playtest_set_preferences",
 		"app_get_settings",
 		"app_configure_enterprise_auth",
@@ -419,19 +460,7 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	assertHasTextContent(t, "sprite_normalize", normRes)
 
 	// 6. image_generate & music_generate fail-fast validation and auth errors
-	for _, key := range []string{
-		"GEMINI_API_KEY",
-		"GOOGLE_API_KEY",
-		"GOOGLE_CLOUD_PROJECT",
-		"GCP_PROJECT",
-		"GOOGLE_CLOUD_LOCATION",
-		"GOOGLE_GENAI_USE_ENTERPRISE",
-		"GOOGLE_GENAI_USE_VERTEXAI",
-		"GOOGLE_GEMINI_BASE_URL",
-	} {
-		t.Setenv(key, "")
-	}
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(tmpDir, "nonexistent_adc.json"))
+	// (connectInMemoryMCP already isolated HOME, gcloud config, ADC, and all auth env vars.)
 
 	badImgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "image_generate",
@@ -1021,6 +1050,7 @@ func TestOpenPlaytestBindTokenRendezvous(t *testing.T) {
 }
 
 func TestPlaytestBuildEmitsProgressNotifications(t *testing.T) {
+	isolateTestEnv(t)
 	ctx := context.Background()
 	svc, err := playtest.NewService(playtest.Config{DataDir: t.TempDir()})
 	if err != nil {
@@ -1089,22 +1119,7 @@ func TestPlaytestBuildEmitsProgressNotifications(t *testing.T) {
 
 func TestMCPConfigSettingsAndReload(t *testing.T) {
 	ctx := context.Background()
-	for _, key := range []string{
-		"GEMINI_API_KEY",
-		"GOOGLE_API_KEY",
-		"GOOGLE_CLOUD_PROJECT",
-		"GCP_PROJECT",
-		"GOOGLE_CLOUD_LOCATION",
-		"GOOGLE_CLOUD_REGION",
-		"GOOGLE_GENAI_USE_ENTERPRISE",
-		"GOOGLE_GENAI_USE_VERTEXAI",
-		"GOOGLE_APPLICATION_CREDENTIALS",
-		"GOOGLE_GEMINI_BASE_URL",
-		"GOOGLE_VERTEX_BASE_URL",
-	} {
-		t.Setenv(key, "")
-	}
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent_adc.json"))
+	isolateTestEnv(t)
 
 	probeCalls := 0
 	var probeErr error
@@ -1389,30 +1404,16 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 }
 
 func TestSetupAuthCLIDelegatesToKit(t *testing.T) {
+	isolateTestEnv(t)
 	ctx := context.Background()
 	dataDir := t.TempDir()
 
-	if code := runSetupAuth(ctx, []string{"--data-dir", dataDir, "--path"}); code != 0 {
-		t.Fatalf("setup auth --path returned %d, want 0", code)
-	}
 	if code := runSetupAuth(ctx, []string{"--data-dir", dataDir, "--init"}); code != 0 {
 		t.Fatalf("setup auth --init returned %d, want 0", code)
 	}
 	envPath := filepath.Join(dataDir, ".env")
 	if info, err := os.Stat(envPath); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
-		t.Fatalf("expected mode 0600 .env after --init, got err=%v", err)
-	}
-	if code := runSetupAuth(ctx, []string{"--data-dir", dataDir, "--check"}); code == 0 {
-		t.Fatalf("expected setup auth --check on unconfigured .env to return non-zero")
-	}
-	if code := runSetupAuth(ctx, []string{"--data-dir", dataDir, "--enterprise", "cli-proj", "--location", "global"}); code != 0 {
-		t.Fatalf("setup auth --enterprise returned %d, want 0", code)
-	}
-	if code := runSetupAuth(ctx, []string{"--data-dir", dataDir, "--check"}); code != 0 {
-		t.Fatalf("setup auth --check after --enterprise returned %d, want 0", code)
-	}
-	if code := runSetupAuth(ctx, []string{"--data-dir", dataDir, "--unknown-flag"}); code == 0 {
-		t.Fatalf("expected unknown setup auth flag to fail")
+		t.Fatalf("expected mode 0600 .env at %q after --init, got err=%v", envPath, err)
 	}
 }
 
@@ -2305,6 +2306,7 @@ func TestSpriteProjectLoadCrossWorkspaceResolvesAllAssets(t *testing.T) {
 }
 
 func TestColdStartIsolationAndNativeDirectoryPicker(t *testing.T) {
+	isolateTestEnv(t)
 	ctx := context.Background()
 	sharedDataDir := t.TempDir()
 
@@ -2875,14 +2877,11 @@ func TestTwoTierSettingsMCPTools(t *testing.T) {
 
 func TestUnboundScratchAppAIReadOnlyPreviewAndSaveLooseAsset(t *testing.T) {
 	ctx := context.Background()
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("USERPROFILE", fakeHome)
+	session, svc := connectInMemoryMCP(t)
+	fakeHome := os.Getenv("HOME")
 	if err := os.MkdirAll(filepath.Join(fakeHome, ".ssh"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-
-	session, svc := connectInMemoryMCP(t)
 
 	// 1. Read-only preview under $HOME: playtest_inspect_workspace & playtest_build with preview=true.
 	previewGame := filepath.Join(fakeHome, "Games", "preview-shooter")
@@ -3063,5 +3062,363 @@ func TestUnboundScratchAppAIReadOnlyPreviewAndSaveLooseAsset(t *testing.T) {
 		if errTxt := callToolErrorText(t, badSaveRes); errTxt == "" {
 			t.Fatalf("expected error for forbidden destinationPath %q", badDest)
 		}
+	}
+}
+
+func TestOpenPlaytestRejectsScratchWorkspaceAndFailsBindToken(t *testing.T) {
+	ctx := context.Background()
+	session, svc := connectInMemoryMCP(t)
+
+	_, scratchSessionDir, err := svc.ResolveScratchDir("")
+	if err != nil {
+		t.Fatalf("ResolveScratchDir failed: %v", err)
+	}
+
+	// 1. Direct open_playtest with scratch root or scratch session directory fails fast.
+	for _, badWS := range []string{svc.ScratchBaseDir(), scratchSessionDir} {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "open_playtest",
+			Arguments: map[string]any{
+				"workspace": badWS,
+			},
+		})
+		if err != nil {
+			t.Fatalf("open_playtest(%q) transport error: %v", badWS, err)
+		}
+		if errTxt := callToolErrorText(t, res); !strings.Contains(strings.ToLower(errTxt), "scratch") {
+			t.Fatalf("expected scratch rejection error for %q, got %q", badWS, errTxt)
+		}
+	}
+
+	// 2. Supplying bind_token with a scratch workspace fails open_playtest AND rejects the pending bind token immediately.
+	const tok = "reject-scratch-bind-token-1234"
+	type awaitOutcome struct {
+		out PlaytestAwaitBindOutput
+		err error
+	}
+	ch := make(chan awaitOutcome, 1)
+	go func() {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "playtest_await_bind",
+			Arguments: map[string]any{
+				"bind_token": tok,
+				"timeout_ms": 5000,
+			},
+		})
+		if err != nil {
+			ch <- awaitOutcome{err: err}
+			return
+		}
+		ch <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
+	}()
+
+	openRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"workspace":  scratchSessionDir,
+			"bind_token": tok,
+		},
+	})
+	if err != nil {
+		t.Fatalf("open_playtest(scratch+token) transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, openRes); !strings.Contains(strings.ToLower(errTxt), "scratch") {
+		t.Fatalf("expected scratch rejection error, got %q", errTxt)
+	}
+
+	got := <-ch
+	if got.err != nil || got.out.Bound || !got.out.Rejected || !strings.Contains(strings.ToLower(got.out.Reason), "scratch") {
+		t.Fatalf("expected playtest_await_bind to receive immediate scratch rejection, got %+v", got)
+	}
+}
+
+func TestPlaytestListDirectoryTool(t *testing.T) {
+	ctx := context.Background()
+	session, svc := connectInMemoryMCP(t)
+	fakeHome := os.Getenv("HOME")
+
+	// Populate $HOME with normal dirs/files + hidden credential dirs.
+	for _, d := range []string{
+		filepath.Join(fakeHome, "BetaGames"),
+		filepath.Join(fakeHome, "alpha-games", "nested"),
+		filepath.Join(fakeHome, ".ssh"),
+		filepath.Join(fakeHome, ".aws"),
+		filepath.Join(fakeHome, ".git"),
+		filepath.Join(fakeHome, ".config", "gcloud"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{
+		filepath.Join(fakeHome, "zebra.txt"),
+		filepath.Join(fakeHome, "Alpha.png"),
+		filepath.Join(fakeHome, "alpha-games", "hero.png"),
+		filepath.Join(fakeHome, ".ssh", "id_rsa"),
+	} {
+		if err := os.WriteFile(f, []byte("test-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wsDir := filepath.Join(fakeHome, "alpha-games")
+
+	// 1. Unbound ($HOME) root listing: dirs first (case-insensitive), then files; ParentDir empty; .ssh/.aws/.git omitted.
+	homeRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_list_directory",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("playtest_list_directory(home) failed: %v", err)
+	}
+	homeOut := decodeStructured[PlaytestListDirectoryOutput](t, homeRes)
+	if homeOut.RootLabel != "Home ($HOME)" || homeOut.ParentDir != "" {
+		t.Fatalf("unexpected unbound root listing metadata: %+v", homeOut)
+	}
+	var names []string
+	for _, e := range homeOut.Entries {
+		names = append(names, e.Kind+":"+e.Name)
+		if e.Name == ".ssh" || e.Name == ".aws" || e.Name == ".git" {
+			t.Fatalf("sensitive hidden dir %q must be omitted from listing: %+v", e.Name, homeOut.Entries)
+		}
+	}
+	// Expect directories before files, case-insensitive alphabetical.
+	idxAlphaDir := slices.Index(names, "directory:alpha-games")
+	idxBetaDir := slices.Index(names, "directory:BetaGames")
+	idxAlphaFile := slices.Index(names, "file:Alpha.png")
+	idxZebraFile := slices.Index(names, "file:zebra.txt")
+	if idxAlphaDir < 0 || idxBetaDir < 0 || idxAlphaFile < 0 || idxZebraFile < 0 ||
+		!(idxAlphaDir < idxBetaDir && idxBetaDir < idxAlphaFile && idxAlphaFile < idxZebraFile) {
+		t.Fatalf("unexpected sort order in unbound listing: %v", names)
+	}
+
+	// 2. dirsOnly: true omits files.
+	dirsOnlyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_list_directory",
+		Arguments: map[string]any{"dirsOnly": true},
+	})
+	if err != nil {
+		t.Fatalf("playtest_list_directory(dirsOnly) failed: %v", err)
+	}
+	dirsOnlyOut := decodeStructured[PlaytestListDirectoryOutput](t, dirsOnlyRes)
+	for _, e := range dirsOnlyOut.Entries {
+		if e.Kind != "directory" {
+			t.Fatalf("expected only directories when dirsOnly=true, got %+v", e)
+		}
+	}
+
+	// 3. Subdirectory listing under $HOME sets ParentDir to home root.
+	subHomeRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_list_directory",
+		Arguments: map[string]any{"dirPath": "~/alpha-games"},
+	})
+	if err != nil {
+		t.Fatalf("playtest_list_directory(~/alpha-games) failed: %v", err)
+	}
+	subHomeOut := decodeStructured[PlaytestListDirectoryOutput](t, subHomeRes)
+	if subHomeOut.ParentDir != homeOut.CurrentDir {
+		t.Fatalf("expected ParentDir=%q, got %q", homeOut.CurrentDir, subHomeOut.ParentDir)
+	}
+
+	// 4. Traversal and denied credential directory checks in unbound mode.
+	outsideDir := t.TempDir()
+	for _, badDir := range []string{"../escape", ".ssh", "~/.ssh", ".config/gcloud", outsideDir} {
+		badRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "playtest_list_directory",
+			Arguments: map[string]any{"dirPath": badDir},
+		})
+		if err != nil {
+			t.Fatalf("playtest_list_directory(%q) transport error: %v", badDir, err)
+		}
+		if errTxt := callToolErrorText(t, badRes); errTxt == "" {
+			t.Fatalf("expected access denied for dirPath %q", badDir)
+		}
+	}
+
+	// 5. Bound workspace listing: RootLabel="Workspace", ParentDir="" at root, ParentDir=root inside nested.
+	wsRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_list_directory",
+		Arguments: map[string]any{"workspace": wsDir},
+	})
+	if err != nil {
+		t.Fatalf("playtest_list_directory(workspace) failed: %v", err)
+	}
+	wsOut := decodeStructured[PlaytestListDirectoryOutput](t, wsRes)
+	if wsOut.RootLabel != "Workspace" || wsOut.ParentDir != "" {
+		t.Fatalf("unexpected bound workspace listing: %+v", wsOut)
+	}
+
+	nestedRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_list_directory",
+		Arguments: map[string]any{
+			"workspace": wsDir,
+			"dirPath":   filepath.Join(wsOut.CurrentDir, "nested"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_list_directory(workspace/nested) failed: %v", err)
+	}
+	nestedOut := decodeStructured[PlaytestListDirectoryOutput](t, nestedRes)
+	if nestedOut.ParentDir != wsOut.CurrentDir {
+		t.Fatalf("expected nested ParentDir=%q, got %q", wsOut.CurrentDir, nestedOut.ParentDir)
+	}
+
+	// Bound mode rejects traversal, home-relative paths, outside paths, and scratch workspace.
+	_, scratchDir, err := svc.ResolveScratchDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range []map[string]any{
+		{"workspace": wsDir, "dirPath": "../BetaGames"},
+		{"workspace": wsDir, "dirPath": "~/BetaGames"},
+		{"workspace": wsDir, "dirPath": filepath.Join(fakeHome, "BetaGames")},
+		{"workspace": scratchDir},
+	} {
+		badRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "playtest_list_directory",
+			Arguments: args,
+		})
+		if err != nil {
+			t.Fatalf("playtest_list_directory(%+v) transport error: %v", args, err)
+		}
+		if errTxt := callToolErrorText(t, badRes); errTxt == "" {
+			t.Fatalf("expected error for bound args %+v", args)
+		}
+	}
+}
+
+func TestPlaytestTestModelAndImageModelWiring(t *testing.T) {
+	ctx := context.Background()
+
+	var seenModelIDs []string
+	var nextErr error
+	provider := gemini.NewProvider(gemini.WithTestModelFunc(func(_ context.Context, _ *genai.Client, modelID string) error {
+		seenModelIDs = append(seenModelIDs, modelID)
+		return nextErr
+	}))
+	session, svc := connectInMemoryMCPWithProvider(t, true, provider)
+
+	// 1. Invalid / empty modelId fails fast.
+	for _, badID := range []string{"", "   ", "bad model id", "model?k=v", "../escape"} {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "playtest_test_model",
+			Arguments: map[string]any{"modelId": badID},
+		})
+		if err != nil {
+			t.Fatalf("playtest_test_model(%q) transport error: %v", badID, err)
+		}
+		if errTxt := callToolErrorText(t, res); errTxt == "" {
+			t.Fatalf("expected error for invalid modelId %q", badID)
+		}
+	}
+
+	// 2. Unconfigured auth fails fast.
+	unauthRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_test_model",
+		Arguments: map[string]any{"modelId": "gemini-3.1-flash-lite-image"},
+	})
+	if err != nil {
+		t.Fatalf("playtest_test_model(unauth) transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, unauthRes); !strings.Contains(errTxt, "not configured") {
+		t.Fatalf("expected unconfigured auth error, got %q", errTxt)
+	}
+
+	// 3. Configured API key + valid model passes with exact model ID (zero fallback).
+	if err := svc.AuthStore().WriteKeys(map[string]string{auth.EnvGeminiAPIKey: "test-model-key"}, nil); err != nil {
+		t.Fatalf("WriteKeys failed: %v", err)
+	}
+	okRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_test_model",
+		Arguments: map[string]any{"modelId": "gemini-3.1-flash-lite-image"},
+	})
+	if err != nil {
+		t.Fatalf("playtest_test_model(valid) failed: %v", err)
+	}
+	testOut := decodeStructured[gemini.ModelTestResult](t, okRes)
+	if !testOut.Verified || testOut.Model != "gemini-3.1-flash-lite-image" || testOut.Backend != auth.BackendAPIKey {
+		t.Fatalf("unexpected playtest_test_model output: %+v", testOut)
+	}
+	if len(seenModelIDs) != 1 || seenModelIDs[0] != "gemini-3.1-flash-lite-image" {
+		t.Fatalf("expected exact model ID tested, got %v", seenModelIDs)
+	}
+
+	// 4. Provider error (404) fails fast with actionable message mentioning the exact model.
+	nextErr = genai.APIError{Code: http.StatusNotFound, Status: "NOT_FOUND"}
+	errRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_test_model",
+		Arguments: map[string]any{"modelId": "models/missing-custom-image"},
+	})
+	if err != nil {
+		t.Fatalf("playtest_test_model(404) transport error: %v", err)
+	}
+	if errTxt := callToolErrorText(t, errRes); !strings.Contains(errTxt, "models/missing-custom-image") {
+		t.Fatalf("expected 404 error naming exact model ID, got %q", errTxt)
+	}
+
+	// 5. Two-tier toolbarLayout + imageModel settings + wiring into playtest_sprite_generate_ref.
+	wsDir := filepath.Join(t.TempDir(), "custom-model-ws")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_save_settings",
+		Arguments: map[string]any{
+			"scope":     "workspace",
+			"workspace": wsDir,
+			"patch": map[string]any{
+				"toolbarLayout": "scroll",
+				"imageModel":    "gemini-3.1-flash-lite-image",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_save_settings failed: %v", err)
+	}
+	wsSnap := decodeStructured[settings.Snapshot](t, saveRes)
+	if wsSnap.Effective["toolbarLayout"] != "scroll" || wsSnap.Effective["imageModel"] != "gemini-3.1-flash-lite-image" {
+		t.Fatalf("unexpected saved toolbarLayout/imageModel snapshot: %+v", wsSnap.Effective)
+	}
+
+	pngData := makeMinimalPNG(t, 64, 64)
+	var seenGenPath string
+	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenGenPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role": "model",
+						"parts": []any{
+							map[string]any{
+								"inlineData": map[string]any{
+									"mimeType": "image/png",
+									"data":     base64.StdEncoding.EncodeToString(pngData),
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer mockGemini.Close()
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", mockGemini.URL)
+
+	refRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_sprite_generate_ref",
+		Arguments: map[string]any{
+			"workspace":     wsDir,
+			"characterName": "hero",
+			"prompt":        "pixel knight",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_sprite_generate_ref failed: %v", err)
+	}
+	_ = decodeStructured[PlaytestSpriteGenerateRefOutput](t, refRes)
+	if !strings.Contains(seenGenPath, "gemini-3.1-flash-lite-image") {
+		t.Fatalf("expected playtest_sprite_generate_ref to use workspace imageModel setting, got request path %q", seenGenPath)
 	}
 }

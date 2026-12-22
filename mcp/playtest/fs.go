@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/mcp-app-kit/mcpui"
 	"github.com/danicat/mcp-app-kit/pathguard"
 	"github.com/danicat/mcp-app-kit/worktree"
 )
@@ -319,12 +320,20 @@ func HasEnclosingGoMod(startDir string) bool {
 }
 
 // ValidateWorkspacePath ensures workspaceInput resolves inside allowed roots,
-// is not a blocked system/credential directory, and does not escape via symlinks.
+// is not a blocked system/credential directory or ephemeral scratch directory,
+// and does not escape via symlinks.
 func (s *Service) ValidateWorkspacePath(workspaceInput string) (string, error) {
 	if strings.TrimSpace(workspaceInput) == "" {
 		return "", fmt.Errorf("missing or empty \"workspace\" directory path for Go WASM compilation")
 	}
-	return pathjail.ValidatePath(workspaceInput, "", s.dataDir)
+	resolved, err := pathjail.ValidatePath(workspaceInput, "", s.dataDir)
+	if err != nil {
+		return "", err
+	}
+	if err := mcpui.ValidateWorkspaceBinding(resolved, s.ScratchBaseDir()); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 // ValidateStandalonePreviewPath validates a local Go/Ebitengine game directory under $HOME
@@ -373,6 +382,9 @@ func (s *Service) ValidateStandalonePreviewPath(workspaceInput string) (string, 
 		if err := pathguard.EnsureConfined(roots, resolved); err != nil {
 			return "", fmt.Errorf("access denied: path %q is outside allowed workspace directories: %w", resolved, err)
 		}
+	}
+	if err := mcpui.ValidateWorkspaceBinding(resolved, s.ScratchBaseDir()); err != nil {
+		return "", err
 	}
 	return resolved, nil
 }

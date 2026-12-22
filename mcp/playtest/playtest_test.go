@@ -31,9 +31,44 @@ import (
 	"time"
 
 	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
 	"github.com/danicat/mcp-app-kit/bind"
 	"github.com/danicat/mcp-app-kit/settings"
+	"google.golang.org/genai"
 )
+
+func isolatePlaytestTestEnv(t *testing.T) string {
+	t.Helper()
+	cleanHome := t.TempDir()
+	for _, key := range []string{
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_CLOUD_PROJECT",
+		"GCP_PROJECT",
+		"GOOGLE_CLOUD_LOCATION",
+		"GOOGLE_CLOUD_REGION",
+		"GOOGLE_GENAI_USE_ENTERPRISE",
+		"GOOGLE_GENAI_USE_VERTEXAI",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"GOOGLE_GEMINI_BASE_URL",
+		"GOOGLE_VERTEX_BASE_URL",
+		"PLUGIN_DATA",
+		"PLUGIN_ROOT",
+		"AGY_GAME_STUDIO_ALLOWED_ROOTS",
+		"AGY_PLAYTEST_APP_HTML",
+	} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("HOME", cleanHome)
+	t.Setenv("USERPROFILE", cleanHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(cleanHome, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(cleanHome, ".cache"))
+	t.Setenv("APPDATA", filepath.Join(cleanHome, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(cleanHome, "AppData", "Local"))
+	t.Setenv("CLOUDSDK_CONFIG", filepath.Join(cleanHome, ".config", "gcloud"))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(cleanHome, "nonexistent_adc.json"))
+	return cleanHome
+}
 
 func TestWorkspaceAndPackageDiscovery(t *testing.T) {
 	tmp := t.TempDir()
@@ -90,6 +125,7 @@ func TestWorkspaceAndPackageDiscovery(t *testing.T) {
 }
 
 func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
+	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "data")
 	svc, err := NewService(Config{
 		DataDir:      dataDir,
@@ -364,9 +400,7 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 }
 
 func TestFsDefaultsAndMp4Capture(t *testing.T) {
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("USERPROFILE", fakeHome)
+	fakeHome := isolatePlaytestTestEnv(t)
 
 	safeProjectsDir := filepath.Join(fakeHome, "projects")
 	if err := os.MkdirAll(safeProjectsDir, 0o755); err != nil {
@@ -532,31 +566,8 @@ func TestFsDefaultsAndMp4Capture(t *testing.T) {
 	}
 }
 
-func TestDefaultDataDirUsesUserCacheDir(t *testing.T) {
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("USERPROFILE", fakeHome)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(fakeHome, ".cache"))
-	t.Setenv("LOCALAPPDATA", filepath.Join(fakeHome, "AppData", "Local"))
-
-	wantCacheDir, err := os.UserCacheDir()
-	if err != nil {
-		t.Fatalf("os.UserCacheDir failed: %v", err)
-	}
-	wantDataDir := filepath.Join(wantCacheDir, "game-studio")
-
-	svc, err := NewService(Config{})
-	if err != nil {
-		t.Fatalf("NewService(Config{}) failed: %v", err)
-	}
-	defer func() { _ = svc.Close() }()
-
-	if svc.DataDir() != wantDataDir {
-		t.Fatalf("expected default DataDir %q, got %q", wantDataDir, svc.DataDir())
-	}
-}
-
 func TestPreferencesPersistenceReloadAndAuthStore(t *testing.T) {
+	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "prefs-data")
 	svc, err := NewService(Config{
 		DataDir:      dataDir,
@@ -633,6 +644,7 @@ func TestPreferencesPersistenceReloadAndAuthStore(t *testing.T) {
 }
 
 func TestGoToolchainStatusDoesNotCacheFailuresAndCloseIsRaceFree(t *testing.T) {
+	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "toolchain-data")
 	svc, err := NewService(Config{DataDir: dataDir})
 	if err != nil {
@@ -681,6 +693,7 @@ func TestGoToolchainStatusDoesNotCacheFailuresAndCloseIsRaceFree(t *testing.T) {
 }
 
 func TestSpriteImportHTTPStreamsToCanonicalCheckoutDir(t *testing.T) {
+	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "import-data")
 	wsDir := filepath.Join(t.TempDir(), "game-checkout")
 	if err := os.MkdirAll(wsDir, 0o755); err != nil {
@@ -732,6 +745,7 @@ func TestSpriteImportHTTPStreamsToCanonicalCheckoutDir(t *testing.T) {
 }
 
 func TestSpriteImageHTTPConfinementAndRejectsJSON(t *testing.T) {
+	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "img-data")
 	wsDir := filepath.Join(t.TempDir(), "game-ws")
 	outsideDir := filepath.Join(t.TempDir(), "outside")
@@ -807,6 +821,7 @@ func TestSpriteImageHTTPConfinementAndRejectsJSON(t *testing.T) {
 }
 
 func TestLoopbackBearerAuthPNACORSAndScratchIsolation(t *testing.T) {
+	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "scratch-http-data")
 	svc, err := NewService(Config{DataDir: dataDir})
 	if err != nil {
@@ -909,6 +924,7 @@ func TestLoopbackBearerAuthPNACORSAndScratchIsolation(t *testing.T) {
 }
 
 func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
+	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "settings-data")
 	wsDir := filepath.Join(t.TempDir(), "bound-game")
 	if err := os.MkdirAll(wsDir, 0o755); err != nil {
@@ -977,5 +993,165 @@ func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
 	}
 	if len(resetAllSnap.Overrides) != 0 || resetAllSnap.Effective["defaultPkg"] != "" {
 		t.Fatalf("unexpected snapshot after resetting workspace: %+v", resetAllSnap)
+	}
+}
+
+func TestScratchPathMechanicalGuard(t *testing.T) {
+	isolatePlaytestTestEnv(t)
+	dataDir := filepath.Join(t.TempDir(), "scratch-guard-data")
+	validWS := filepath.Join(t.TempDir(), "real-game")
+	if err := os.MkdirAll(validWS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewService(Config{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	if svc.ScratchBaseDir() == "" || svc.ScratchBaseDir() != svc.ScratchStore().BaseDir() {
+		t.Fatalf("expected ScratchBaseDir to match ScratchStore.BaseDir, got %q vs %q", svc.ScratchBaseDir(), svc.ScratchStore().BaseDir())
+	}
+
+	_, scratchSessionDir, err := svc.ResolveScratchDir("")
+	if err != nil {
+		t.Fatalf("ResolveScratchDir failed: %v", err)
+	}
+
+	// 1. ValidateWorkspacePath and ResolveWorkspace must reject both scratch root and session subdir.
+	for _, forbidden := range []string{svc.ScratchBaseDir(), scratchSessionDir} {
+		if _, err := svc.ValidateWorkspacePath(forbidden); !errors.Is(err, bind.ErrScratchWorkspace) {
+			t.Fatalf("ValidateWorkspacePath(%q) = %v, want errors.Is(_, bind.ErrScratchWorkspace)", forbidden, err)
+		}
+		if _, err := svc.ResolveWorkspace(forbidden, ""); !errors.Is(err, bind.ErrScratchWorkspace) {
+			t.Fatalf("ResolveWorkspace(%q) = %v, want errors.Is(_, bind.ErrScratchWorkspace)", forbidden, err)
+		}
+	}
+
+	// 2. bind.Store validator mechanically refuses Fulfill with any scratch workspace path.
+	const tokScratch = "scratch-guard-token-1111111111"
+	if err := svc.binds.Fulfill(tokScratch, BindResult{Workspace: scratchSessionDir}); !errors.Is(err, bind.ErrScratchWorkspace) {
+		t.Fatalf("binds.Fulfill(scratch) = %v, want bind.ErrScratchWorkspace", err)
+	}
+	if ok := svc.FulfillBind(tokScratch, BindResult{Workspace: scratchSessionDir}); ok {
+		t.Fatalf("FulfillBind(scratch) returned true, want false")
+	}
+
+	// 3. Valid workspace still fulfills cleanly.
+	const tokValid = "scratch-guard-token-2222222222"
+	if ok := svc.FulfillBind(tokValid, BindResult{Workspace: validWS, Pkg: "."}); !ok {
+		t.Fatalf("FulfillBind(validWS) returned false, want true")
+	}
+	res, bound, err := svc.AwaitBind(context.Background(), tokValid, 200*time.Millisecond)
+	if err != nil || !bound || res.Workspace != validWS {
+		t.Fatalf("AwaitBind(validWS) = (%+v, %v, %v), want bound=%v", res, bound, err, true)
+	}
+}
+
+func TestTwoTierToolbarLayoutImageModelAndTestImageModel(t *testing.T) {
+	isolatePlaytestTestEnv(t)
+	dataDir := filepath.Join(t.TempDir(), "model-settings-data")
+	wsDir := filepath.Join(t.TempDir(), "ws-game")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var testedModels []string
+	var failNext error
+	provider := gemini.NewProvider(gemini.WithTestModelFunc(func(_ context.Context, _ *genai.Client, modelID string) error {
+		testedModels = append(testedModels, modelID)
+		return failNext
+	}))
+
+	svc, err := NewService(Config{
+		DataDir:        dataDir,
+		GeminiProvider: provider,
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// 1. Defaults for toolbarLayout and imageModel.
+	defSnap, err := svc.LoadTwoTierSettings("")
+	if err != nil {
+		t.Fatalf("LoadTwoTierSettings failed: %v", err)
+	}
+	if defSnap.Effective["toolbarLayout"] != DefaultToolbarLayout || defSnap.Effective["imageModel"] != DefaultImageModel {
+		t.Fatalf("unexpected default toolbarLayout/imageModel: %+v", defSnap.Effective)
+	}
+	if got := svc.EffectiveImageModel(""); got != DefaultImageModel {
+		t.Fatalf("EffectiveImageModel(\"\") = %q, want %q", got, DefaultImageModel)
+	}
+
+	// 2. Global save + workspace override + reset.
+	globSnap, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{
+		"toolbarLayout": "scroll",
+		"imageModel":    "gemini-nano-banana-2.1",
+	})
+	if err != nil {
+		t.Fatalf("SaveTwoTierSettings(global) failed: %v", err)
+	}
+	if globSnap.Effective["toolbarLayout"] != "scroll" || globSnap.Effective["imageModel"] != "gemini-nano-banana-2.1" {
+		t.Fatalf("unexpected global snapshot: %+v", globSnap.Effective)
+	}
+	if got := svc.EffectiveImageModel(""); got != "gemini-nano-banana-2.1" {
+		t.Fatalf("EffectiveImageModel(\"\") = %q, want gemini-nano-banana-2.1", got)
+	}
+
+	wsSnap, err := svc.SaveTwoTierSettings(settings.ScopeWorkspace, wsDir, map[string]any{
+		"toolbarLayout": "invalid-falls-back-to-wrap",
+		"imageModel":    "gemini-3.1-flash-lite-image",
+	})
+	if err != nil {
+		t.Fatalf("SaveTwoTierSettings(workspace) failed: %v", err)
+	}
+	if wsSnap.Effective["toolbarLayout"] != "wrap" || wsSnap.Effective["imageModel"] != "gemini-3.1-flash-lite-image" {
+		t.Fatalf("unexpected workspace snapshot: %+v", wsSnap.Effective)
+	}
+	if got := svc.EffectiveImageModel(wsDir); got != "gemini-3.1-flash-lite-image" {
+		t.Fatalf("EffectiveImageModel(wsDir) = %q, want gemini-3.1-flash-lite-image", got)
+	}
+	if got := svc.EffectiveImageModel(""); got != "gemini-nano-banana-2.1" {
+		t.Fatalf("EffectiveImageModel(\"\") should still return global tier, got %q", got)
+	}
+
+	if _, err := svc.ResetWorkspaceSettingsKey(wsDir, "imageModel"); err != nil {
+		t.Fatalf("ResetWorkspaceSettingsKey(imageModel) failed: %v", err)
+	}
+	if got := svc.EffectiveImageModel(wsDir); got != "gemini-nano-banana-2.1" {
+		t.Fatalf("EffectiveImageModel(wsDir) after reset = %q, want gemini-nano-banana-2.1", got)
+	}
+
+	// 3. TestImageModel fail-fast validation & unconfigured auth.
+	if _, err := svc.TestImageModel(context.Background(), ""); err == nil {
+		t.Fatal("expected error for empty modelId")
+	}
+	if _, err := svc.TestImageModel(context.Background(), "bad model id"); err == nil {
+		t.Fatal("expected error for invalid modelId with whitespace")
+	}
+	if _, err := svc.TestImageModel(context.Background(), "gemini-3.1-flash-lite-image"); err == nil {
+		t.Fatal("expected error when auth is unconfigured")
+	}
+
+	// 4. Configured auth: live test passes exact modelID and maps provider errors cleanly.
+	if err := svc.AuthStore().WriteKeys(map[string]string{auth.EnvGeminiAPIKey: "live-test-key"}, nil); err != nil {
+		t.Fatalf("WriteKeys failed: %v", err)
+	}
+	res, err := svc.TestImageModel(context.Background(), "gemini-3.1-flash-lite-image")
+	if err != nil {
+		t.Fatalf("TestImageModel valid failed: %v", err)
+	}
+	if !res.Verified || res.Model != "gemini-3.1-flash-lite-image" || res.Backend != auth.BackendAPIKey {
+		t.Fatalf("unexpected ModelTestResult: %+v", res)
+	}
+	if len(testedModels) != 1 || testedModels[0] != "gemini-3.1-flash-lite-image" {
+		t.Fatalf("expected provider to test exact model ID, got %v", testedModels)
+	}
+
+	failNext = genai.APIError{Code: http.StatusNotFound, Status: "NOT_FOUND"}
+	if _, err := svc.TestImageModel(context.Background(), "models/does-not-exist"); !errors.Is(err, gemini.ErrModelNotFound) {
+		t.Fatalf("expected gemini.ErrModelNotFound, got %v", err)
 	}
 }

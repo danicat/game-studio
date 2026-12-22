@@ -3,8 +3,8 @@ module github.com/danicat/game-studio/mcp
 go 1.26.0
 
 require (
-	github.com/danicat/mcp-app-kit v0.2.2
-	github.com/danicat/mcp-app-kit/auth/gemini v0.2.2
+	github.com/danicat/mcp-app-kit v0.3.2
+	github.com/danicat/mcp-app-kit/auth/gemini v0.3.2
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/image v0.48.0
 	google.golang.org/genai v1.85.0

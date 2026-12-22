@@ -396,6 +396,7 @@ func TestTransform2DAndEasing(t *testing.T) {
 }
 
 func TestBlackCatAnimeContainerAndAseprite(t *testing.T) {
+	t.Setenv("AGY_GAME_STUDIO_ALLOWED_ROOTS", "")
 	spec, err := LoadSpriteFile(spriteFixturePath("black_cat_anime.sprite"))
 	if err != nil {
 		t.Fatalf("LoadSpriteFile('black_cat_anime.sprite') failed: %v", err)

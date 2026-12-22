@@ -22,7 +22,17 @@ import (
 	"testing"
 )
 
+func isolatePathjailTestEnv(t *testing.T) string {
+	t.Helper()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv(EnvAllowedRoots, "")
+	return fakeHome
+}
+
 func TestValidatePathBlocksSystemAndSecrets(t *testing.T) {
+	isolatePathjailTestEnv(t)
 	tmp := t.TempDir()
 	okFile := filepath.Join(tmp, "assets", "hero.png")
 	got, err := ValidatePath(okFile, "")
@@ -65,6 +75,7 @@ func TestValidatePathBlocksSystemAndSecrets(t *testing.T) {
 }
 
 func TestValidateSubpathBlocksEscape(t *testing.T) {
+	isolatePathjailTestEnv(t)
 	tmp := t.TempDir()
 	base := filepath.Join(tmp, "sprites")
 	if err := os.MkdirAll(base, 0o755); err != nil {
@@ -79,7 +90,7 @@ func TestValidateSubpathBlocksEscape(t *testing.T) {
 }
 
 func TestValidateSubpathAny(t *testing.T) {
-	t.Setenv(EnvAllowedRoots, "")
+	isolatePathjailTestEnv(t)
 	tmp := t.TempDir()
 	workspace := filepath.Join(tmp, "workspace")
 	dataDir := filepath.Join(tmp, "plugin_data")

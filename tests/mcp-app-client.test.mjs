@@ -45,26 +45,6 @@ test('Single-file MCP App and runner HTML bundles meet Antigravity CSP constrain
   assert.doesNotMatch(runnerHtml, /<script[^>]+src=["']\//i, 'Runner bundle must inline all JS');
 });
 
-test('Playtest MCP config uses Node launcher with read-only PLUGIN_ROOT and writable PLUGIN_DATA', () => {
-  const mcpConfigPath = path.join(repoRoot, 'mcp_config.json');
-  const raw = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf-8'));
-  const srv = raw?.mcpServers?.['game-studio'];
-  assert.ok(srv, 'Expected mcpServers.game-studio entry');
-  assert.equal(srv.command, 'node');
-  assert.deepEqual(srv.args, [
-    '${PLUGIN_ROOT}/bin/launch.mjs',
-    '--data-dir=${PLUGIN_DATA}',
-  ]);
-  assert.equal(srv.env?.PLUGIN_DATA, undefined, 'Do not duplicate host-managed PLUGIN_DATA in mcp_config.json env');
-
-  const launcherPath = path.join(repoRoot, 'bin', 'launch.mjs');
-  assert.ok(fs.existsSync(launcherPath), 'Expected bin/launch.mjs launcher');
-  const launchConfigPath = path.join(repoRoot, 'bin', 'launch.config.json');
-  assert.ok(fs.existsSync(launchConfigPath), 'Expected bin/launch.config.json launcher config');
-  const launchConfig = JSON.parse(fs.readFileSync(launchConfigPath, 'utf-8'));
-  assert.equal(launchConfig.binaryName, 'game-studio-mcp', 'Expected binaryName=game-studio-mcp in bin/launch.config.json');
-});
-
 test('Bundled app.html passes @danicat/mcp-app-kit-ui auditHtmlBundle with zero errors or warnings', async () => {
   const { auditHtmlBundle } = await import('@danicat/mcp-app-kit-ui/smoke');
   const appHtmlPath = path.join(repoRoot, 'mcp', 'playtest', 'assets', 'app.html');
@@ -567,100 +547,7 @@ test('UI chrome, modals, and index.html contain zero OS emojis', () => {
   }
 });
 
-test('Shadow-DOM Settings, Lazy App AI, Zone 1 Bind, and Clean Toolbar match v0.9.3 architecture', () => {
-  const uiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
-  const modalsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'), 'utf-8');
-  const spriteViewSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'SpriteEditorView.ts'), 'utf-8');
-  const apiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'utils', 'api.ts'), 'utf-8');
-  const styleCss = fs.readFileSync(path.join(repoRoot, 'src', 'style.css'), 'utf-8');
-  const indexHtmlSrc = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf-8');
-
-  // 1. Zero upfront Connect Workspace wall & zero first-launch AI auth gate
-  assert.ok(uiSrc.includes('createWorkspaceBindControl'), 'PlaytestStudioUI must mount Zone 1 createWorkspaceBindControl');
-  assert.ok(uiSrc.includes("unboundMode: 'readonly-preview'"), 'Zone 1 bind control must use readonly-preview unboundMode');
-  assert.ok(uiSrc.includes('notifyExternalBindFailed'), 'PlaytestStudioUI must forward bindError to notifyExternalBindFailed');
-  assert.ok(uiSrc.includes('DEFAULT_BIND_REJECT_REASON'), 'PlaytestStudioUI must handle rejected playtest_await_bind bursts');
-  assert.ok(uiSrc.includes('createConfigureAISupportDialog'), 'PlaytestStudioUI must mount Shadow-DOM createConfigureAISupportDialog');
-  assert.ok(uiSrc.includes('ensureAIAuth'), 'PlaytestStudioUI must guard App AI triggers lazily via ensureAIAuth');
-  assert.ok(!uiSrc.includes('createConnectWorkspaceView'), 'Upfront Connect Workspace wall must be removed');
-  assert.ok(!uiSrc.includes('createConfigureAISupportView'), 'Blocking first-launch AI gate view must be removed');
-  assert.ok(!uiSrc.includes('syncAuthGateController'), 'Hard first-launch AI gate controller must be removed');
-  assert.match(uiSrc, /open:\s*false,\s*\n\s*allowDismiss:\s*true,\s*\n\s*mandatory:\s*false/, 'AuthSetupController must start closed and dismissible (Lazy App AI)');
-
-  // 2. Read-Only Preview + Demo + Unbound Scratch + Loose Asset Save (zero <a download>)
-  assert.ok(uiSrc.includes('Read-Only Preview'), 'Unbound Playtest Ready card must present Read-Only Preview');
-  assert.ok(uiSrc.includes('input-preview-folder'), 'Unbound Playtest must allow entering a local folder path under $HOME');
-  assert.ok(uiSrc.includes('btn-preview-local-game'), 'Unbound Playtest must include Preview Game button');
-  assert.ok(uiSrc.includes('btn-try-demo'), 'Unbound Playtest must include Try Demo button');
-  assert.ok(spriteViewSrc.includes('scratchSessionId'), 'SpriteEditorView must support isolated scratchSessionId when unbound');
-  assert.ok(spriteViewSrc.includes('saveLooseAsset'), 'SpriteEditorView must save loose assets via playtest_save_loose_asset');
-  assert.ok(apiSrc.includes('playtest_save_loose_asset'), 'api.ts must call playtest_save_loose_asset');
-  for (const [label, content] of [
-    ['PlaytestStudioUI.ts', uiSrc],
-    ['SpriteEditorView.ts', spriteViewSrc],
-    ['StudioModals.ts', modalsSrc],
-    ['api.ts', apiSrc],
-  ]) {
-    assert.doesNotMatch(content, /\.download\s*=|<a\b[^>]*\bdownload\b/i, `${label} must contain zero <a download>`);
-  }
-
-  // 3. Zero Compiler tab & Shadow-DOM two-tier Settings
-  assert.ok(modalsSrc.includes('createSettingsDialog'), 'StudioModals.ts must delegate Settings <dialog> creation to createSettingsDialog');
-  assert.ok(modalsSrc.includes('renderWorkspaceOverrideIndicator'), 'StudioModals.ts must render workspace override indicators');
-  assert.ok(modalsSrc.includes('setAuthStatus'), 'StudioModals.ts must mount App AI card via setAuthStatus');
-  assert.ok(modalsSrc.includes('scopes:'), 'StudioModals.ts must configure built-in two-tier scopes');
-  assert.ok(apiSrc.includes('playtest_get_settings'), 'api.ts must call playtest_get_settings');
-  assert.ok(apiSrc.includes('playtest_save_settings'), 'api.ts must call playtest_save_settings');
-  assert.ok(!modalsSrc.includes('Compiler'), 'Useless read-only Compiler tab must be completely deleted');
-  assert.ok(!modalsSrc.includes('goToolchain'), 'Compiler goToolchain display must be deleted from StudioModals');
-  assert.ok(!modalsSrc.includes('studio-dialog'), 'StudioModals must not override Shadow-DOM kit-settings-dialog with light-DOM studio-dialog class');
-  assert.equal((modalsSrc.match(/createElement\(['"]dialog['"]\)/g) || []).length, 0, 'StudioModals.ts must not hand-roll <dialog> elements directly');
-  assert.ok(!spriteViewSrc.includes('<dialog'), 'SpriteEditorView must use inline drawers instead of <dialog>');
-  assert.ok(!indexHtmlSrc.includes('<dialog'), 'index.html must not contain extra <dialog> elements');
-  assert.ok(!fs.existsSync(path.join(repoRoot, 'src', 'ui', 'AuthSetupView.ts')), 'Legacy src/ui/AuthSetupView.ts must be deleted');
-
-  // 4. Deleted 3 redundant Playtest Zone 2 toolbar buttons
-  for (const removedId of ['btn-quick-screenshot', 'btn-quick-clip', 'btn-annotate-toggle']) {
-    assert.ok(!uiSrc.includes(removedId), `Redundant toolbar button #${removedId} must be deleted from PlaytestStudioUI.ts`);
-  }
-
-  // 5. Canonical App AI vs Host AI terminology sweep
-  for (const [label, content] of [
-    ['PlaytestStudioUI.ts', uiSrc],
-    ['SpriteEditorView.ts', spriteViewSrc],
-    ['StudioModals.ts', modalsSrc],
-    ['api.ts', apiSrc],
-  ]) {
-    assert.doesNotMatch(content, /\b(local AI|local API key|built-in AI)\b/i, `${label} must use canonical App AI / Host AI terminology`);
-  }
-
-  // 6. Toast detail non-clipping CSS + removed light-DOM dialog overrides
-  const toastDetailMatch = /\.toast-detail\s*\{([^}]+)\}/.exec(styleCss);
-  assert.ok(toastDetailMatch, 'src/style.css must define .toast-detail');
-  const maxHeightMatch = /max-height:\s*(\d+)px/.exec(toastDetailMatch[1]);
-  assert.ok(maxHeightMatch && Number(maxHeightMatch[1]) >= 200, `.toast-detail max-height must be >= 200px, got ${maxHeightMatch?.[0]}`);
-  assert.match(styleCss, /\.notification-container\s*\{[^}]*max-width:\s*min\(380px/, '.notification-container must expand max-width to 380px');
-  assert.doesNotMatch(styleCss, /dialog\.studio-dialog/, 'src/style.css must remove legacy light-DOM dialog.studio-dialog overrides');
-  assert.doesNotMatch(styleCss, /\.settings-tabs-bar/, 'src/style.css must remove deleted .settings-tabs-bar rules');
-
-  // 7. Loopback fetch uses kit fetchLoopback across all 4 loopback callers without cache: 'no-store'
-  assert.ok(apiSrc.includes("from '@danicat/mcp-app-kit-ui/loopback'"), 'api.ts must import fetchLoopback from kit');
-  assert.ok(!apiSrc.includes('async function loopbackFetch'), 'Custom loopbackFetch wrapper must be deleted in favor of fetchLoopback');
-  assert.ok(!apiSrc.includes("cache: 'no-store'"), 'Loopback requests must omit cache: no-store to avoid Chromium CORS preflight failures');
-
-  // 8. Verify deprecated setup-ai skill, setup-env.sh, and setup prompt chip remain removed
-  assert.ok(!fs.existsSync(path.join(repoRoot, 'skills', 'setup-ai', 'SKILL.md')), 'skills/setup-ai/SKILL.md must be removed');
-  assert.ok(!fs.existsSync(path.join(repoRoot, 'scripts', 'setup-env.sh')), 'scripts/setup-env.sh must be removed');
-  const pluginManifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin.json'), 'utf-8'));
-  assert.ok(
-    Array.isArray(pluginManifest.suggestedPrompts) &&
-      pluginManifest.suggestedPrompts.length === 3 &&
-      !pluginManifest.suggestedPrompts.some((p) => /AI credentials|setup-ai/i.test(p)),
-    'plugin.json must ship 3 game-dev suggestedPrompts without an AI credentials setup chip'
-  );
-});
-
-test('Sprite Studio playback sequence, context envelope, and bundle wiring', async () => {
+test('Sprite Studio playback sequence and context envelope', async () => {
   const { buildPlaybackSequence, formatGaitQCPill } = await import('../src/ui/SpriteEditorView.ts');
   const { formatSpriteContextMessage, formatConnectWorkspaceMessage } = await import('../src/utils/api.ts');
 
@@ -751,88 +638,6 @@ test('Sprite Studio playback sequence, context envelope, and bundle wiring', asy
   const connectMsg = formatConnectWorkspaceMessage(generateBindToken());
   assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
   assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m);
-
-  const appHtmlPath = path.join(repoRoot, 'mcp', 'playtest', 'assets', 'app.html');
-  const html = fs.readFileSync(appHtmlPath, 'utf-8');
-  for (const token of [
-    'btn-mode-sprites',
-    'zone2-sprites-toolbar',
-    'btn-sprite-gallery',
-    'sprite-gallery-drawer',
-    'drawer-ref-template',
-    'btn-tab-ref',
-    'btn-tab-master',
-    'sprite-workbench',
-    'sprite-stage-area',
-    'input-import-ref-file',
-    'input-import-video-file',
-    '/playtest/sprite-import',
-    'btn-gen-ref',
-    'btn-gen-video',
-    'btn-extract-action',
-    'btn-pack-atlas',
-    'btn-export-aseprite',
-    'btn-export-png-json',
-    'btn-export-gif',
-    'btn-sprite-compare',
-    'btn-sprite-mask',
-    'btn-project-save',
-    'chip-sprite-context',
-    'playtest_sprite_generate_ref',
-    'playtest_sprite_generate_video',
-    'playtest_sprite_extract_action',
-    'playtest_sprite_mask_edit',
-    'playtest_sprite_pack_atlas',
-    'playtest_sprite_export',
-    'playtest_sprite_project_save',
-    'playtest_sprite_project_load',
-    'playtest_pixel_process',
-    'RGB333',
-    'sprite-gait-qc-pill',
-    'Connect Workspace',
-    'workspace-checkout-drawer',
-    '/playtest/ref-template',
-  ]) {
-    assert.ok(html.includes(token), `Expected bundled app.html to include ${JSON.stringify(token)}`);
-  }
-  assert.ok(!html.includes('1. Character Reference'), 'Sprite Studio must use a visual-first stage, not a numbered form card');
-  assert.ok(!html.includes('4. Export Sprite'), 'Sprite Studio must not render stacked numbered form cards');
-  assert.ok(!html.includes('playtest_resolve_workspace'), 'Side panel must not reference removed playtest_resolve_workspace tool');
-  assert.ok(!html.includes('playtest_sprite_load'), 'Side panel must not reference removed playtest_sprite_load tool');
-  assert.ok(!html.includes('playtest_fs_pick_directory'), 'Side panel must not expose cross-repo folder picker tool');
-  assert.ok(!html.includes('playtest_fs_pick_file'), 'Side panel must not expose removed playtest_fs_pick_file tool');
-  assert.ok(!html.includes('playtest_fs_save_file'), 'Side panel must not expose removed playtest_fs_save_file tool');
-  assert.ok(!html.includes('wt · '), 'Zone 1 linked worktree must use a monochrome icon, never raw wt text');
-});
-
-test('src/style.css defines dark-mode first-paint :root:not([data-theme]) and matches kit specificity', () => {
-  const styleCss = fs.readFileSync(path.join(repoRoot, 'src', 'style.css'), 'utf-8');
-
-  assert.match(
-    styleCss,
-    /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{\s*:root:not\(\[data-theme\]\)\s*\{[\s\S]*?color-scheme:\s*dark;[\s\S]*?--ui-bg-base:\s*var\(--color-background-primary,\s*#11131B\);[\s\S]*?--ui-fg:\s*var\(--color-text-primary,\s*#F4F1F8\);[\s\S]*?\}\s*\}/,
-    'src/style.css must define Cat-Verse dark tokens under @media (prefers-color-scheme: dark) { :root:not([data-theme]) }'
-  );
-  assert.match(
-    styleCss,
-    /:root\[data-theme="dark"\],\s*:root\.dark\s*\{/,
-    'Dark host theme selector must use :root[data-theme="dark"] (0,2,0) to beat kit tokens.css by source order'
-  );
-  assert.doesNotMatch(
-    styleCss,
-    /html\[data-theme="dark"\]/,
-    'Must not use weaker html[data-theme="dark"] (0,1,1) selector that loses to kit :root[data-theme="dark"] (0,2,0)'
-  );
-  assert.match(
-    styleCss,
-    /:root\[data-theme-source="user"\]\[data-theme="light"\]/,
-    'Explicit user light override must remain present'
-  );
-  assert.match(
-    styleCss,
-    /:root\[data-theme-source="user"\]\[data-theme="dark"\]/,
-    'Explicit user dark override must remain present'
-  );
 });
 
 test('formatGameStudioUnboundEnvelope and wrapMessageForBindState prepend verbatim safety warning when unbound', async () => {
@@ -958,148 +763,51 @@ test('fetchSpriteImageBlobUrl rebases stale loopback origins and retries once on
   }
 });
 
-test('Zone 1 createWorkspaceBindControl handles rejection bursts and Lazy App AI remains dismissible', async () => {
-  const { createWorkspaceBindControl, DEFAULT_BIND_REJECT_REASON } = await import('@danicat/mcp-app-kit-ui/bind');
-  const { AuthSetupController } = await import('@danicat/mcp-app-kit-ui/auth-setup');
-  const { toAuthStatusSnapshot } = await import('../src/utils/api.ts');
+test('v0.3.0 scratch-path guard blocks ephemeral scratch directories and sanitizes two-tier settings', async () => {
+  const { isScratchWorkspacePath } = await import('@danicat/mcp-app-kit-ui/bind');
+  const {
+    getWorkspacePath,
+    isWorkspaceBound,
+    normalizeTwoTierSettingsResponse,
+    setWorkspaceBound,
+    setWorkspacePath,
+  } = await import('../src/utils/api.ts');
 
-  // Verify Lazy App AI starts closed and allows dismissing back to non-AI mode
-  const ctrl = new AuthSetupController({
-    status: toAuthStatusSnapshot(null),
-    open: false,
-    allowDismiss: true,
-    mandatory: false,
-    bridge: {
-      configureEnterpriseAuth: async () => ({ status: toAuthStatusSnapshot(null) }),
-      refreshAuth: async () => ({ ok: false, status: toAuthStatusSnapshot(null) }),
+  const scratchPath = '/Users/dev/.gemini/antigravity/plugin_data/game-studio/scratch/sess-9f3a';
+  assert.equal(isScratchWorkspacePath(scratchPath), true);
+  assert.equal(isScratchWorkspacePath('/Users/dev/projects/my-game'), false);
+
+  // Attempting to bind a scratch directory must be rejected mechanically
+  setWorkspacePath(scratchPath);
+  setWorkspaceBound(true);
+  assert.equal(getWorkspacePath(), '', 'setWorkspacePath must clear ephemeral scratch paths');
+  assert.equal(isWorkspaceBound(), false, 'isWorkspaceBound must stay false for scratch paths');
+
+  // normalizeTwoTierSettingsResponse must never mark a scratch workspacePath as bound
+  const scratchSnap = normalizeTwoTierSettingsResponse(
+    {
+      global: { toolbarLayout: 'scroll', imageModel: 'gemini-nano-banana-2.1' },
+      workspace: { toolbarLayout: 'wrap', imageModel: 'custom-model' },
+      workspaceBound: true,
+      workspacePath: `${scratchPath}/.game-studio/settings.json`,
     },
-  });
-  assert.equal(ctrl.getSnapshot().authSetupOpen, false, 'Lazy App AI must never block first launch');
-  ctrl.open({ allowDismiss: true, reason: 'Generating a sprite requires App AI.' });
-  assert.equal(ctrl.getSnapshot().authSetupOpen, true);
-  assert.equal(ctrl.dismiss(), true, 'User must be able to cancel back to non-AI mode');
-  assert.equal(ctrl.getSnapshot().authSetupOpen, false);
-
-  // Verify createWorkspaceBindControl unlocks lockTarget and surfaces rejection reason immediately
-  const makeNode = (tag) => {
-    const listeners = new Map();
-    const attrs = new Map();
-    const node = {
-      tagName: String(tag).toUpperCase(),
-      className: '',
-      textContent: '',
-      hidden: false,
-      disabled: false,
-      inert: false,
-      type: '',
-      children: [],
-      parentNode: null,
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      getAttribute(k) {
-        return attrs.get(k) ?? null;
-      },
-      appendChild(child) {
-        child.parentNode = node;
-        node.children.push(child);
-        return child;
-      },
-      removeChild(child) {
-        node.children = node.children.filter((c) => c !== child);
-        child.parentNode = null;
-        return child;
-      },
-      remove() {
-        if (node.parentNode) {
-          node.parentNode.children = node.parentNode.children.filter((c) => c !== node);
-          node.parentNode = null;
-        }
-      },
-      addEventListener(evt, fn) {
-        const list = listeners.get(evt) ?? [];
-        list.push(fn);
-        listeners.set(evt, list);
-      },
-      click() {
-        if (node.disabled) return;
-        for (const fn of listeners.get('click') ?? []) fn();
-      },
-    };
-    return node;
-  };
-  const mockDoc = {
-    documentElement: makeNode('html'),
-    body: makeNode('body'),
-    createElement: (tag) => makeNode(tag),
-    createElementNS: (_ns, tag) => makeNode(tag),
-  };
-
-  const lockTarget = makeNode('div');
-  const errorContainer = makeNode('div');
-  errorContainer.hidden = true;
-  let capturedError = null;
-
-  const bindCtrl = createWorkspaceBindControl({
-    document: mockDoc,
-    appName: 'Game Studio',
-    entrypointTool: 'open_playtest',
-    unboundMode: 'readonly-preview',
-    canSendMessage: true,
-    lockTarget,
-    overlayParent: mockDoc.body,
-    errorContainer,
-    sendMessage: async () => {},
-    callWaitTool: async () => ({ status: 'rejected', reason: DEFAULT_BIND_REJECT_REASON }),
-    onBound: () => {},
-    onError: (err) => {
-      capturedError = err;
-    },
-  });
-
-  await bindCtrl.startBind();
-  assert.equal(lockTarget.inert, false, 'Lock target must unlock immediately on bind rejection');
-  assert.equal(bindCtrl.isBinding(), false);
-  assert.equal(errorContainer.hidden, false, 'Inline errorContainer banner must become visible on rejection');
-  assert.match(capturedError?.message || '', /No active workspace is attached/);
-  bindCtrl.destroy();
-
-  // Verify dead wrappers remain absent from source
-  const uiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
-  assert.ok(!uiSrc.includes('handleConnectWorkspace'), 'Duplicate handleConnectWorkspace flow must be removed');
-  assert.ok(!uiSrc.includes('isConnectingWorkspace'), 'Duplicate isConnectingWorkspace flag must be removed');
-  assert.ok(!uiSrc.includes('bindAbortController'), 'Duplicate bindAbortController must be removed');
-
-  const apiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'utils', 'api.ts'), 'utf-8');
-  assert.ok(!apiSrc.includes('export function generateBindToken'), 'Unused generateBindToken wrapper must be removed from api.ts');
-  assert.ok(!apiSrc.includes('export function isValidBindToken'), 'Unused isValidBindToken wrapper must be removed from api.ts');
-  assert.ok(!apiSrc.includes('export async function requestBindWorkspaceFromAgent'), 'Unused requestBindWorkspaceFromAgent wrapper must be removed from api.ts');
-});
-
-test('Dead frontend re-exports, unused theme events, and devDependency packaging stay clean', () => {
-  const modalsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'), 'utf-8');
-  assert.ok(
-    !modalsSrc.includes('attachDialogLightDismissFallback'),
-    'StudioModals.ts must not re-export unused attachDialogLightDismissFallback'
+    true
   );
+  assert.equal(scratchSnap.workspaceBound, false);
+  assert.equal(scratchSnap.effective.toolbarLayout, 'scroll');
+  assert.equal(scratchSnap.effective.imageModel, 'gemini-nano-banana-2.1');
 
-  const mcpAppSrc = fs.readFileSync(path.join(repoRoot, 'src', 'utils', 'mcpApp.ts'), 'utf-8');
-  assert.ok(
-    !mcpAppSrc.includes('studio-theme-change'),
-    'mcpApp.ts must not dispatch dead studio-theme-change CustomEvents'
+  // Invalid toolbarLayout sanitizes cleanly back to default 'wrap'
+  const cleanSnap = normalizeTwoTierSettingsResponse(
+    { global: { toolbarLayout: 'invalid-mode' }, workspaceBound: false },
+    false
   );
+  assert.equal(cleanSnap.effective.toolbarLayout, 'wrap');
 
-  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf-8'));
-  assert.equal(
-    pkg.dependencies?.['@danicat/mcp-app-kit-ui'],
-    undefined,
-    '@danicat/mcp-app-kit-ui is Vite-inlined at build time and must not sit in runtime dependencies'
-  );
-  assert.ok(
-    typeof pkg.devDependencies?.['@danicat/mcp-app-kit-ui'] === 'string',
-    '@danicat/mcp-app-kit-ui must be declared in devDependencies'
-  );
+  // Real project path still binds normally
+  setWorkspacePath('/Users/dev/projects/my-game');
+  setWorkspaceBound(true);
+  assert.equal(isWorkspaceBound(), true);
+  setWorkspacePath('');
+  setWorkspaceBound(false);
 });

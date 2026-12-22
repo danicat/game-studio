@@ -53,6 +53,7 @@ type SpriteAnimateInput struct {
 	OutVideoPath     string `json:"outVideoPath,omitempty" jsonschema:"Optional output path to save the intermediate 3s Omni 1.2 MP4 clip"`
 	OutPngPath       string `json:"outPngPath" jsonschema:"Output path for the normalized Layer 3 transparent sprite sheet PNG"`
 	OutJsonPath      string `json:"outJsonPath,omitempty" jsonschema:"Optional output path for the standard Aseprite JSON manifest (defaults to outPngPath with .json extension)"`
+	Model            string `json:"model,omitempty" jsonschema:"Optional image model ID for anchor pose generation (defaults to effective imageModel setting)"`
 	Enterprise       bool   `json:"enterprise,omitempty" jsonschema:"Force Vertex AI / Gemini Enterprise ADC authentication"`
 }
 
@@ -90,6 +91,7 @@ type omniSpriteRunParams struct {
 	OutVideoPath     string
 	OutPngPath       string
 	OutJsonPath      string
+	ImageModel       string
 	Auth             media.AuthOptions
 	OnProgress       func(step, total float64, msg string)
 }
@@ -263,7 +265,7 @@ func hashedAnchorPosePath(dir, refPath, styleCue, chromaKey string) string {
 	return filepath.Join(dir, fmt.Sprintf("anchor_pose_%s.png", sum))
 }
 
-func ensureCharacterAnchorPose(ctx context.Context, baseDir, refPath, anchorTargetPath, styleCue, chromaKey string, authOpts media.AuthOptions) (string, error) {
+func ensureCharacterAnchorPose(ctx context.Context, baseDir, refPath, anchorTargetPath, styleCue, chromaKey, imageModel string, authOpts media.AuthOptions) (string, error) {
 	if safeExisting, err := pathjail.ValidatePath(anchorTargetPath, baseDir); err == nil {
 		if info, statErr := os.Stat(safeExisting); statErr == nil && !info.IsDir() && info.Size() > 0 {
 			refInfo, refErr := os.Stat(refPath)
@@ -276,6 +278,11 @@ func ensureCharacterAnchorPose(ctx context.Context, baseDir, refPath, anchorTarg
 		}
 	}
 
+	modelID := strings.TrimSpace(imageModel)
+	if modelID == "" {
+		modelID = playtest.DefaultImageModel
+	}
+
 	anchorPrompt := fmt.Sprintf(
 		"Using the character from Image 1, render a SINGLE full-body neutral combat-ready side-profile pose facing RIGHT, centered horizontally and vertically inside a 16:9 1280x720 frame (character height roughly 65%% of frame height with generous margin on all sides for limbs, weapons, wings, capes, and jumping headroom). %s. Strictly match the exact character design, proportions, face, outfit, colors, weapons, and line weight from Image 1. Fill the ENTIRE background uniformly with %s. Render crisp unaliased edges with ZERO cast shadows, ZERO floor line, ZERO gradients, ZERO text, and ZERO turnaround layout.",
 		styleCue,
@@ -284,7 +291,7 @@ func ensureCharacterAnchorPose(ctx context.Context, baseDir, refPath, anchorTarg
 
 	rep, err := media.GenerateImage(ctx, media.ImageOptions{
 		Prompt:        anchorPrompt,
-		Model:         "nano-banana-3",
+		Model:         modelID,
 		Resolution:    "1280x720",
 		Background:    "opaque",
 		ThinkingLevel: "high",
@@ -294,7 +301,7 @@ func ensureCharacterAnchorPose(ctx context.Context, baseDir, refPath, anchorTarg
 		Auth:          authOpts,
 	})
 	if err != nil {
-		return "", fmt.Errorf("generate 1280x720 chroma anchor pose with Nano Banana 3: %w", err)
+		return "", fmt.Errorf("generate 1280x720 chroma anchor pose (%s): %w", modelID, err)
 	}
 	return rep.OutPath, nil
 }
@@ -315,9 +322,14 @@ func runOmniMotionPipeline(ctx context.Context, svc *playtest.Service, p omniSpr
 		chromaKey = playtest.PickSafeChromaKeyForFile(p.RefPath)
 	}
 
-	// Step 1: Ensure 1280x720 flat-chroma single-pose anchor (generated once per character via NB3, then cached).
-	notify(1, 5, "Preparing 1280x720 chroma anchor pose (Nano Banana 3)...")
-	anchorPath, err := ensureCharacterAnchorPose(ctx, p.BaseDir, p.RefPath, p.AnchorPosePath, styleCue, chromaKey, p.Auth)
+	imgModel := strings.TrimSpace(p.ImageModel)
+	if imgModel == "" {
+		imgModel = svc.EffectiveImageModel(p.BaseDir)
+	}
+
+	// Step 1: Ensure 1280x720 flat-chroma single-pose anchor (generated once per character, then cached).
+	notify(1, 5, fmt.Sprintf("Preparing 1280x720 chroma anchor pose (%s)...", imgModel))
+	anchorPath, err := ensureCharacterAnchorPose(ctx, p.BaseDir, p.RefPath, p.AnchorPosePath, styleCue, chromaKey, imgModel, p.Auth)
 	if err != nil {
 		return omniSpriteRunResult{}, err
 	}
@@ -464,6 +476,7 @@ func makeSpriteAnimateHandler(svc *playtest.Service) mcp.ToolHandlerFor[SpriteAn
 			OutVideoPath:     outVideo,
 			OutPngPath:       outPng,
 			OutJsonPath:      outJson,
+			ImageModel:       strings.TrimSpace(in.Model),
 			Auth:             mcpAuthOptions(svc, in.Enterprise),
 			OnProgress: func(step, total float64, msg string) {
 				reportToolProgress(ctx, req, step, total, msg)
@@ -506,6 +519,7 @@ type PlaytestSpriteGenerateVideoInput struct {
 	Prompt           string `json:"prompt,omitempty" jsonschema:"Motion description for the Omni 1.2 video reference"`
 	Style            string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd or pixel-art"`
 	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex (#00FF00 or #FF00FF)"`
+	Model            string `json:"model,omitempty" jsonschema:"Optional image model ID for anchor pose generation (defaults to effective imageModel setting)"`
 }
 
 // PlaytestSpriteGenerateVideoOutput returns the generated Omni 1.2 MP4 reference video metadata and loopback URL.
@@ -593,9 +607,17 @@ func makePlaytestSpriteGenerateVideoHandler(svc *playtest.Service) mcp.ToolHandl
 		}
 		videoOut := filepath.Join(rawDir, fmt.Sprintf("%s_omni.mp4", actionSlug))
 		authOpts := mcpAuthOptions(svc, false)
+		imgModel := strings.TrimSpace(in.Model)
+		if imgModel == "" {
+			modelWS := ""
+			if !isScratch {
+				modelWS = ws
+			}
+			imgModel = svc.EffectiveImageModel(modelWS)
+		}
 
-		reportToolProgress(ctx, req, 1, 3, "Preparing 1280x720 chroma anchor pose (Nano Banana 3)...")
-		anchorPath, err := ensureCharacterAnchorPose(ctx, ws, safeRef, anchorTarget, styleCue, chromaKey, authOpts)
+		reportToolProgress(ctx, req, 1, 3, fmt.Sprintf("Preparing 1280x720 chroma anchor pose (%s)...", imgModel))
+		anchorPath, err := ensureCharacterAnchorPose(ctx, ws, safeRef, anchorTarget, styleCue, chromaKey, imgModel, authOpts)
 		if err != nil {
 			return nil, PlaytestSpriteGenerateVideoOutput{}, err
 		}

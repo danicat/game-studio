@@ -22,6 +22,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 	"github.com/danicat/game-studio/mcp/sfx"
 	"github.com/danicat/game-studio/mcp/sprite"
 	"github.com/danicat/mcp-app-kit/auth"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
 	"github.com/danicat/mcp-app-kit/bind"
 	"github.com/danicat/mcp-app-kit/mcpui"
 	"github.com/danicat/mcp-app-kit/pathguard"
@@ -45,7 +48,7 @@ const (
 	playtestCapturePattern = "playtest://captures/{captureId}/{filename}"
 )
 
-var version = "0.9.3"
+var version = "0.10.0"
 
 // MusicSynthesizeInput defines arguments for the music_synthesize tool.
 type MusicSynthesizeInput struct {
@@ -267,6 +270,37 @@ type PlaytestSaveLooseAssetOutput struct {
 	BytesWritten int    `json:"bytesWritten"`
 }
 
+// DirectoryListingEntry represents a single directory or file entry matching
+// @danicat/mcp-app-kit-ui/file-picker's FilePickerDirectoryListing contract.
+type DirectoryListingEntry struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	Kind       string `json:"kind"` // "directory" or "file"
+	Size       int64  `json:"size,omitempty"`
+	ModifiedAt string `json:"modifiedAt,omitempty"`
+}
+
+// PlaytestListDirectoryInput defines arguments for the app-only playtest_list_directory tool.
+type PlaytestListDirectoryInput struct {
+	DirPath      string `json:"dirPath,omitempty" jsonschema:"Optional directory path to list (defaults to bound workspace root or $HOME when unbound)"`
+	Workspace    string `json:"workspace,omitempty" jsonschema:"Optional bound Go workspace directory path (lists under $HOME when omitted)"`
+	IncludeFiles *bool  `json:"includeFiles,omitempty" jsonschema:"Include regular files in listing (default true; overridden to false when dirsOnly is true)"`
+	DirsOnly     bool   `json:"dirsOnly,omitempty" jsonschema:"When true, list only subdirectories (for folder picker browsing)"`
+}
+
+// PlaytestListDirectoryOutput returns a confined directory listing for the shared file/folder picker.
+type PlaytestListDirectoryOutput struct {
+	CurrentDir string                  `json:"currentDir"`
+	ParentDir  string                  `json:"parentDir,omitempty"`
+	RootLabel  string                  `json:"rootLabel"`
+	Entries    []DirectoryListingEntry `json:"entries"`
+}
+
+// PlaytestTestModelInput defines arguments for the app-only playtest_test_model tool.
+type PlaytestTestModelInput struct {
+	ModelID string `json:"modelId" jsonschema:"Gemini or Vertex AI model ID to test live with the currently configured credentials"`
+}
+
 // PlaytestSetPreferencesInput defines arguments for the app-only playtest_set_preferences tool.
 type PlaytestSetPreferencesInput struct {
 	Muted          *bool   `json:"muted,omitempty" jsonschema:"Game audio mute preference"`
@@ -282,6 +316,7 @@ type PlaytestSpriteGenerateRefInput struct {
 	Prompt           string `json:"prompt" jsonschema:"Character description (when generating from text) or conversion/normalization instruction (when sourceImagePath is provided, e.g. 'paprika in chibi form')"`
 	SourceImagePath  string `json:"sourceImagePath,omitempty" jsonschema:"Optional imported source image/concept sheet to convert and normalize into the standardized 4-view right-facing turnaround template"`
 	Style            string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (default) or pixel-art"`
+	Model            string `json:"model,omitempty" jsonschema:"Optional explicit image model ID override (defaults to effective imageModel setting)"`
 }
 
 // PlaytestSpriteGenerateRefOutput returns the generated Character Reference image metadata.
@@ -329,6 +364,7 @@ type PlaytestSpriteMaskEditInput struct {
 	MaskPngBase64    string `json:"maskPngBase64" jsonschema:"Base64-encoded binary PNG mask for the selected cell (white=edit, black=preserve)"`
 	Prompt           string `json:"prompt" jsonschema:"What to fix inside the painted mask region"`
 	RefPath          string `json:"refPath,omitempty" jsonschema:"Optional Layer 1 character reference image path for identity consistency"`
+	Model            string `json:"model,omitempty" jsonschema:"Optional explicit image model ID override (defaults to effective imageModel setting)"`
 }
 
 // PlaytestSpritePackActionSpec describes one Layer 2 chroma sheet to include in the unified Layer 3 Master Atlas.
@@ -580,6 +616,16 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 		Name:        "playtest_save_loose_asset",
 		Description: "App-only: save a workspace, scratch, plugin data, or ref-template asset safely under $HOME via pathguard",
 	}, makePlaytestSaveLooseAssetHandler(playtestSvc))
+
+	mcpui.AddAppTool(server, &mcp.Tool{
+		Name:        "playtest_list_directory",
+		Description: "App-only: list directories and optional files strictly confined to the bound workspace or $HOME for the shared file/folder picker",
+	}, makePlaytestListDirectoryHandler(playtestSvc))
+
+	mcpui.AddAppTool(server, &mcp.Tool{
+		Name:        "playtest_test_model",
+		Description: "App-only: validate a Gemini or Vertex AI model ID and verify live accessibility with configured credentials (zero fallback)",
+	}, makePlaytestTestModelHandler(playtestSvc))
 
 	mcpui.AddAppTool(server, &mcp.Tool{
 		Name:        "playtest_set_preferences",
@@ -845,10 +891,14 @@ func mcpAuthOptions(svc *playtest.Service, enterprise bool) media.AuthOptions {
 
 func makeImageGenerateHandler(svc *playtest.Service) mcp.ToolHandlerFor[ImageGenerateInput, media.ImageGenerateReport] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in ImageGenerateInput) (*mcp.CallToolResult, media.ImageGenerateReport, error) {
-		reportToolProgress(ctx, req, 0, 2, "Generating image with Nano Banana 3...")
+		imgModel := strings.TrimSpace(in.Model)
+		if imgModel == "" {
+			imgModel = svc.EffectiveImageModel("")
+		}
+		reportToolProgress(ctx, req, 0, 2, fmt.Sprintf("Generating image (%s)...", imgModel))
 		rep, err := media.GenerateImage(ctx, media.ImageOptions{
 			Prompt:                in.Prompt,
-			Model:                 in.Model,
+			Model:                 imgModel,
 			AspectRatio:           in.AspectRatio,
 			Resolution:            in.Resolution,
 			Background:            in.Background,
@@ -964,8 +1014,27 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 		}
 
 		if reqWS != "" {
+			wsCandidate := reqWS
+			if norm, normErr := playtest.NormalizeWorkspacePath(reqWS); normErr == nil {
+				wsCandidate = norm
+			}
+			if err := mcpui.ValidateWorkspaceBinding(wsCandidate, svc.ScratchBaseDir()); err != nil {
+				if bindToken != "" {
+					_ = svc.FailBind(bindToken, err.Error())
+				}
+				return nil, OpenPlaytestOutput{}, err
+			}
 			info, err := svc.ResolveWorkspace(reqWS, reqPkg)
 			if err != nil {
+				if bindToken != "" {
+					_ = svc.FailBind(bindToken, err.Error())
+				}
+				return nil, OpenPlaytestOutput{}, err
+			}
+			if err := mcpui.ValidateWorkspaceBinding(info.Workspace, svc.ScratchBaseDir()); err != nil {
+				if bindToken != "" {
+					_ = svc.FailBind(bindToken, err.Error())
+				}
 				return nil, OpenPlaytestOutput{}, err
 			}
 			out.Workspace = info.Workspace
@@ -1314,6 +1383,261 @@ func makePlaytestSetPreferencesHandler(svc *playtest.Service) mcp.ToolHandlerFor
 	}
 }
 
+var pickerOmittedDotNames = map[string]bool{
+	".ssh":             true,
+	".gnupg":           true,
+	".aws":             true,
+	".kube":            true,
+	".docker":          true,
+	".azure":           true,
+	".gcp":             true,
+	".git":             true,
+	".git-credentials": true,
+	".netrc":           true,
+	".npmrc":           true,
+}
+
+func pathHasParentSegment(raw string) bool {
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func sameDirPath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func makePlaytestListDirectoryHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestListDirectoryInput, PlaytestListDirectoryOutput] {
+	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestListDirectoryInput) (*mcp.CallToolResult, PlaytestListDirectoryOutput, error) {
+		guard, err := pathguard.New(pathguard.Config{
+			PluginRoot: os.Getenv("PLUGIN_ROOT"),
+		})
+		if err != nil {
+			return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("initialize pathguard: %w", err)
+		}
+
+		wsRaw := strings.TrimSpace(in.Workspace)
+		dirRaw := strings.TrimSpace(in.DirPath)
+		if strings.ContainsRune(dirRaw, 0) {
+			return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: dirPath contains null byte")
+		}
+		if dirRaw != "" && pathHasParentSegment(dirRaw) {
+			return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: dirPath %q contains parent traversal", dirRaw)
+		}
+
+		var (
+			rootDir    string
+			rootLabel  string
+			currentDir string
+		)
+
+		if wsRaw != "" {
+			ws, err := svc.ValidateWorkspacePath(wsRaw)
+			if err != nil {
+				return nil, PlaytestListDirectoryOutput{}, err
+			}
+			if err := mcpui.ValidateWorkspaceBinding(ws, svc.ScratchBaseDir()); err != nil {
+				return nil, PlaytestListDirectoryOutput{}, err
+			}
+			rootDir, err = guard.ResolveRoot(ws)
+			if err != nil {
+				return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: %w", err)
+			}
+			rootLabel = "Workspace"
+
+			switch {
+			case dirRaw == "" || dirRaw == ".":
+				currentDir = rootDir
+			case dirRaw == "~" || strings.HasPrefix(dirRaw, "~/") || strings.HasPrefix(dirRaw, "~\\"):
+				return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: home-relative path %q is not allowed while bound to workspace", dirRaw)
+			case filepath.IsAbs(dirRaw):
+				cleanAbs := filepath.Clean(dirRaw)
+				var rel string
+				var relErr error
+				if sameDirPath(cleanAbs, rootDir) || sameDirPath(cleanAbs, ws) {
+					currentDir = rootDir
+				} else {
+					rel, relErr = filepath.Rel(rootDir, cleanAbs)
+					if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						rel, relErr = filepath.Rel(ws, cleanAbs)
+					}
+					if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: directory %q is outside workspace root", dirRaw)
+					}
+					if rel == "." {
+						currentDir = rootDir
+					} else {
+						resolved, rErr := guard.ResolveRead(rootDir, filepath.ToSlash(rel))
+						if rErr != nil {
+							return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: %w", rErr)
+						}
+						currentDir = resolved
+					}
+				}
+			default:
+				resolved, rErr := guard.ResolveRead(rootDir, dirRaw)
+				if rErr != nil {
+					return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: %w", rErr)
+				}
+				currentDir = resolved
+			}
+		} else {
+			homeDir, hErr := os.UserHomeDir()
+			if hErr != nil || strings.TrimSpace(homeDir) == "" {
+				return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("resolve user home directory: %w", hErr)
+			}
+			rootDir, err = guard.ResolveRoot(homeDir)
+			if err != nil {
+				return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: %w", err)
+			}
+			rootLabel = "Home ($HOME)"
+
+			switch {
+			case dirRaw == "" || dirRaw == "~" || dirRaw == ".":
+				currentDir = rootDir
+			default:
+				resolved, rErr := guard.ResolveStandaloneRead(homeDir, dirRaw)
+				if rErr != nil {
+					return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("access denied: %w", rErr)
+				}
+				currentDir = resolved
+			}
+		}
+
+		stat, statErr := os.Stat(currentDir)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("directory does not exist: %q", currentDir)
+			}
+			return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("stat directory %q: %w", currentDir, statErr)
+		}
+		if !stat.IsDir() {
+			return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("path is not a directory: %q", currentDir)
+		}
+
+		showFiles := true
+		if in.IncludeFiles != nil {
+			showFiles = *in.IncludeFiles
+		}
+		if in.DirsOnly {
+			showFiles = false
+		}
+
+		dirEntries, readErr := os.ReadDir(currentDir)
+		if readErr != nil {
+			return nil, PlaytestListDirectoryOutput{}, fmt.Errorf("read directory %q: %w", currentDir, readErr)
+		}
+
+		relCurrent := ""
+		if !sameDirPath(currentDir, rootDir) {
+			if r, rErr := filepath.Rel(rootDir, currentDir); rErr == nil && r != "." {
+				relCurrent = filepath.ToSlash(r)
+			}
+		}
+
+		entries := make([]DirectoryListingEntry, 0, len(dirEntries))
+		for _, de := range dirEntries {
+			name := de.Name()
+			lowerName := strings.ToLower(name)
+			if pickerOmittedDotNames[lowerName] {
+				continue
+			}
+
+			relEntry := name
+			if relCurrent != "" {
+				relEntry = relCurrent + "/" + name
+			}
+			if _, rErr := guard.ResolveRead(rootDir, relEntry); rErr != nil {
+				// Omit denied subdirectories (e.g. .config/gcloud, Library/Keychains) and escaping symlinks.
+				continue
+			}
+
+			entryPath := filepath.Join(currentDir, name)
+			info, infoErr := de.Info()
+			if infoErr != nil {
+				continue
+			}
+			isDir := de.IsDir()
+			if de.Type()&os.ModeSymlink != 0 {
+				targetInfo, targetErr := os.Stat(entryPath)
+				if targetErr != nil {
+					continue
+				}
+				info = targetInfo
+				isDir = targetInfo.IsDir()
+			}
+			if !isDir && !showFiles {
+				continue
+			}
+
+			kind := "file"
+			var size int64
+			if isDir {
+				kind = "directory"
+			} else {
+				size = info.Size()
+			}
+			entries = append(entries, DirectoryListingEntry{
+				Name:       name,
+				Path:       entryPath,
+				Kind:       kind,
+				Size:       size,
+				ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
+			})
+		}
+
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].Kind != entries[j].Kind {
+				return entries[i].Kind == "directory"
+			}
+			li := strings.ToLower(entries[i].Name)
+			lj := strings.ToLower(entries[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return entries[i].Name < entries[j].Name
+		})
+
+		parentDir := ""
+		if !sameDirPath(currentDir, rootDir) {
+			candidateParent := filepath.Dir(currentDir)
+			if !sameDirPath(candidateParent, currentDir) {
+				parentDir = candidateParent
+			}
+		}
+
+		return nil, PlaytestListDirectoryOutput{
+			CurrentDir: currentDir,
+			ParentDir:  parentDir,
+			RootLabel:  rootLabel,
+			Entries:    entries,
+		}, nil
+	}
+}
+
+func makePlaytestTestModelHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestTestModelInput, gemini.ModelTestResult] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestTestModelInput) (*mcp.CallToolResult, gemini.ModelTestResult, error) {
+		validID, err := gemini.ValidateModelID(in.ModelID)
+		if err != nil {
+			return nil, gemini.ModelTestResult{}, err
+		}
+		res, err := svc.TestImageModel(ctx, validID)
+		if err != nil {
+			return nil, gemini.ModelTestResult{}, err
+		}
+		return nil, res, nil
+	}
+}
+
 func resolveActiveWorkspaceDir(svc *playtest.Service, rawWorkspace string) (string, error) {
 	ws := strings.TrimSpace(rawWorkspace)
 	if ws == "" {
@@ -1468,9 +1792,17 @@ func makePlaytestSpriteGenerateRefHandler(svc *playtest.Service) mcp.ToolHandler
 		}
 
 		outPath := filepath.Join(ws, "assets", "raw", charSlug, "reference.png")
+		imgModel := strings.TrimSpace(in.Model)
+		if imgModel == "" {
+			modelWS := ""
+			if !isScratch {
+				modelWS = ws
+			}
+			imgModel = svc.EffectiveImageModel(modelWS)
+		}
 		rep, err := media.GenerateImage(ctx, media.ImageOptions{
 			Prompt:        fullPrompt,
-			Model:         "nano-banana-3",
+			Model:         imgModel,
 			Resolution:    "2K",
 			AspectRatio:   "16:9",
 			Background:    "opaque",
@@ -1562,9 +1894,18 @@ func makePlaytestSpriteMaskEditHandler(svc *playtest.Service) mcp.ToolHandlerFor
 			bgDesc,
 		)
 
+		imgModel := strings.TrimSpace(in.Model)
+		if imgModel == "" {
+			modelWS := ""
+			if !isScratch {
+				modelWS = ws
+			}
+			imgModel = svc.EffectiveImageModel(modelWS)
+		}
+
 		_, err = media.GenerateImage(ctx, media.ImageOptions{
 			Prompt:        editPrompt,
-			Model:         "nano-banana-3",
+			Model:         imgModel,
 			Background:    "opaque",
 			ThinkingLevel: "medium",
 			BaseImage:     preparedBase,

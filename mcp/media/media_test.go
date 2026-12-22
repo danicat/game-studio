@@ -54,6 +54,8 @@ func clearAuthEnv(t *testing.T) {
 		"GOOGLE_GEMINI_BASE_URL",
 		"GOOGLE_VERTEX_BASE_URL",
 		"PLUGIN_DATA",
+		"PLUGIN_ROOT",
+		"AGY_GAME_STUDIO_ALLOWED_ROOTS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -103,9 +105,15 @@ func makeTestPNG(t *testing.T, w, h int) []byte {
 
 func TestImageModelResolutionAndValidation(t *testing.T) {
 	validModels := map[string]string{
-		"":                     modelNanoBanana3,
-		"nano-banana-3":        modelNanoBanana3,
-		"gemini-nano-banana-3": modelNanoBanana3,
+		"":                                          modelNanoBanana3,
+		"nano-banana-3":                             modelNanoBanana3,
+		"gemini-nano-banana-3":                      modelNanoBanana3,
+		"gemini-nano-banana-2.1":                    "gemini-nano-banana-2.1",
+		"gemini-3.1-flash-lite-image":               "gemini-3.1-flash-lite-image",
+		"models/gemini-nano-banana-3":               "models/gemini-nano-banana-3",
+		"publishers/google/models/custom-image-v1":  "publishers/google/models/custom-image-v1",
+		"my-custom-tuned-image-model":               "my-custom-tuned-image-model",
+		"gemini-3-pro-image-preview":                "gemini-3-pro-image-preview",
 	}
 	for input, want := range validModels {
 		got, err := resolveImageModel(input)
@@ -124,7 +132,7 @@ func TestImageModelResolutionAndValidation(t *testing.T) {
 		}
 	}
 
-	for _, retired := range []string{
+	for _, retiredAlias := range []string{
 		"nano-banana",
 		"nano-banana-2",
 		"nano-banana-2.1",
@@ -132,21 +140,102 @@ func TestImageModelResolutionAndValidation(t *testing.T) {
 		"nano-banana-2-lite",
 		"nano-banana-lite",
 		"nano-banana-pro",
-		"gemini-2.5-flash-image",
-		"gemini-nano-banana-2.1",
-		"gemini-3.1-flash-image",
-		"gemini-3.1-flash-lite-image",
-		"gemini-3-pro-image",
-		"gemini-3-pro-image-preview",
 	} {
-		_, err := resolveImageModel(retired)
+		_, err := resolveImageModel(retiredAlias)
 		if err == nil || !strings.Contains(err.Error(), "nano-banana-3") {
-			t.Fatalf("expected previous/retired model error pointing to nano-banana-3 for %q, got %v", retired, err)
+			t.Fatalf("expected retired alias error pointing to nano-banana-3 for %q, got %v", retiredAlias, err)
 		}
 	}
 
-	if _, err := resolveImageModel("unknown-banana"); err == nil {
-		t.Fatal("expected error for unknown image model")
+	for _, malformed := range []string{
+		"model with spaces",
+		"model?api_key=leak",
+		"model#fragment",
+		"../escape-model",
+	} {
+		if _, err := resolveImageModel(malformed); err == nil {
+			t.Fatalf("expected error for malformed image model %q", malformed)
+		}
+	}
+
+	if !modelRequiresGlobalEndpoint("gemini-nano-banana-3") ||
+		!modelRequiresGlobalEndpoint("gemini-nano-banana-2.1") ||
+		!modelRequiresGlobalEndpoint("gemini-3-pro-image-preview") {
+		t.Fatal("expected Nano Banana and -preview models to require global endpoint")
+	}
+	if modelRequiresGlobalEndpoint("gemini-3.1-flash-lite-image") ||
+		modelRequiresGlobalEndpoint("publishers/google/models/custom-image-v1") {
+		t.Fatal("expected non-preview custom models not to force RequireGlobal")
+	}
+}
+
+func TestGenerateImageCustomModelPassThroughZeroFallback(t *testing.T) {
+	ctx := context.Background()
+	pngBytes := makeTestPNG(t, 12, 12)
+
+	var seenPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{
+				map[string]any{
+					"content": map[string]any{
+						"role": "model",
+						"parts": []any{
+							map[string]any{
+								"inlineData": map[string]any{
+									"mimeType": "image/png",
+									"data":     base64.StdEncoding.EncodeToString(pngBytes),
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	clearAuthEnv(t)
+	t.Setenv("GEMINI_API_KEY", "test-custom-model-key")
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
+
+	outPath := filepath.Join(t.TempDir(), "custom.png")
+	const customModel = "gemini-3.1-flash-lite-image"
+	rep, err := GenerateImage(ctx, ImageOptions{
+		Prompt:  "retro slime sprite",
+		Model:   customModel,
+		OutPath: outPath,
+	})
+	if err != nil {
+		t.Fatalf("GenerateImage(%q) failed: %v", customModel, err)
+	}
+	if rep.Model != customModel {
+		t.Fatalf("expected exact model %q in report (zero fallback), got %q", customModel, rep.Model)
+	}
+	if len(seenPaths) != 1 || !strings.Contains(seenPaths[0], customModel) {
+		t.Fatalf("expected request path to target %q verbatim, got %v", customModel, seenPaths)
+	}
+
+	// Verify Nano Banana 3 still rejects regional Vertex AI locations while custom non-preview models do not fail RequireGlobal.
+	clearAuthEnv(t)
+	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"client_id":"c","client_secret":"s","refresh_token":"r","type":"authorized_user"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	t.Setenv("GOOGLE_GENAI_USE_ENTERPRISE", "true")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "test-proj")
+	t.Setenv("GOOGLE_CLOUD_LOCATION", "us-west1")
+
+	_, nb3Err := GenerateImage(ctx, ImageOptions{
+		Prompt:  "hero",
+		Model:   "gemini-nano-banana-3",
+		OutPath: filepath.Join(t.TempDir(), "nb3.png"),
+	})
+	if nb3Err == nil || !strings.Contains(nb3Err.Error(), "global") {
+		t.Fatalf("expected Nano Banana 3 to reject regional location us-west1, got %v", nb3Err)
 	}
 }
 

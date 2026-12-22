@@ -49,6 +49,8 @@ async function initGameStudio(): Promise<void> {
       legacyAuthHost.classList.add('hidden');
       legacyAuthHost.hidden = true;
     }
+    document.getElementById('floating-tip')?.remove();
+    document.getElementById('toast-live-region')?.remove();
 
     if (!appRootEl || !headerEl || !annotationBarEl || !viewportEl || !bugBarEl) {
       throw new Error(

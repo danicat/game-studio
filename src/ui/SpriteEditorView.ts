@@ -14,6 +14,18 @@
  * limitations under the License.
  */
 
+import { dismissKitTooltips } from '@danicat/mcp-app-kit-ui/feedback';
+import {
+  createFilePickerDialog,
+  formatPathWithSlashBreaks,
+  type FilePickerDialogHandle,
+} from '@danicat/mcp-app-kit-ui/file-picker';
+import { getDefaultModalStack } from '@danicat/mcp-app-kit-ui/modal';
+import {
+  createResponsiveToolbar,
+  type ResponsiveToolbarHandle,
+  type ToolbarLayout,
+} from '@danicat/mcp-app-kit-ui/toolbar';
 import {
   exportSpriteFile,
   extractSpriteAction,
@@ -23,6 +35,7 @@ import {
   generateSpriteVideo,
   getWorkspacePath,
   isWorkspaceBound,
+  listDirectory,
   loadSpriteProject,
   maskEditSpriteFrame,
   packSpriteMasterAtlas,
@@ -206,6 +219,9 @@ export class SpriteEditorView {
   private readonly toolbarEl: HTMLElement | null;
   private readonly onStateChange?: () => void;
   private readonly ensureAppAIAuth?: (reason: string) => Promise<boolean>;
+  private toolbarLayout: ToolbarLayout = 'wrap';
+  private zone2Toolbar: ResponsiveToolbarHandle | null = null;
+  private looseSavePicker: FilePickerDialogHandle | null = null;
 
   // Canonical checkout project state
   private projectPath = '';
@@ -213,7 +229,6 @@ export class SpriteEditorView {
   private projectFilename = '';
   private scratchSessionId = '';
   private looseSaveSourcePath = '';
-  private looseSaveTitle = 'Save Asset under $HOME';
   private isSavingLooseAsset = false;
   private workspaceSpriteProjects: SpriteProjectListItem[] = [];
   private galleryThumbBlobs = new Map<string, string>();
@@ -300,12 +315,14 @@ export class SpriteEditorView {
     rootEl: HTMLElement,
     options?: {
       toolbarEl?: HTMLElement | null;
+      toolbarLayout?: ToolbarLayout;
       onStateChange?: () => void;
       ensureAppAIAuth?: (reason: string) => Promise<boolean>;
     }
   ) {
     this.rootEl = rootEl;
     this.toolbarEl = options?.toolbarEl ?? null;
+    this.toolbarLayout = options?.toolbarLayout ?? 'wrap';
     this.onStateChange = options?.onStateChange;
     this.ensureAppAIAuth = options?.ensureAppAIAuth;
     this.maskCanvas = document.createElement('canvas');
@@ -313,8 +330,14 @@ export class SpriteEditorView {
     this.maskCanvas.height = 256;
     this.renderToolbar();
     this.renderShell();
+    this.mountLooseSavePicker();
     this.bindEvents();
     this.syncUI();
+  }
+
+  public setToolbarLayout(layout: ToolbarLayout): void {
+    this.toolbarLayout = layout;
+    this.zone2Toolbar?.setLayout(layout);
   }
 
   private createActionEntry(name: string): ActionEntry {
@@ -361,6 +384,7 @@ export class SpriteEditorView {
     this.workspaceSpriteProjects = Array.isArray(projects) ? [...projects] : [];
     this.hasAutoOpenedCheckoutProject = false;
     this.galleryOpen = false;
+    this.looseSavePicker?.setWorkspaceBound(this.isBoundWorkspace());
     this.revokeGalleryThumbs();
     this.resetProjectState(true);
   }
@@ -376,6 +400,10 @@ export class SpriteEditorView {
 
   public destroy(): void {
     this.stopLoop();
+    this.looseSavePicker?.destroy();
+    this.looseSavePicker = null;
+    this.zone2Toolbar?.destroy();
+    this.zone2Toolbar = null;
     this.revokeRefBlob();
     this.revokeVideoBlob();
     this.revokeChromaBlob();
@@ -570,51 +598,57 @@ export class SpriteEditorView {
   private renderSurfaceSwitchMarkup(id: string): string {
     return `
       <div id="${id}" class="seg-control sprite-surface-switch" role="group" aria-label="Preview surface">
-        <button type="button" class="seg-btn" data-preview-bg="auto" aria-pressed="true" data-tip="Auto surface" data-axis="bottom" aria-label="Auto preview surface">${ICONS.autoSurface}</button>
-        <button type="button" class="seg-btn" data-preview-bg="light" aria-pressed="false" data-tip="Light surface" data-axis="bottom" aria-label="Light preview surface">${ICONS.sun}</button>
-        <button type="button" class="seg-btn" data-preview-bg="dark" aria-pressed="false" data-tip="Dark surface" data-axis="bottom" aria-label="Dark preview surface">${ICONS.moon}</button>
-        <button type="button" class="seg-btn" data-preview-bg="checker" aria-pressed="false" data-tip="Checkerboard" data-axis="bottom" aria-label="Checkerboard preview surface">${ICONS.checker}</button>
+        <button type="button" class="seg-btn" data-preview-bg="auto" aria-pressed="true" data-kit-tooltip="Auto surface" data-kit-tooltip-placement="bottom" aria-label="Auto preview surface">${ICONS.autoSurface}</button>
+        <button type="button" class="seg-btn" data-preview-bg="light" aria-pressed="false" data-kit-tooltip="Light surface" data-kit-tooltip-placement="bottom" aria-label="Light preview surface">${ICONS.sun}</button>
+        <button type="button" class="seg-btn" data-preview-bg="dark" aria-pressed="false" data-kit-tooltip="Dark surface" data-kit-tooltip-placement="bottom" aria-label="Dark preview surface">${ICONS.moon}</button>
+        <button type="button" class="seg-btn" data-preview-bg="checker" aria-pressed="false" data-kit-tooltip="Checkerboard" data-kit-tooltip-placement="bottom" aria-label="Checkerboard preview surface">${ICONS.checker}</button>
       </div>
     `;
   }
 
   private renderToolbar(): void {
     if (!this.toolbarEl) return;
-    this.toolbarEl.innerHTML = `
-      <div class="zone2-primary-row">
-        <div class="zone2-row-left">
-          <button
-            type="button"
-            id="btn-sprite-gallery"
-            class="project-pill sprite-char-pill"
-            data-tip="Characters"
-            data-axis="bottom"
-            aria-expanded="false"
-          >
-            <span id="sprite-project-dot" class="sprite-pill-dot"></span>
-            <span id="sprite-toolbar-char" class="project-pill-text">hero</span>
-            ${ICONS.chevronDown}
-          </button>
+    this.zone2Toolbar?.destroy();
+    this.zone2Toolbar = createResponsiveToolbar({
+      layout: this.toolbarLayout,
+      ariaLabel: 'Sprite Studio controls',
+      className: 'zone2-primary-row',
+    });
+    this.zone2Toolbar.element.innerHTML = `
+      <div class="zone2-row-left">
+        <button
+          type="button"
+          id="btn-sprite-gallery"
+          class="project-pill sprite-char-pill"
+          data-kit-tooltip="Characters"
+          data-kit-tooltip-placement="bottom"
+          aria-expanded="false"
+        >
+          <span id="sprite-project-dot" class="sprite-pill-dot"></span>
+          <span id="sprite-toolbar-char" class="project-pill-text">hero</span>
+          ${ICONS.chevronDown}
+        </button>
 
-          <div class="seg-control" role="group" aria-label="Art style">
-            <button type="button" class="seg-btn" data-sprite-style="2d-hd" aria-pressed="true">2D HD</button>
-            <button type="button" class="seg-btn" data-sprite-style="pixel-art" aria-pressed="false">Pixel</button>
-          </div>
+        <div class="seg-control" role="group" aria-label="Art style">
+          <button type="button" class="seg-btn" data-sprite-style="2d-hd" aria-pressed="true">2D HD</button>
+          <button type="button" class="seg-btn" data-sprite-style="pixel-art" aria-pressed="false">Pixel</button>
         </div>
+      </div>
 
-        <div class="zone2-row-right">
-          <div class="palette-group" role="toolbar" focusgroup="toolbar wrap" aria-label="Sprite canvas tools">
-            <button type="button" id="btn-project-save" class="icon-btn" data-tip="Save Project" data-kbd="⌘S" data-axis="bottom" aria-label="Save Sprite Project">${ICONS.save}</button>
-            <button type="button" id="btn-save-loose-asset" class="icon-btn" disabled data-tip="Save copy under $HOME" data-axis="bottom" aria-label="Save asset copy under $HOME">${ICONS.download}</button>
-            <button type="button" id="btn-sprite-compare" class="icon-btn" aria-pressed="false" disabled data-tip="Compare Reference" data-axis="bottom" aria-label="Compare against Character Reference">${ICONS.compare}</button>
-            <button type="button" id="btn-sprite-mask" class="icon-btn" aria-pressed="false" disabled data-tip="Mask Fix" data-axis="bottom" aria-label="Paint mask on chroma layer">${ICONS.pen}</button>
-            <button type="button" id="btn-sprite-guides" class="icon-btn" aria-pressed="true" data-tip="Alignment Guides" data-axis="bottom" aria-label="Toggle foot and center guides">${ICONS.grid}</button>
-            <button type="button" id="btn-sprite-onion" class="icon-btn" aria-pressed="false" data-tip="Onion Skin" data-axis="bottom" aria-label="Toggle onion skin">${ICONS.onion}</button>
-            <button type="button" id="btn-sprite-flipx" class="icon-btn" aria-pressed="false" data-tip="Flip Horizontal" data-axis="bottom" aria-label="Flip horizontal">${ICONS.flipX}</button>
-          </div>
+      <div class="zone2-row-right">
+        <div class="palette-group" role="group" aria-label="Sprite canvas tools">
+          <button type="button" id="btn-project-save" class="icon-btn" data-kit-tooltip="Save Project" data-kit-tooltip-kbd="⌘S" data-kit-tooltip-placement="bottom" aria-label="Save Sprite Project">${ICONS.save}</button>
+          <button type="button" id="btn-save-loose-asset" class="icon-btn" disabled data-kit-tooltip="Save copy under $HOME" data-kit-tooltip-placement="bottom" aria-label="Save asset copy under $HOME">${ICONS.download}</button>
+          <button type="button" id="btn-sprite-compare" class="icon-btn" aria-pressed="false" disabled data-kit-tooltip="Compare Reference" data-kit-tooltip-placement="bottom" aria-label="Compare against Character Reference">${ICONS.compare}</button>
+          <button type="button" id="btn-sprite-mask" class="icon-btn" aria-pressed="false" disabled data-kit-tooltip="Mask Fix" data-kit-tooltip-placement="bottom" aria-label="Paint mask on chroma layer">${ICONS.pen}</button>
+          <button type="button" id="btn-sprite-guides" class="icon-btn" aria-pressed="true" data-kit-tooltip="Alignment Guides" data-kit-tooltip-placement="bottom" aria-label="Toggle foot and center guides">${ICONS.grid}</button>
+          <button type="button" id="btn-sprite-onion" class="icon-btn" aria-pressed="false" data-kit-tooltip="Onion Skin" data-kit-tooltip-placement="bottom" aria-label="Toggle onion skin">${ICONS.onion}</button>
+          <button type="button" id="btn-sprite-flipx" class="icon-btn" aria-pressed="false" data-kit-tooltip="Flip Horizontal" data-kit-tooltip-placement="bottom" aria-label="Flip horizontal">${ICONS.flipX}</button>
         </div>
       </div>
     `;
+    this.toolbarEl.innerHTML = '';
+    this.toolbarEl.appendChild(this.zone2Toolbar.element);
   }
 
   private renderShell(): void {
@@ -639,15 +673,11 @@ export class SpriteEditorView {
           <img id="img-ref-template" class="sprite-template-img" alt="Character turnaround template" />
         </div>
 
-        <!-- Inline Save Loose Asset under $HOME Drawer -->
-        <div id="drawer-save-loose" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Save asset under home directory">
+        <!-- Inline Saved Copy Confirmation Banner (formatted via formatPathWithSlashBreaks) -->
+        <div id="sprite-saved-path-banner" class="checkout-drawer studio-drawer hidden" role="status" aria-live="polite">
           <div class="checkout-drawer-head">
-            <div class="checkout-drawer-title">${ICONS.download}<span id="save-loose-title">Save Asset under $HOME</span></div>
-            <button type="button" id="btn-close-save-loose" class="icon-btn" aria-label="Close save copy drawer">${ICONS.close}</button>
-          </div>
-          <div class="sprite-inline-row sprite-loose-save-row">
-            <input type="text" id="input-save-loose-path" class="settings-text-input mono" placeholder="~/Desktop/hero.png" aria-label="Destination path under home directory" spellcheck="false" />
-            <button type="button" id="btn-confirm-save-loose" class="btn btn-xs btn-primary">${ICONS.save}<span>Save</span></button>
+            <div class="checkout-drawer-title">${ICONS.check}<span>Saved copy: </span><span id="sprite-saved-path-value" class="mono"></span></div>
+            <button type="button" id="btn-close-saved-path" class="icon-btn" aria-label="Dismiss saved path notice">${ICONS.close}</button>
           </div>
         </div>
 
@@ -707,9 +737,9 @@ export class SpriteEditorView {
               <div class="sprite-inline-row">
                 <input type="text" id="input-char-name" class="settings-text-input sprite-char-input mono" value="hero" placeholder="hero" aria-label="Character name" spellcheck="false" />
                 <input type="text" id="input-ref-prompt" class="settings-text-input" placeholder="Describe character..." aria-label="Character prompt" />
-                <button type="button" id="btn-gen-ref" class="btn btn-sm btn-primary" data-tip="Generate reference" data-axis="top">${ICONS.wand}<span id="btn-gen-ref-label">Generate</span></button>
-                <button type="button" id="btn-import-ref" class="icon-btn" data-tip="Import image" data-axis="top" aria-label="Import image">${ICONS.upload}</button>
-                <button type="button" id="btn-open-template" class="icon-btn" data-tip="Turnaround template" data-axis="top" aria-label="View turnaround template">${ICONS.grid}</button>
+                <button type="button" id="btn-gen-ref" class="btn btn-sm btn-primary" data-kit-tooltip="Generate reference" data-kit-tooltip-placement="top">${ICONS.wand}<span id="btn-gen-ref-label">Generate</span></button>
+                <button type="button" id="btn-import-ref" class="icon-btn" data-kit-tooltip="Import image" data-kit-tooltip-placement="top" aria-label="Import image">${ICONS.upload}</button>
+                <button type="button" id="btn-open-template" class="icon-btn" data-kit-tooltip="Turnaround template" data-kit-tooltip-placement="top" aria-label="View turnaround template">${ICONS.grid}</button>
               </div>
             </div>
           </div>
@@ -732,7 +762,7 @@ export class SpriteEditorView {
                     <button type="button" class="seg-btn" data-preview-layer="video" aria-pressed="false">Video</button>
                   </div>
                   <span id="sprite-stage-readout" class="sprite-stage-pill mono"></span>
-                  <span id="sprite-gait-qc-pill" class="sprite-qc-pill hidden mono" data-axis="bottom"></span>
+                  <span id="sprite-gait-qc-pill" class="sprite-qc-pill hidden mono" data-kit-tooltip-placement="bottom"></span>
                   ${this.renderSurfaceSwitchMarkup('sprite-surface-switch')}
                 </div>
 
@@ -761,7 +791,7 @@ export class SpriteEditorView {
                 <!-- Floating Mask Fix Bar (only visible when Mask Fix tool is active) -->
                 <div id="sprite-mask-bar" class="sprite-mask-bar hidden">
                   <input type="text" id="input-mask-prompt" class="settings-text-input" placeholder="Paint mask, then describe fix (e.g. match wings to ref)..." aria-label="Mask edit prompt" />
-                  <button type="button" id="btn-mask-clear" class="icon-btn" data-tip="Clear mask" data-axis="top" aria-label="Clear mask">${ICONS.clear}</button>
+                  <button type="button" id="btn-mask-clear" class="icon-btn" data-kit-tooltip="Clear mask" data-kit-tooltip-placement="top" aria-label="Clear mask">${ICONS.clear}</button>
                   <button type="button" id="btn-mask-apply" class="btn btn-xs btn-primary">${ICONS.wand}<span>Apply</span></button>
                 </div>
               </div>
@@ -775,9 +805,9 @@ export class SpriteEditorView {
               <!-- Playback + Drawer Toggles Row -->
               <div id="sprite-playback-row" class="sprite-playback-row hidden">
                 <div class="palette-group" role="group" aria-label="Frame playback">
-                  <button type="button" id="btn-sprite-prev" class="icon-btn" data-tip="Previous frame" data-axis="top" aria-label="Previous frame">${ICONS.stepBack}</button>
-                  <button type="button" id="btn-sprite-play" class="icon-btn icon-btn-primary" data-tip="Pause" data-axis="top" aria-label="Pause">${ICONS.pause}</button>
-                  <button type="button" id="btn-sprite-next" class="icon-btn" data-tip="Next frame" data-axis="top" aria-label="Next frame">${ICONS.stepFwd}</button>
+                  <button type="button" id="btn-sprite-prev" class="icon-btn" data-kit-tooltip="Previous frame" data-kit-tooltip-placement="top" aria-label="Previous frame">${ICONS.stepBack}</button>
+                  <button type="button" id="btn-sprite-play" class="icon-btn icon-btn-primary" data-kit-tooltip="Pause" data-kit-tooltip-placement="top" aria-label="Pause">${ICONS.pause}</button>
+                  <button type="button" id="btn-sprite-next" class="icon-btn" data-kit-tooltip="Next frame" data-kit-tooltip-placement="top" aria-label="Next frame">${ICONS.stepFwd}</button>
                 </div>
 
                 <label class="sprite-fps-control">
@@ -786,8 +816,8 @@ export class SpriteEditorView {
                 </label>
 
                 <div class="sprite-dock-right">
-                  <button type="button" id="btn-toggle-motion-panel" class="icon-btn" aria-pressed="false" data-tip="Motion" data-axis="top" aria-label="Toggle motion tools">${ICONS.scissors}</button>
-                  <button type="button" id="btn-toggle-pixel-panel" class="icon-btn hidden" aria-pressed="false" data-tip="Pixel Art Controls" data-axis="top" aria-label="Toggle pixel art tools">${ICONS.sliders}</button>
+                  <button type="button" id="btn-toggle-motion-panel" class="icon-btn" aria-pressed="false" data-kit-tooltip="Motion" data-kit-tooltip-placement="top" aria-label="Toggle motion tools">${ICONS.scissors}</button>
+                  <button type="button" id="btn-toggle-pixel-panel" class="icon-btn hidden" aria-pressed="false" data-kit-tooltip="Pixel Art Controls" data-kit-tooltip-placement="top" aria-label="Toggle pixel art tools">${ICONS.sliders}</button>
                 </div>
               </div>
 
@@ -798,23 +828,23 @@ export class SpriteEditorView {
               <div id="sprite-motion-panel" class="sprite-tool-drawer stage-tool-drawer hidden">
                 <div class="sprite-inline-row">
                   <input type="text" id="input-video-prompt" class="settings-text-input" placeholder="Describe motion for this action..." aria-label="Motion prompt" />
-                  <button type="button" id="btn-gen-video" class="btn btn-xs btn-primary" data-tip="Generate motion clip" data-axis="top">${ICONS.dvrClip}<span>Generate</span></button>
-                  <button type="button" id="btn-import-video" class="icon-btn" data-tip="Import video" data-axis="top" aria-label="Import video">${ICONS.upload}</button>
-                  <select id="select-action-frames" class="select-compact sprite-frames-select" aria-label="Frame count" data-tip="Frames to extract" data-axis="top">
+                  <button type="button" id="btn-gen-video" class="btn btn-xs btn-primary" data-kit-tooltip="Generate motion clip" data-kit-tooltip-placement="top">${ICONS.dvrClip}<span>Generate</span></button>
+                  <button type="button" id="btn-import-video" class="icon-btn" data-kit-tooltip="Import video" data-kit-tooltip-placement="top" aria-label="Import video">${ICONS.upload}</button>
+                  <select id="select-action-frames" class="select-compact sprite-frames-select" aria-label="Frame count" data-kit-tooltip="Frames to extract" data-kit-tooltip-placement="top">
                     <option value="4">4f</option>
                     <option value="6" selected>6f</option>
                     <option value="8">8f</option>
                     <option value="10">10f</option>
                     <option value="12">12f</option>
                   </select>
-                  <button type="button" id="btn-extract-action" class="btn btn-xs btn-tonal" disabled data-tip="Extract frames from video" data-axis="top">${ICONS.scissors}<span>Extract</span></button>
+                  <button type="button" id="btn-extract-action" class="btn btn-xs btn-tonal" disabled data-kit-tooltip="Extract frames from video" data-kit-tooltip-placement="top">${ICONS.scissors}<span>Extract</span></button>
                 </div>
               </div>
 
               <!-- Collapsible Pixel Art Bar (only in Pixel Art style) -->
               <div id="sprite-pixel-panel" class="sprite-tool-drawer stage-tool-drawer hidden">
                 <div class="sprite-inline-row sprite-pixel-row">
-                  <label class="sprite-inline-check" data-tip="Snap palette to Mega Drive RGB333" data-axis="top">
+                  <label class="sprite-inline-check" data-kit-tooltip="Snap palette to Mega Drive RGB333" data-kit-tooltip-placement="top">
                     <input type="checkbox" id="chk-pixel-rgb333" />
                     <span>RGB333</span>
                   </label>
@@ -823,7 +853,7 @@ export class SpriteEditorView {
                     <option value="bayer2">Bayer 2x2</option>
                     <option value="bayer4">Bayer 4x4</option>
                   </select>
-                  <label class="sprite-inline-check" data-tip="Stabilize head and torso between frames" data-axis="top">
+                  <label class="sprite-inline-check" data-kit-tooltip="Stabilize head and torso between frames" data-kit-tooltip-placement="top">
                     <input type="checkbox" id="chk-pixel-stabilize" checked />
                     <span>Stabilize</span>
                   </label>
@@ -836,9 +866,9 @@ export class SpriteEditorView {
                 <div class="sprite-inline-row sprite-master-row">
                   <button type="button" id="btn-pack-atlas" class="btn btn-xs btn-primary" disabled>${ICONS.layers}<span>Pack Master</span></button>
                   <div class="strip-divider"></div>
-                  <button type="button" id="btn-export-aseprite" class="btn btn-xs btn-outline" disabled data-tip="Export to assets/sprites/<character>/" data-axis="top">${ICONS.download}<span>.aseprite</span></button>
-                  <button type="button" id="btn-export-png-json" class="btn btn-xs btn-outline" disabled data-tip="Export PNG and JSON to assets/sprites/<character>/" data-axis="top">${ICONS.download}<span>Sprite Sheet</span></button>
-                  <button type="button" id="btn-export-gif" class="btn btn-xs btn-outline" disabled data-tip="Export GIF to assets/sprites/<character>/" data-axis="top">${ICONS.download}<span>GIF</span></button>
+                  <button type="button" id="btn-export-aseprite" class="btn btn-xs btn-outline" disabled data-kit-tooltip="Export to assets/sprites/<character>/" data-kit-tooltip-placement="top">${ICONS.download}<span>.aseprite</span></button>
+                  <button type="button" id="btn-export-png-json" class="btn btn-xs btn-outline" disabled data-kit-tooltip="Export PNG and JSON to assets/sprites/<character>/" data-kit-tooltip-placement="top">${ICONS.download}<span>Sprite Sheet</span></button>
+                  <button type="button" id="btn-export-gif" class="btn btn-xs btn-outline" disabled data-kit-tooltip="Export GIF to assets/sprites/<character>/" data-kit-tooltip-placement="top">${ICONS.download}<span>GIF</span></button>
                 </div>
               </div>
             </div>
@@ -880,19 +910,14 @@ export class SpriteEditorView {
         StudioNotifier.info('Generate or import a sprite asset first.', 2200);
         return;
       }
-      this.openLooseSaveDrawer(target);
+      void this.openLooseSavePicker({
+        sourcePath: target.sourcePath,
+        suggestedFilename: target.suggestedFilename,
+        title: 'Save Asset Under $HOME',
+      });
     });
-    this.q('#btn-close-save-loose')?.addEventListener('click', () => {
-      this.q('#drawer-save-loose')?.classList.add('hidden');
-    });
-    this.q('#btn-confirm-save-loose')?.addEventListener('click', () => {
-      void this.handleConfirmLooseAssetSave();
-    });
-    this.q<HTMLInputElement>('#input-save-loose-path')?.addEventListener('keydown', (e) => {
-      if ((e as KeyboardEvent).key === 'Enter') {
-        e.preventDefault();
-        void this.handleConfirmLooseAssetSave();
-      }
+    this.q('#btn-close-saved-path')?.addEventListener('click', () => {
+      this.q('#sprite-saved-path-banner')?.classList.add('hidden');
     });
 
     this.rootEl.addEventListener('keydown', (e) => {
@@ -1405,7 +1430,7 @@ export class SpriteEditorView {
         const actCount = item.actionCount ?? 0;
         const meta = `${item.style === 'pixel-art' ? 'Pixel' : '2D HD'} · ${actCount} ${actCount === 1 ? 'action' : 'actions'}`;
         return `
-          <button type="button" class="sprite-gallery-card${isActive ? ' is-active' : ''}" data-gallery-open="${this.escapeAttr(item.path)}" data-tip="${this.escapeAttr(item.relPath)}" data-axis="bottom">
+          <button type="button" class="sprite-gallery-card${isActive ? ' is-active' : ''}" data-gallery-open="${this.escapeAttr(item.path)}" data-kit-tooltip="${this.escapeAttr(item.relPath)}" data-kit-tooltip-placement="bottom">
             <div class="sprite-gallery-thumb" data-gallery-thumb="${this.escapeAttr(item.path)}">${thumbMarkup}</div>
             <span class="sprite-gallery-name mono">${this.escapeHtml(item.characterName)}</span>
             <span class="sprite-gallery-meta">${this.escapeHtml(meta)}</span>
@@ -1603,66 +1628,81 @@ export class SpriteEditorView {
     }
   }
 
-  private openLooseSaveDrawer(opts: {
+  private mountLooseSavePicker(): void {
+    this.looseSavePicker?.destroy();
+    this.looseSavePicker = createFilePickerDialog({
+      mode: 'save',
+      title: 'Save Asset Under $HOME',
+      workspaceBound: isWorkspaceBound(),
+      modalStack: getDefaultModalStack(),
+      mountParent: document.body,
+      listDirectory: async (dirPath) => {
+        return await listDirectory({
+          dirPath: dirPath || undefined,
+          workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+        });
+      },
+      onConfirm: async (targetPath) => {
+        if (!this.looseSaveSourcePath) {
+          throw new Error('No source sprite asset is selected to save.');
+        }
+        this.isSavingLooseAsset = true;
+        this.syncToolbarUI();
+        try {
+          const res = await saveLooseAsset({
+            sourcePath: this.looseSaveSourcePath,
+            destinationPath: targetPath,
+            workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
+            scratchSessionId: this.activeScratchSessionId(),
+          });
+          const savedPath = res.savedPath || targetPath;
+          this.showSavedPathConfirmation(savedPath);
+          StudioNotifier.success(`Saved copy to ${savedPath}`, 3200);
+          return {
+            savedPath,
+            message: 'Saved copy',
+          };
+        } finally {
+          this.isSavingLooseAsset = false;
+          this.syncToolbarUI();
+        }
+      },
+    });
+  }
+
+  private showSavedPathConfirmation(savedPath: string): void {
+    const banner = this.q('#sprite-saved-path-banner');
+    const pathEl = this.q('#sprite-saved-path-value');
+    if (!banner || !pathEl) return;
+    pathEl.innerHTML = '';
+    pathEl.appendChild(formatPathWithSlashBreaks(savedPath, document));
+    banner.classList.remove('hidden');
+  }
+
+  private async openLooseSavePicker(opts: {
     sourcePath: string;
     suggestedFilename: string;
     title: string;
-  }): void {
+  }): Promise<void> {
+    dismissKitTooltips(document);
     this.looseSaveSourcePath = opts.sourcePath;
-    this.looseSaveTitle = opts.title;
-    const drawer = this.q('#drawer-save-loose');
-    const titleEl = this.q('#save-loose-title');
-    const inputEl = this.q<HTMLInputElement>('#input-save-loose-path');
-    if (titleEl) titleEl.textContent = this.looseSaveTitle;
-    if (inputEl) {
-      inputEl.value = `~/Desktop/${opts.suggestedFilename}`;
+    if (!this.looseSavePicker) {
+      this.mountLooseSavePicker();
     }
-    drawer?.classList.remove('hidden');
-    inputEl?.focus();
-    inputEl?.select();
-  }
-
-  private async handleConfirmLooseAssetSave(): Promise<void> {
-    if (this.isSavingLooseAsset || !this.looseSaveSourcePath) return;
-    const inputEl = this.q<HTMLInputElement>('#input-save-loose-path');
-    const destinationPath = (inputEl?.value || '').trim();
-    if (!destinationPath) {
-      StudioNotifier.info('Enter a destination path under your home directory.', 2200);
-      inputEl?.focus();
-      return;
-    }
-    this.isSavingLooseAsset = true;
-    const saveBtn = this.q<HTMLButtonElement>('#btn-confirm-save-loose');
-    if (saveBtn) {
-      saveBtn.disabled = true;
-      saveBtn.innerHTML = `${ICONS.spinner}<span>Saving...</span>`;
-    }
-    try {
-      const res = await saveLooseAsset({
-        sourcePath: this.looseSaveSourcePath,
-        destinationPath,
-        workspace: this.isBoundWorkspace() ? this.getSpriteWorkspace() : undefined,
-        scratchSessionId: this.activeScratchSessionId(),
-      });
-      this.q('#drawer-save-loose')?.classList.add('hidden');
-      StudioNotifier.success(`Saved copy to ${res.savedPath || destinationPath}`, 2800);
-    } catch (err: any) {
-      StudioNotifier.error('Failed to save asset copy', err?.message || String(err));
-    } finally {
-      this.isSavingLooseAsset = false;
-      if (saveBtn) {
-        saveBtn.disabled = false;
-        saveBtn.innerHTML = `${ICONS.save}<span>Save</span>`;
-      }
-    }
+    this.looseSavePicker?.setWorkspaceBound(isWorkspaceBound());
+    await this.looseSavePicker?.open({
+      mode: 'save',
+      title: opts.title,
+      defaultFileName: opts.suggestedFilename,
+    });
   }
 
   private async handleDownloadTemplate(): Promise<void> {
     this.q('#drawer-ref-template')?.classList.add('hidden');
-    this.openLooseSaveDrawer({
+    await this.openLooseSavePicker({
       sourcePath: 'ref-template',
       suggestedFilename: 'character_reference_template.png',
-      title: 'Save Turnaround Template under $HOME',
+      title: 'Save Template Under $HOME',
     });
   }
 
@@ -2360,7 +2400,7 @@ export class SpriteEditorView {
     if (saveBtn) {
       saveBtn.disabled = !bound || this.isSavingProject || this.isLoadingProject;
       saveBtn.setAttribute(
-        'data-tip',
+        'data-kit-tooltip',
         bound
           ? 'Save Project'
           : 'Bind a workspace in the top bar to save projects to a repository'
@@ -2434,8 +2474,8 @@ export class SpriteEditorView {
     addBtn.type = 'button';
     addBtn.id = 'btn-add-action-plus';
     addBtn.className = 'sprite-action-pill sprite-add-pill';
-    addBtn.setAttribute('data-tip', 'Add action');
-    addBtn.setAttribute('data-axis', 'bottom');
+    addBtn.setAttribute('data-kit-tooltip', 'Add action');
+    addBtn.setAttribute('data-kit-tooltip-placement', 'bottom');
     addBtn.setAttribute('aria-label', 'Add action');
     const customBarOpen = Boolean(this.q('#custom-action-bar') && !this.q('#custom-action-bar')?.classList.contains('hidden'));
     addBtn.setAttribute('aria-expanded', String(customBarOpen));
@@ -2476,7 +2516,7 @@ export class SpriteEditorView {
     if (genBtn) {
       genBtn.disabled = this.isGeneratingRef;
       genBtn.setAttribute(
-        'data-tip',
+        'data-kit-tooltip',
         hasSource
           ? 'Normalize imported image into 4-view template'
           : 'Generate 4-view reference sheet'
@@ -2529,7 +2569,7 @@ export class SpriteEditorView {
         qcPill.classList.toggle('is-pass', formattedQc.passed);
         qcPill.classList.toggle('is-fail', !formattedQc.passed);
         qcPill.textContent = formattedQc.label;
-        qcPill.setAttribute('data-tip', formattedQc.tip);
+        qcPill.setAttribute('data-kit-tooltip', formattedQc.tip);
       }
     }
 
@@ -2596,7 +2636,7 @@ export class SpriteEditorView {
         if (!b) continue;
         b.disabled = active.generatingVideo || !this.refPath;
         b.setAttribute(
-          'data-tip',
+          'data-kit-tooltip',
           !this.refPath
             ? 'Add a Character Reference on the Ref tab first'
             : 'Generate 3s motion video with Gemini Omni 1.2'
@@ -2645,7 +2685,7 @@ export class SpriteEditorView {
       if (b) {
         b.disabled = !bound || !hasExportable || this.exportingFormat !== null;
         b.setAttribute(
-          'data-tip',
+          'data-kit-tooltip',
           bound
             ? 'Export to assets/sprites/<character>/'
             : 'Bind a workspace in the top bar to export directly to assets/sprites/'
@@ -2758,8 +2798,8 @@ export class SpriteEditorView {
         dropBtn.type = 'button';
         dropBtn.className = 'sprite-thumb-drop';
         const dropLabel = excluded ? 'Restore frame' : 'Drop frame';
-        dropBtn.setAttribute('data-tip', dropLabel);
-        dropBtn.setAttribute('data-axis', 'top');
+        dropBtn.setAttribute('data-kit-tooltip', dropLabel);
+        dropBtn.setAttribute('data-kit-tooltip-placement', 'top');
         dropBtn.setAttribute('aria-label', `${dropLabel} ${i + 1}`);
         dropBtn.innerHTML = excluded ? ICONS.plus : ICONS.close;
         dropBtn.addEventListener('click', (e) => {
@@ -2799,7 +2839,7 @@ export class SpriteEditorView {
     const btn = this.q<HTMLButtonElement>('#btn-sprite-play');
     if (!btn) return;
     btn.innerHTML = this.isPlaying ? ICONS.pause : ICONS.play;
-    btn.setAttribute('data-tip', this.isPlaying ? 'Pause' : 'Play');
+    btn.setAttribute('data-kit-tooltip', this.isPlaying ? 'Pause' : 'Play');
   }
 
   private updateReadout(): void {

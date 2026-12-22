@@ -1,7 +1,7 @@
 {
   "name": "game-studio",
   "displayName": "Game Studio",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Unified 2D game development plugin for Google Antigravity, Go, and Ebitengine bundling game-dev skills, a Go MCP server (open_playtest, image_generate with Nano Banana 3, sprite_animate with Gemini Omni 1.2 Flash, pixel_process, sprite_normalize, sprite_compile, music_generate, music_synthesize, sfx_synthesize), and the Game Studio WebAssembly Playtest and Sprite Studio MCP App.",
   "author": {
     "name": "Daniela Petruzalek",

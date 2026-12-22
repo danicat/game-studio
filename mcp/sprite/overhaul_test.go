@@ -109,6 +109,7 @@ func TestEnclosedPureChromaHoleIsRemovedWhileGreenEyeSurvives(t *testing.T) {
 }
 
 func TestHeterogeneousStripStitchingAndStandardAsepriteJSON(t *testing.T) {
+	t.Setenv("AGY_GAME_STUDIO_ALLOWED_ROOTS", "")
 	tmp := t.TempDir()
 	idlePath := filepath.Join(tmp, "idle_4x1.png")
 	runPath := filepath.Join(tmp, "run_6x1.png")
@@ -202,6 +203,7 @@ func TestNoBakedJumpWhitespace(t *testing.T) {
 }
 
 func TestCompileRejectsOutOfRangeTagAndPathEscape(t *testing.T) {
+	t.Setenv("AGY_GAME_STUDIO_ALLOWED_ROOTS", "")
 	tmp := t.TempDir()
 	sheet := filepath.Join(tmp, "s.png")
 	savePNG(t, sheet, makeGreenKeyStrip(2, 32, 32, false))

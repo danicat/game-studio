@@ -75,6 +75,7 @@ type Config struct {
 	AppHTMLOverridePath string
 	BuildTimeout        time.Duration
 	AuthStore           *auth.Store
+	GeminiProvider      *gemini.Provider
 }
 
 // Service manages WASM builds, ephemeral HTTP runner serving, capture storage, and persisted UI preferences.
@@ -84,11 +85,12 @@ type Service struct {
 	buildTimeout        time.Duration
 	token               string
 
-	state         *stateStore
-	authStore     *auth.Store
-	settingsStore *settings.Store
-	scratchStore  *scratch.Store
-	binds         *bind.Store[BindResult]
+	state          *stateStore
+	authStore      *auth.Store
+	geminiProvider *gemini.Provider
+	settingsStore  *settings.Store
+	scratchStore   *scratch.Store
+	binds          *bind.Store[BindResult]
 
 	toolchainMu sync.Mutex
 	goToolchain string
@@ -130,9 +132,18 @@ func NewService(cfg Config) (*Service, error) {
 		return nil, err
 	}
 
+	geminiProvider := cfg.GeminiProvider
+	if geminiProvider == nil {
+		geminiProvider = gemini.NewProvider()
+	}
+
 	authStore := cfg.AuthStore
 	if authStore == nil {
-		authStore, err = NewAuthStore(absDataDir)
+		authStore, err = auth.NewStore(auth.StoreOptions{
+			DataDir:     absDataDir,
+			Provider:    geminiProvider,
+			EnvTemplate: EnvTemplate,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("initialize auth store: %w", err)
 		}
@@ -147,6 +158,8 @@ func NewService(cfg Config) (*Service, error) {
 			"dvrDurationSec": DefaultDvrDurationSec,
 			"theme":          DefaultTheme,
 			"defaultPkg":     "",
+			"toolbarLayout":  DefaultToolbarLayout,
+			"imageModel":     DefaultImageModel,
 		},
 	})
 	if err != nil {
@@ -179,12 +192,18 @@ func NewService(cfg Config) (*Service, error) {
 		token:               hex.EncodeToString(tokenBytes[:]),
 		state:               st,
 		authStore:           authStore,
+		geminiProvider:      geminiProvider,
 		settingsStore:       settingsStore,
 		scratchStore:        scratchStore,
-		binds: bind.NewStore[BindResult](bind.Options{
-			TTL:        bind.DefaultTTL,
-			MaxEntries: bind.DefaultMaxEntries,
-		}),
+		binds: bind.NewStoreWithValidator[BindResult](
+			bind.Options{
+				TTL:        bind.DefaultTTL,
+				MaxEntries: bind.DefaultMaxEntries,
+			},
+			bind.RejectScratchWorkspace[BindResult](scratchStore.BaseDir(), func(r BindResult) string {
+				return r.Workspace
+			}),
+		),
 		builds: make(map[string]wasmBuildRecord),
 	}
 
@@ -245,6 +264,75 @@ func (s *Service) ScratchStore() *scratch.Store {
 		return nil
 	}
 	return s.scratchStore
+}
+
+// ScratchBaseDir returns the root directory for isolated unbound scratch sessions
+// (${PLUGIN_DATA}/scratch), or an empty string if the scratch store is uninitialized.
+func (s *Service) ScratchBaseDir() string {
+	if s == nil || s.scratchStore == nil {
+		return ""
+	}
+	return s.scratchStore.BaseDir()
+}
+
+// EffectiveImageModel resolves the effective image generation model ID from
+// the two-tier settings store (defaults <- global <- workspace), returning
+// DefaultImageModel ("gemini-nano-banana-3") when unset or empty.
+func (s *Service) EffectiveImageModel(workspace string) string {
+	if s == nil || s.settingsStore == nil {
+		return DefaultImageModel
+	}
+	ws := strings.TrimSpace(workspace)
+	if ws != "" {
+		if resolved, err := s.ValidateWorkspacePath(ws); err == nil {
+			ws = resolved
+		} else {
+			// Unbound or scratch work root: fall back to global/default tier.
+			ws = ""
+		}
+	}
+	snap, err := s.settingsStore.Load(ws)
+	if err != nil || snap == nil {
+		return DefaultImageModel
+	}
+	if raw, ok := snap.Effective["imageModel"].(string); ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			return trimmed
+		}
+	}
+	return DefaultImageModel
+}
+
+// TestImageModel validates modelID, reloads the isolated auth snapshot, and
+// runs a live model accessibility check via gemini.Provider.TestModel with zero
+// fallback to another model.
+func (s *Service) TestImageModel(ctx context.Context, modelID string) (gemini.ModelTestResult, error) {
+	if s == nil || s.authStore == nil {
+		return gemini.ModelTestResult{}, fmt.Errorf("auth store is not initialized")
+	}
+	validID, err := gemini.ValidateModelID(modelID)
+	if err != nil {
+		return gemini.ModelTestResult{}, err
+	}
+	snap, err := s.authStore.Reload()
+	if err != nil {
+		return gemini.ModelTestResult{}, err
+	}
+	status := snap.Status()
+	if !status.Configured {
+		return gemini.ModelTestResult{
+			Model:   validID,
+			Backend: status.Backend,
+			Detail:  status.Detail,
+		}, fmt.Errorf("%s", status.Detail)
+	}
+	provider := s.geminiProvider
+	if provider == nil {
+		provider = gemini.NewProvider()
+	}
+	testCtx, cancel := context.WithTimeout(ctx, auth.DefaultProbeTimeout)
+	defer cancel()
+	return provider.TestModel(testCtx, snap, validID)
 }
 
 // ResolveScratchDir returns the isolated scratch directory for sessionID under
@@ -509,6 +597,18 @@ func normalizeSettingsPatch(patch map[string]any) map[string]any {
 		case "theme":
 			if str, ok := v.(string); ok {
 				out[k] = NormalizeTheme(str)
+			} else {
+				out[k] = v
+			}
+		case "toolbarLayout":
+			if str, ok := v.(string); ok {
+				out[k] = NormalizeToolbarLayout(str)
+			} else {
+				out[k] = v
+			}
+		case "imageModel":
+			if str, ok := v.(string); ok {
+				out[k] = strings.TrimSpace(str)
 			} else {
 				out[k] = v
 			}

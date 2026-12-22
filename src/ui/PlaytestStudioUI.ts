@@ -23,14 +23,36 @@ import {
 import {
   createWorkspaceBindControl,
   DEFAULT_BIND_REJECT_REASON,
+  isScratchWorkspacePath,
   type BindWaitBurstResult,
   type WorkspaceBindControlHandle,
 } from '@danicat/mcp-app-kit-ui/bind';
+import {
+  createToastRegion,
+  dismissKitTooltips,
+  initKitTooltips,
+  type KitTooltipsHandle,
+  type ToastAction,
+  type ToastRegionHandle,
+  type ToastTone,
+} from '@danicat/mcp-app-kit-ui/feedback';
+import {
+  createFilePickerDialog,
+  type FilePickerDialogHandle,
+  type FilePickerEntry,
+} from '@danicat/mcp-app-kit-ui/file-picker';
+import { getDefaultModalStack } from '@danicat/mcp-app-kit-ui/modal';
 import {
   resolveEffectiveSettings,
   type SettingsScope,
   type TwoTierSettingsSnapshot,
 } from '@danicat/mcp-app-kit-ui/settings';
+import {
+  createResponsiveToolbar,
+  isToolbarLayout,
+  type ResponsiveToolbarHandle,
+  type ToolbarLayout,
+} from '@danicat/mcp-app-kit-ui/toolbar';
 import {
   DEFAULT_GAME_STUDIO_PREFERENCES,
   getWorkspacePath,
@@ -44,6 +66,7 @@ import {
   buildDemoRunnerUrl,
   buildWasm,
   inspectWorkspace,
+  listDirectory,
   sendBugToChat,
   attachBugToChat,
   downloadCaptureFile,
@@ -59,6 +82,7 @@ import {
   appGetSettings,
   appConfigureEnterpriseAuth,
   appRefreshAuth,
+  testImageModel,
   toAuthStatusSnapshot,
   type AppSettingsOutput,
   type BuildWasmFailure,
@@ -134,7 +158,7 @@ function escapeHtmlStatic(str: string): string {
 }
 
 export class StudioNotifier {
-  private static container: HTMLElement | null = null;
+  private static toastRegion: ToastRegionHandle | null = null;
   private static errorLogSink: ((line: string) => void) | null = null;
   private static recoveryHandler: (() => Promise<void> | void) | null = null;
 
@@ -144,6 +168,11 @@ export class StudioNotifier {
 
   public static setRecoveryHandler(handler: (() => Promise<void> | void) | null): void {
     this.recoveryHandler = handler;
+  }
+
+  public static teardown(): void {
+    this.toastRegion?.destroy();
+    this.toastRegion = null;
   }
 
   private static emitErrorLog(message: string, detail?: string): void {
@@ -158,22 +187,15 @@ export class StudioNotifier {
     return getHostCapabilities().canMessage;
   }
 
-  private static getContainer(): HTMLElement {
-    if (!this.container) {
-      const existing = document.getElementById('toast-live-region');
-      if (existing) {
-        this.container = existing;
-      } else {
-        this.container = document.createElement('div');
-        this.container.id = 'toast-live-region';
-        this.container.className = 'notification-container';
-        this.container.setAttribute('role', 'status');
-        this.container.setAttribute('aria-live', 'polite');
-        this.container.setAttribute('aria-atomic', 'false');
-        document.body.appendChild(this.container);
-      }
+  private static getToastRegion(): ToastRegionHandle {
+    if (!this.toastRegion) {
+      this.toastRegion = createToastRegion({
+        document,
+        mountParent: document.body,
+        ariaLabel: 'Game Studio notifications',
+      });
     }
-    return this.container;
+    return this.toastRegion;
   }
 
   public static show(
@@ -182,92 +204,55 @@ export class StudioNotifier {
     duration = 4000,
     detail?: string
   ): () => void {
-    const container = this.getContainer();
-    const toast = document.createElement('div');
-    toast.className = `notification-toast toast-${type}`;
-
-    const icon = document.createElement('span');
-    icon.className = 'toast-icon';
-    icon.innerHTML = type === 'success' ? ICONS.check : type === 'error' ? ICONS.alert : ICONS.info;
-
-    const content = document.createElement('div');
-    content.className = 'toast-message';
-
-    const titleEl = document.createElement('div');
-    titleEl.className = 'toast-title';
-    titleEl.textContent = message;
-    content.appendChild(titleEl);
-
-    let detailEl: HTMLPreElement | null = null;
-    if (detail) {
-      detailEl = document.createElement('pre');
-      detailEl.className = 'toast-detail';
-      detailEl.textContent = detail;
-      content.appendChild(detailEl);
-    }
+    const region = this.getToastRegion();
+    const tone: ToastTone =
+      type === 'success' ? 'success' : type === 'error' ? 'danger' : 'info';
+    const cleanDetail = (detail || '').trim();
+    const actions: ToastAction[] = [];
 
     if (type === 'error' && this.canSendErrorToChat()) {
-      const actionsRow = document.createElement('div');
-      actionsRow.className = 'toast-actions';
-
-      const sendAgentBtn = document.createElement('button');
-      sendAgentBtn.type = 'button';
-      sendAgentBtn.className = 'toast-send-agent-btn';
-      sendAgentBtn.innerHTML = `${ICONS.sendUp}<span>Send to Agent</span>`;
-      sendAgentBtn.setAttribute('aria-label', 'Send error to agent for diagnosis');
-      sendAgentBtn.addEventListener('click', async () => {
-        sendAgentBtn.disabled = true;
-        sendAgentBtn.innerHTML = `${ICONS.spinner}<span>Sending...</span>`;
-        try {
-          await sendStudioErrorToChat({ errorTitle: message, errorDetail: detail || message });
-          sendAgentBtn.innerHTML = `${ICONS.check}<span>Sent to Agent</span>`;
-          sendAgentBtn.classList.add('sent');
-        } catch (err: any) {
-          sendAgentBtn.disabled = false;
-          sendAgentBtn.innerHTML = `${ICONS.sendUp}<span>Retry Send</span>`;
-          const errMsg = err?.message || String(err);
-          console.error('[StudioNotifier] Failed to send error to agent:', {
-            message,
-            error: errMsg,
-            raw: err,
-          });
-          this.emitErrorLog(`Send to Agent failed for "${message}"`, errMsg);
-          if (!detailEl) {
-            detailEl = document.createElement('pre');
-            detailEl.className = 'toast-detail';
-            content.insertBefore(detailEl, actionsRow);
+      actions.push({
+        label: 'Send to Agent',
+        primary: true,
+        onClick: async (dismiss) => {
+          try {
+            await sendStudioErrorToChat({
+              errorTitle: message,
+              errorDetail: cleanDetail || message,
+            });
+            dismiss();
+            this.success('Sent error to Agent.', 2400);
+          } catch (err: any) {
+            const errMsg = err?.message || String(err);
+            console.error('[StudioNotifier] Failed to send error to agent:', {
+              message,
+              error: errMsg,
+              raw: err,
+            });
+            this.emitErrorLog(`Send to Agent failed for "${message}"`, errMsg);
+            region.show({
+              tone: 'danger',
+              title: `Send to Agent failed for "${message}"`,
+              message: cleanDetail
+                ? `${cleanDetail}\n\n[Send to Agent failed]\n${errMsg}`
+                : `[Send to Agent failed]\n${errMsg}`,
+              durationMs: 0,
+            });
           }
-          detailEl.textContent = detail
-            ? `${detail}\n\n[Send to Agent failed]\n${errMsg}`
-            : `[Send to Agent failed]\n${errMsg}`;
-        }
+        },
       });
-
-      actionsRow.appendChild(sendAgentBtn);
-      content.appendChild(actionsRow);
     }
 
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'toast-close';
-    closeBtn.innerHTML = ICONS.close;
-    closeBtn.setAttribute('aria-label', 'Dismiss notification');
-    closeBtn.onclick = () => toast.remove();
-
-    toast.appendChild(icon);
-    toast.appendChild(content);
-    toast.appendChild(closeBtn);
-    container.appendChild(toast);
-
-    if (duration > 0) {
-      setTimeout(() => {
-        toast.classList.add('toast-fade-out');
-        setTimeout(() => toast.remove(), 240);
-      }, duration);
-    }
+    const item = region.show({
+      tone,
+      title: cleanDetail ? message : undefined,
+      message: cleanDetail || message,
+      actions: actions.length > 0 ? actions : undefined,
+      durationMs: duration,
+    });
 
     return () => {
-      toast.remove();
+      item.dismiss();
     };
   }
 
@@ -388,139 +373,17 @@ export class StudioNotifier {
   }
 }
 
-class FloatingTooltipController {
-  private readonly tipEl: HTMLElement;
-  private activeTarget: HTMLElement | null = null;
-
-  constructor() {
-    let existing = document.getElementById('floating-tip');
-    if (!existing) {
-      existing = document.createElement('div');
-      existing.id = 'floating-tip';
-      existing.setAttribute('role', 'tooltip');
-      existing.setAttribute('aria-hidden', 'true');
-      document.body.appendChild(existing);
-    }
-    this.tipEl = existing;
-    this.bindGlobalListeners();
-  }
-
-  private bindGlobalListeners(): void {
-    const hoverCapable = () =>
-      typeof window.matchMedia === 'function' && window.matchMedia('(hover: hover)').matches;
-
-    document.addEventListener(
-      'pointerenter',
-      (e) => {
-        if (!hoverCapable()) return;
-        const target = (e.target as HTMLElement | null)?.closest?.('[data-tip]') as HTMLElement | null;
-        if (target) {
-          this.show(target);
-        }
-      },
-      true
-    );
-
-    document.addEventListener(
-      'pointerleave',
-      (e) => {
-        const target = (e.target as HTMLElement | null)?.closest?.('[data-tip]') as HTMLElement | null;
-        if (target && target === this.activeTarget) {
-          this.hide();
-        }
-      },
-      true
-    );
-
-    document.addEventListener(
-      'pointerdown',
-      () => {
-        this.hide();
-      },
-      true
-    );
-
-    document.addEventListener(
-      'focusin',
-      (e) => {
-        const target = (e.target as HTMLElement | null)?.closest?.('[data-tip]') as HTMLElement | null;
-        if (target && target.matches(':focus-visible')) {
-          this.show(target);
-        }
-      },
-      true
-    );
-
-    document.addEventListener(
-      'focusout',
-      () => {
-        this.hide();
-      },
-      true
-    );
-
-    window.addEventListener('scroll', () => this.hide(), true);
-    window.addEventListener('resize', () => this.hide());
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') this.hide();
-    });
-  }
-
-  public show(target: HTMLElement): void {
-    const text = target.getAttribute('data-tip');
-    if (!text) {
-      this.hide();
-      return;
-    }
-    const kbd = target.getAttribute('data-kbd');
-    const axis = target.getAttribute('data-axis') || 'bottom';
-
-    this.activeTarget = target;
-    this.tipEl.innerHTML = kbd
-      ? `<span>${escapeHtmlStatic(text)}</span><kbd>${escapeHtmlStatic(kbd)}</kbd>`
-      : `<span>${escapeHtmlStatic(text)}</span>`;
-    this.tipEl.setAttribute('aria-hidden', 'false');
-    this.tipEl.classList.add('visible');
-
-    const rect = target.getBoundingClientRect();
-    const tipRect = this.tipEl.getBoundingClientRect();
-    const gap = 7;
-    const pad = 8;
-
-    let left = rect.left + rect.width / 2 - tipRect.width / 2;
-    let top =
-      axis === 'top'
-        ? rect.top - tipRect.height - gap
-        : rect.bottom + gap;
-
-    if (axis === 'top' && top < pad) {
-      top = rect.bottom + gap;
-    } else if (axis !== 'top' && top + tipRect.height > window.innerHeight - pad) {
-      top = rect.top - tipRect.height - gap;
-    }
-
-    left = Math.max(pad, Math.min(window.innerWidth - tipRect.width - pad, left));
-    top = Math.max(pad, Math.min(window.innerHeight - tipRect.height - pad, top));
-
-    this.tipEl.style.left = `${Math.round(left)}px`;
-    this.tipEl.style.top = `${Math.round(top)}px`;
-  }
-
-  public hide(): void {
-    this.activeTarget = null;
-    this.tipEl.classList.remove('visible');
-    this.tipEl.setAttribute('aria-hidden', 'true');
-  }
-}
-
 export class PlaytestStudioUI {
   private appRootEl: HTMLElement;
   private headerEl: HTMLElement;
-  private bindErrorHostEl!: HTMLElement;
   private annotationBarEl: HTMLElement;
   private viewportEl: HTMLElement;
   private bugBarEl: HTMLElement;
-  private readonly tooltipCtrl: FloatingTooltipController;
+  private readonly tooltips: KitTooltipsHandle;
+  private playtestPrimaryToolbar!: ResponsiveToolbarHandle;
+  private playtestAnnotationToolbar!: ResponsiveToolbarHandle;
+  private previewFolderPicker!: FilePickerDialogHandle;
+  private toolbarLayout: ToolbarLayout = 'wrap';
 
   public readonly annotator: BugAnnotator;
   public readonly runner: WasmRunner;
@@ -584,7 +447,7 @@ export class PlaytestStudioUI {
     this.annotationBarEl = containers.annotationBarEl;
     this.viewportEl = containers.viewportEl;
     this.bugBarEl = containers.bugBarEl;
-    this.tooltipCtrl = new FloatingTooltipController();
+    this.tooltips = initKitTooltips({ root: document, mountParent: document.body });
 
     // Shadow-DOM Lazy App AI auth dialog: starts closed, always dismissible back to non-AI mode
     this.authSetupController = new AuthSetupController({
@@ -623,6 +486,7 @@ export class PlaytestStudioUI {
     this.mountWorkspaceBindControl();
     this.renderAnnotationBar();
     this.renderViewport();
+    this.mountPreviewFolderPicker();
     this.renderAgentDock();
 
     const spritesToolbarEl = this.annotationBarEl.querySelector(
@@ -630,9 +494,11 @@ export class PlaytestStudioUI {
     ) as HTMLElement;
     this.spriteEditor = new SpriteEditorView(this.spriteEditorStageEl, {
       toolbarEl: spritesToolbarEl,
+      toolbarLayout: this.toolbarLayout,
       onStateChange: () => this.syncDockUI(),
       ensureAppAIAuth: (reason) => this.ensureAppAIAuth(reason),
     });
+    this.applyToolbarLayout(this.toolbarLayout);
 
     const baseCanvas = this.viewportEl.querySelector(
       '#annotation-base-canvas'
@@ -718,7 +584,7 @@ export class PlaytestStudioUI {
       fullscreenBtn.disabled = !canFullscreen;
       fullscreenBtn.innerHTML = isFs ? ICONS.exitFullscreen : ICONS.fullscreen;
       const tip = isFs ? 'Exit Fullscreen' : 'Fullscreen Playtest';
-      fullscreenBtn.setAttribute('data-tip', tip);
+      fullscreenBtn.setAttribute('data-kit-tooltip', tip);
       fullscreenBtn.setAttribute('aria-label', tip);
       fullscreenBtn.setAttribute('aria-pressed', String(isFs));
     }
@@ -835,7 +701,7 @@ export class PlaytestStudioUI {
         this.captureMode === 'clip'
           ? `Save ${this.dvrDurationSec}s DVR Clip (.mp4)`
           : 'Save Annotated Frame (.png)';
-      downloadBtn.setAttribute('data-tip', dlTip);
+      downloadBtn.setAttribute('data-kit-tooltip', dlTip);
       downloadBtn.setAttribute('aria-label', dlTip);
     }
 
@@ -864,7 +730,7 @@ export class PlaytestStudioUI {
           : this.captureMode === 'clip'
             ? `Attach ${this.dvrDurationSec}s DVR Clip to next chat message`
             : 'Attach Annotated Frame to next chat message';
-      attachBtn.setAttribute('data-tip', attachTip);
+      attachBtn.setAttribute('data-kit-tooltip', attachTip);
       attachBtn.setAttribute('aria-label', `${attachTip} (Shift+Cmd+Enter)`);
     }
 
@@ -878,7 +744,7 @@ export class PlaytestStudioUI {
           : this.captureMode === 'clip'
             ? `Send ${this.dvrDurationSec}s DVR Clip to chat`
             : 'Send Annotated Frame to chat';
-      sendBtn.setAttribute('data-tip', sendTip);
+      sendBtn.setAttribute('data-kit-tooltip', sendTip);
       sendBtn.setAttribute('aria-label', `${sendTip} (Cmd+Enter)`);
     }
   }
@@ -889,13 +755,15 @@ export class PlaytestStudioUI {
     forceReset = false
   ): void {
     const prevWS = getWorkspacePath().trim();
-    const nextWS = (info?.workspace || '').trim();
+    const rawWS = (info?.workspace || '').trim();
+    const nextWS = isScratchWorkspacePath(rawWS) ? '' : rawWS;
+    const safeInfo = nextWS ? info : null;
     const workspaceChanged = nextWS !== prevWS || (Boolean(nextWS) && !isWorkspaceBound());
 
     if (nextWS) {
       this.previewWorkspacePath = '';
       this.isDemoRunning = false;
-    } else if (isWorkspaceBound()) {
+    } else if (isWorkspaceBound() || isScratchWorkspacePath(rawWS)) {
       setWorkspaceBound(false);
       this.bindControl?.setState({ bound: false });
     }
@@ -930,16 +798,16 @@ export class PlaytestStudioUI {
       }
     }
 
-    this.activeGitMeta = info?.git ?? null;
+    this.activeGitMeta = safeInfo?.git ?? null;
     setWorkspaceGitMeta(this.activeGitMeta);
     this.workspaceSpriteProjects = Array.isArray(spriteProjects) ? [...spriteProjects] : [];
 
-    if (info && nextWS) {
+    if (safeInfo && nextWS) {
       this.discoveredPackages =
-        Array.isArray(info.packages) && info.packages.length > 0
-          ? [...info.packages]
-          : [info.pkg || '.'];
-      this.activePkg = (info.pkg || '.').trim() || '.';
+        Array.isArray(safeInfo.packages) && safeInfo.packages.length > 0
+          ? [...safeInfo.packages]
+          : [safeInfo.pkg || '.'];
+      this.activePkg = (safeInfo.pkg || '.').trim() || '.';
     } else {
       this.discoveredPackages = ['.'];
       this.activePkg = '.';
@@ -948,7 +816,7 @@ export class PlaytestStudioUI {
     if (nextWS !== prevWS) {
       setWorkspacePath(nextWS);
     }
-    if (nextWS) {
+    if (nextWS && !isScratchWorkspacePath(nextWS)) {
       setWorkspaceBound(true);
       const repoName =
         this.activeGitMeta?.repoName || nextWS.split('/').filter(Boolean).pop() || nextWS;
@@ -961,6 +829,7 @@ export class PlaytestStudioUI {
       });
     } else {
       setWorkspaceBound(false);
+      this.bindControl?.setState({ bound: false });
     }
 
     if (workspaceChanged || forceReset) {
@@ -998,13 +867,17 @@ export class PlaytestStudioUI {
     if (payload.theme) {
       setThemePreference(normalizeThemePreference(payload.theme));
     }
+    if (isToolbarLayout(payload.toolbarLayout)) {
+      this.applyToolbarLayout(payload.toolbarLayout);
+    }
+    const rawWS = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
+    const ws = isScratchWorkspacePath(rawWS) ? '' : rawWS;
     if (payload.twoTierSettings) {
       this.applyTwoTierSettingsSnapshot(
-        normalizeTwoTierSettingsResponse(payload.twoTierSettings, Boolean(payload.workspace?.trim()))
+        normalizeTwoTierSettingsResponse(payload.twoTierSettings, Boolean(ws))
       );
     }
 
-    const ws = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
     if (ws && this.bindControl?.isBinding()) {
       this.bindControl.notifyExternalBound({
         bound: true,
@@ -1053,16 +926,20 @@ export class PlaytestStudioUI {
     if (state.theme) {
       setThemePreference(normalizeThemePreference(state.theme));
     }
+    if (isToolbarLayout(state.toolbarLayout)) {
+      this.applyToolbarLayout(state.toolbarLayout);
+    }
+    const rawIncomingWS = typeof state.workspace === 'string' ? state.workspace.trim() : '';
+    const incomingWS = isScratchWorkspacePath(rawIncomingWS) ? '' : rawIncomingWS;
     if (state.twoTierSettings) {
       this.applyTwoTierSettingsSnapshot(
         normalizeTwoTierSettingsResponse(
           state.twoTierSettings,
-          isWorkspaceBound() || Boolean(state.workspace?.trim())
+          isWorkspaceBound() || Boolean(incomingWS)
         )
       );
     }
 
-    const incomingWS = typeof state.workspace === 'string' ? state.workspace.trim() : '';
     if (!isWorkspaceBound() && incomingWS) {
       this.applyWorkspaceBinding(
         {
@@ -1122,12 +999,22 @@ export class PlaytestStudioUI {
     if (eff.theme) {
       setThemePreference(normalizeThemePreference(eff.theme));
     }
+    if (isToolbarLayout(eff.toolbarLayout)) {
+      this.applyToolbarLayout(eff.toolbarLayout);
+    }
     const nextDefaultPkg = typeof eff.defaultPkg === 'string' ? eff.defaultPkg.trim() : '';
     if (nextDefaultPkg && nextDefaultPkg !== this.activePkg) {
       this.activePkg = nextDefaultPkg;
       this.updateHeaderInputsUI();
       this.renderCheckoutDrawer();
     }
+  }
+
+  private applyToolbarLayout(layout: ToolbarLayout): void {
+    this.toolbarLayout = layout;
+    this.playtestPrimaryToolbar?.setLayout(layout);
+    this.playtestAnnotationToolbar?.setLayout(layout);
+    this.spriteEditor?.setToolbarLayout(layout);
   }
 
   private applyMutedState(muted: boolean): void {
@@ -1137,7 +1024,7 @@ export class PlaytestStudioUI {
       muteBtn.innerHTML = muted ? ICONS.volumeOff : ICONS.volume;
       muteBtn.setAttribute('aria-pressed', String(muted));
       const tip = muted ? 'Unmute Game Audio' : 'Mute Game Audio';
-      muteBtn.setAttribute('data-tip', tip);
+      muteBtn.setAttribute('data-kit-tooltip', tip);
       muteBtn.setAttribute('aria-label', tip);
     }
   }
@@ -1161,8 +1048,10 @@ export class PlaytestStudioUI {
   public teardown(): void {
     this.cancelPendingBind();
     this.bindControl?.destroy();
-    this.bindErrorHostEl?.remove();
     this.authSetupDialog?.destroy();
+    this.previewFolderPicker?.destroy();
+    this.tooltips?.destroy();
+    StudioNotifier.teardown();
     this.isBuilding = false;
     this.isDockBusy = false;
     this.isDemoRunning = false;
@@ -1194,7 +1083,7 @@ export class PlaytestStudioUI {
   }
 
   private toggleCheckoutDrawer(): void {
-    this.tooltipCtrl.hide();
+    dismissKitTooltips(document);
     const ws = this.getEffectivePlaytestWorkspace();
     if (!ws) {
       return;
@@ -1302,22 +1191,19 @@ export class PlaytestStudioUI {
         reason: (res.reason || '').trim() || DEFAULT_BIND_REJECT_REASON,
       };
     }
-    if (res?.bound && typeof res.workspace === 'string' && res.workspace.trim()) {
+    if (
+      res?.bound &&
+      typeof res.workspace === 'string' &&
+      res.workspace.trim() &&
+      !isScratchWorkspacePath(res.workspace)
+    ) {
       return { status: 'bound', payload: res };
     }
     return { status: 'pending' };
   };
 
   private mountWorkspaceBindControl(): void {
-    const existingErrHost = document.getElementById('bind-error-banner-host');
-    if (existingErrHost) {
-      existingErrHost.remove();
-    }
-    this.bindErrorHostEl = document.createElement('div');
-    this.bindErrorHostEl.id = 'bind-error-banner-host';
-    this.bindErrorHostEl.className = 'bind-error-banner-host';
-    this.bindErrorHostEl.hidden = true;
-    this.headerEl.insertAdjacentElement('afterend', this.bindErrorHostEl);
+    this.headerEl.classList.add('kit-zone-header');
 
     const bindSlot = this.headerEl.querySelector('#zone1-bind-slot') as HTMLElement | null;
     this.bindControl = createWorkspaceBindControl<PlaytestAwaitBindPayload>({
@@ -1327,7 +1213,7 @@ export class PlaytestStudioUI {
       canSendMessage: this.hostCaps.canMessage,
       lockTarget: this.appRootEl,
       overlayParent: document.body,
-      errorContainer: this.bindErrorHostEl,
+      autoMountNoticeSlot: true,
       sendMessage: async (text) => {
         await sendPlaytestMessage(text);
         StudioNotifier.info('Waiting for Host AI to bind workspace...', 2600);
@@ -1337,7 +1223,7 @@ export class PlaytestStudioUI {
       maxWaitMs: 45_000,
       onBound: (payload) => {
         const incomingWS = typeof payload?.workspace === 'string' ? payload.workspace.trim() : '';
-        if (!incomingWS) {
+        if (!incomingWS || isScratchWorkspacePath(incomingWS)) {
           return;
         }
         if (isWorkspaceBound() && incomingWS === getWorkspacePath().trim()) {
@@ -1354,6 +1240,58 @@ export class PlaytestStudioUI {
       bindSlot.innerHTML = '';
       bindSlot.appendChild(this.bindControl.element);
     }
+  }
+
+  private mountPreviewFolderPicker(): void {
+    this.previewFolderPicker = createFilePickerDialog({
+      mode: 'open',
+      title: 'Preview Local Game Folder',
+      workspaceBound: false,
+      modalStack: getDefaultModalStack(),
+      mountParent: document.body,
+      listDirectory: async (dirPath) => {
+        const listing = await listDirectory({
+          dirPath: dirPath || undefined,
+          dirsOnly: true,
+        });
+        const cleanCurrent = (listing.currentDir || '').trim();
+        if (
+          cleanCurrent &&
+          !listing.entries.some((entry) => entry.path === cleanCurrent && entry.kind === 'file')
+        ) {
+          const baseName =
+            cleanCurrent.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || cleanCurrent;
+          const selectCurrentEntry: FilePickerEntry = {
+            name: `Select this folder (${baseName})`,
+            path: cleanCurrent,
+            kind: 'file',
+          };
+          return {
+            ...listing,
+            entries: [selectCurrentEntry, ...listing.entries],
+          };
+        }
+        return listing;
+      },
+      onConfirm: async (targetPath) => {
+        const inputEl = this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder');
+        if (inputEl) {
+          inputEl.value = targetPath;
+        }
+        void this.handlePreviewLocalGame();
+      },
+    });
+  }
+
+  private async openPreviewFolderPicker(): Promise<void> {
+    dismissKitTooltips(document);
+    const inputEl = this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder');
+    const initialDir = (inputEl?.value || '').trim() || null;
+    await this.previewFolderPicker.open({
+      mode: 'open',
+      title: 'Preview Local Game Folder',
+      initialDir,
+    });
   }
 
   private cancelPendingBind(): void {
@@ -1408,7 +1346,7 @@ export class PlaytestStudioUI {
     if (this.authSetupDialog.isOpen()) {
       return;
     }
-    this.tooltipCtrl.hide();
+    dismissKitTooltips(document);
     const ws = isWorkspaceBound() ? getWorkspacePath().trim() : '';
     const workspaceLabel = ws
       ? this.activeGitMeta?.repoName || ws.split('/').filter(Boolean).pop() || ws
@@ -1468,6 +1406,9 @@ export class PlaytestStudioUI {
         this.applyTwoTierSettingsSnapshot(localSnap);
         return localSnap;
       },
+      onTestImageModel: async (modelId: string) => {
+        return await testImageModel(modelId);
+      },
       onOpenAuthSetup: () => {
         void this.openAppAIAuthFromSettings();
       },
@@ -1475,14 +1416,15 @@ export class PlaytestStudioUI {
   }
 
   private renderHeader(): void {
+    this.headerEl.classList.add('kit-zone-header');
     this.headerEl.innerHTML = `
       <div class="zone-top-left">
         <button
           type="button"
           id="btn-home-ready"
           class="brand-home-btn"
-          data-tip="Playtest Home"
-          data-axis="bottom"
+          data-kit-tooltip="Playtest Home"
+          data-kit-tooltip-placement="bottom"
           aria-label="Game Studio Home"
         >
           ${renderBrandLogoSvg(20, 'hdr')}
@@ -1495,8 +1437,8 @@ export class PlaytestStudioUI {
           id="playtest-project-label"
           class="project-pill hidden"
           aria-expanded="false"
-          data-tip="Packages and sprite projects"
-          data-axis="bottom"
+          data-kit-tooltip="Packages and sprite projects"
+          data-kit-tooltip-placement="bottom"
           aria-label="Inspect project packages and sprite projects"
         >
           ${ICONS.packageBox}
@@ -1526,9 +1468,9 @@ export class PlaytestStudioUI {
           type="button"
           id="btn-open-settings"
           class="icon-btn"
-          data-tip="Settings"
-          data-kbd="⌘,"
-          data-axis="bottom"
+          data-kit-tooltip="Settings"
+          data-kit-tooltip-kbd="⌘,"
+          data-kit-tooltip-placement="bottom"
           aria-label="Settings (Cmd+,)"
         >
           ${ICONS.settings}
@@ -1546,189 +1488,206 @@ export class PlaytestStudioUI {
           data-color="${s.hex}"
           style="background-color: ${s.hex};"
           aria-pressed="${String(idx === 0)}"
-          data-tip="${this.escapeAttr(s.name)}"
-          data-axis="bottom"
+          data-kit-tooltip="${this.escapeAttr(s.name)}"
+          data-kit-tooltip-placement="bottom"
           aria-label="Annotation color ${this.escapeAttr(s.name)}"
         ></button>
       `
     ).join('');
 
     this.annotationBarEl.innerHTML = `
-      <div id="zone2-playtest-controls" class="zone2-playtest-controls">
-        <div class="zone2-primary-row">
-          <div class="zone2-row-left">
-            <div id="playtest-playback-group" class="palette-group" role="toolbar" focusgroup="toolbar wrap" aria-label="Playback controls">
-              <button
-                type="button"
-                id="btn-build-run"
-                class="icon-btn icon-btn-primary"
-                data-tip="Play"
-                data-axis="bottom"
-                aria-label="Play"
-              >
-                ${ICONS.play}
-              </button>
-
-              <button
-                type="button"
-                id="btn-pause-toggle"
-                class="icon-btn icon-btn-warning"
-                disabled
-                aria-pressed="false"
-                data-tip="Pause"
-                data-kbd="F8"
-                data-axis="bottom"
-                aria-label="Pause (F8)"
-              >
-                ${ICONS.pause}
-              </button>
-
-              <button
-                type="button"
-                id="btn-mute-toggle"
-                class="icon-btn"
-                aria-pressed="false"
-                data-tip="Mute Audio"
-                data-axis="bottom"
-                aria-label="Mute Game Audio"
-              >
-                ${ICONS.volume}
-              </button>
-            </div>
-          </div>
-
-          <div class="zone2-row-right">
-            <div class="palette-group" role="toolbar" focusgroup="toolbar wrap" aria-label="Viewport tools">
-              <button
-                type="button"
-                id="btn-logs-toggle"
-                class="icon-btn icon-btn-badge"
-                aria-pressed="false"
-                data-tip="Console Logs"
-                data-axis="bottom"
-                aria-label="Toggle Console Logs"
-              >
-                ${ICONS.terminal}
-                <span id="logs-count-badge" class="badge-count hidden"></span>
-              </button>
-
-              <button
-                type="button"
-                id="btn-keypad-toggle"
-                class="icon-btn"
-                aria-pressed="false"
-                data-tip="Virtual Gamepad"
-                data-axis="bottom"
-                aria-label="Toggle Virtual Gamepad"
-              >
-                ${ICONS.gamepad}
-              </button>
-
-              <button
-                type="button"
-                id="btn-fullscreen-toggle"
-                class="icon-btn hidden"
-                aria-pressed="false"
-                data-tip="Fullscreen"
-                data-axis="bottom"
-                aria-label="Toggle Fullscreen"
-              >
-                ${ICONS.fullscreen}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div id="playtest-dvr-cluster" class="zone2-annotation-row hidden" role="toolbar" focusgroup="toolbar wrap" aria-label="Annotation tools">
-          <div class="zone2-row-left">
-            <div class="palette-group" role="group" aria-label="Drawing tools">
-              <button
-                type="button"
-                class="icon-btn ann-tool-btn"
-                data-tool="box"
-                aria-pressed="true"
-                data-tip="Box"
-                data-kbd="B"
-                data-axis="bottom"
-                aria-label="Box Tool (B)"
-              >${ICONS.box}</button>
-              <button
-                type="button"
-                class="icon-btn ann-tool-btn"
-                data-tool="arrow"
-                aria-pressed="false"
-                data-tip="Arrow"
-                data-kbd="A"
-                data-axis="bottom"
-                aria-label="Arrow Tool (A)"
-              >${ICONS.arrow}</button>
-              <button
-                type="button"
-                class="icon-btn ann-tool-btn"
-                data-tool="pen"
-                aria-pressed="false"
-                data-tip="Pen"
-                data-kbd="P"
-                data-axis="bottom"
-                aria-label="Pen Tool (P)"
-              >${ICONS.pen}</button>
-              <button
-                type="button"
-                class="icon-btn ann-tool-btn"
-                data-tool="text"
-                aria-pressed="false"
-                data-tip="Note"
-                data-kbd="T"
-                data-axis="bottom"
-                aria-label="Callout Note Tool (T)"
-              >${ICONS.text}</button>
-            </div>
-
-            <div class="qa-swatch-group" role="group" aria-label="Annotation colors">
-              ${swatchesHtml}
-            </div>
-          </div>
-
-          <div class="zone2-row-right">
-            <div class="palette-group" role="group" aria-label="Annotation history">
-              <button
-                type="button"
-                id="btn-ann-undo"
-                class="icon-btn"
-                disabled
-                data-tip="Undo"
-                data-kbd="⌘Z"
-                data-axis="bottom"
-                aria-label="Undo Annotation (Cmd+Z)"
-              >${ICONS.undo}</button>
-              <button
-                type="button"
-                id="btn-ann-redo"
-                class="icon-btn"
-                disabled
-                data-tip="Redo"
-                data-kbd="⇧⌘Z"
-                data-axis="bottom"
-                aria-label="Redo Annotation (Shift+Cmd+Z)"
-              >${ICONS.redo}</button>
-              <button
-                type="button"
-                id="btn-ann-clear"
-                class="icon-btn"
-                disabled
-                data-tip="Clear Annotations"
-                data-axis="bottom"
-                aria-label="Clear Annotations"
-              >${ICONS.clear}</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div id="zone2-sprites-bar" class="zone2-sprites-bar hidden" role="toolbar" aria-label="Sprite Studio controls">
+      <div id="zone2-playtest-controls" class="zone2-playtest-controls"></div>
+      <div id="zone2-sprites-bar" class="zone2-sprites-bar hidden">
         <div id="zone2-sprites-toolbar" class="zone2-sprites-toolbar"></div>
       </div>
     `;
+
+    const playtestWrap = this.annotationBarEl.querySelector(
+      '#zone2-playtest-controls'
+    ) as HTMLElement;
+
+    this.playtestPrimaryToolbar = createResponsiveToolbar({
+      layout: this.toolbarLayout,
+      ariaLabel: 'Playtest controls',
+      className: 'zone2-primary-row',
+    });
+    this.playtestPrimaryToolbar.element.innerHTML = `
+      <div class="zone2-row-left">
+        <div id="playtest-playback-group" class="palette-group" role="group" aria-label="Playback controls">
+          <button
+            type="button"
+            id="btn-build-run"
+            class="icon-btn icon-btn-primary"
+            data-kit-tooltip="Play"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Play"
+          >
+            ${ICONS.play}
+          </button>
+
+          <button
+            type="button"
+            id="btn-pause-toggle"
+            class="icon-btn icon-btn-warning"
+            disabled
+            aria-pressed="false"
+            data-kit-tooltip="Pause"
+            data-kit-tooltip-kbd="F8"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Pause (F8)"
+          >
+            ${ICONS.pause}
+          </button>
+
+          <button
+            type="button"
+            id="btn-mute-toggle"
+            class="icon-btn"
+            aria-pressed="false"
+            data-kit-tooltip="Mute Audio"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Mute Game Audio"
+          >
+            ${ICONS.volume}
+          </button>
+        </div>
+      </div>
+
+      <div class="zone2-row-right">
+        <div class="palette-group" role="group" aria-label="Viewport tools">
+          <button
+            type="button"
+            id="btn-logs-toggle"
+            class="icon-btn icon-btn-badge"
+            aria-pressed="false"
+            data-kit-tooltip="Console Logs"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Toggle Console Logs"
+          >
+            ${ICONS.terminal}
+            <span id="logs-count-badge" class="badge-count hidden"></span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-keypad-toggle"
+            class="icon-btn"
+            aria-pressed="false"
+            data-kit-tooltip="Virtual Gamepad"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Toggle Virtual Gamepad"
+          >
+            ${ICONS.gamepad}
+          </button>
+
+          <button
+            type="button"
+            id="btn-fullscreen-toggle"
+            class="icon-btn hidden"
+            aria-pressed="false"
+            data-kit-tooltip="Fullscreen"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Toggle Fullscreen"
+          >
+            ${ICONS.fullscreen}
+          </button>
+        </div>
+      </div>
+    `;
+
+    this.playtestAnnotationToolbar = createResponsiveToolbar({
+      layout: this.toolbarLayout,
+      ariaLabel: 'Annotation tools',
+      className: 'zone2-annotation-row hidden',
+    });
+    this.playtestAnnotationToolbar.element.id = 'playtest-dvr-cluster';
+    this.playtestAnnotationToolbar.element.innerHTML = `
+      <div class="zone2-row-left">
+        <div class="palette-group" role="group" aria-label="Drawing tools">
+          <button
+            type="button"
+            class="icon-btn ann-tool-btn"
+            data-tool="box"
+            aria-pressed="true"
+            data-kit-tooltip="Box"
+            data-kit-tooltip-kbd="B"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Box Tool (B)"
+          >${ICONS.box}</button>
+          <button
+            type="button"
+            class="icon-btn ann-tool-btn"
+            data-tool="arrow"
+            aria-pressed="false"
+            data-kit-tooltip="Arrow"
+            data-kit-tooltip-kbd="A"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Arrow Tool (A)"
+          >${ICONS.arrow}</button>
+          <button
+            type="button"
+            class="icon-btn ann-tool-btn"
+            data-tool="pen"
+            aria-pressed="false"
+            data-kit-tooltip="Pen"
+            data-kit-tooltip-kbd="P"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Pen Tool (P)"
+          >${ICONS.pen}</button>
+          <button
+            type="button"
+            class="icon-btn ann-tool-btn"
+            data-tool="text"
+            aria-pressed="false"
+            data-kit-tooltip="Note"
+            data-kit-tooltip-kbd="T"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Callout Note Tool (T)"
+          >${ICONS.text}</button>
+        </div>
+
+        <div class="qa-swatch-group" role="group" aria-label="Annotation colors">
+          ${swatchesHtml}
+        </div>
+      </div>
+
+      <div class="zone2-row-right">
+        <div class="palette-group" role="group" aria-label="Annotation history">
+          <button
+            type="button"
+            id="btn-ann-undo"
+            class="icon-btn"
+            disabled
+            data-kit-tooltip="Undo"
+            data-kit-tooltip-kbd="⌘Z"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Undo Annotation (Cmd+Z)"
+          >${ICONS.undo}</button>
+          <button
+            type="button"
+            id="btn-ann-redo"
+            class="icon-btn"
+            disabled
+            data-kit-tooltip="Redo"
+            data-kit-tooltip-kbd="⇧⌘Z"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Redo Annotation (Shift+Cmd+Z)"
+          >${ICONS.redo}</button>
+          <button
+            type="button"
+            id="btn-ann-clear"
+            class="icon-btn"
+            disabled
+            data-kit-tooltip="Clear Annotations"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Clear Annotations"
+          >${ICONS.clear}</button>
+        </div>
+      </div>
+    `;
+
+    playtestWrap.appendChild(this.playtestPrimaryToolbar.element);
+    playtestWrap.appendChild(this.playtestAnnotationToolbar.element);
   }
 
   private syncContextualStripUI(): void {
@@ -1784,6 +1743,15 @@ export class PlaytestStudioUI {
                 aria-label="Local Go game folder path"
                 spellcheck="false"
               />
+              <button
+                type="button"
+                id="btn-browse-preview-folder"
+                class="btn btn-outline btn-sm"
+                data-kit-tooltip="Browse folders under $HOME"
+                data-kit-tooltip-placement="bottom"
+              >
+                ${ICONS.folder}<span>Browse…</span>
+              </button>
               <button type="button" id="btn-preview-local-game" class="btn btn-primary btn-sm">
                 ${ICONS.play}<span>Preview Game</span>
               </button>
@@ -1904,9 +1872,9 @@ export class PlaytestStudioUI {
               id="btn-dvr-prev"
               class="icon-btn"
               disabled
-              data-tip="Previous Frame"
-              data-kbd="←"
-              data-axis="top"
+              data-kit-tooltip="Previous Frame"
+              data-kit-tooltip-kbd="←"
+              data-kit-tooltip-placement="top"
               aria-label="Step Back 1 Frame (Left Arrow)"
             >${ICONS.stepBack}</button>
             <input
@@ -1925,16 +1893,16 @@ export class PlaytestStudioUI {
               id="btn-dvr-next"
               class="icon-btn"
               disabled
-              data-tip="Next Frame"
-              data-kbd="→"
-              data-axis="top"
+              data-kit-tooltip="Next Frame"
+              data-kit-tooltip-kbd="→"
+              data-kit-tooltip-placement="top"
               aria-label="Step Forward 1 Frame (Right Arrow)"
             >${ICONS.stepFwd}</button>
             <span
               id="dvr-frame-badge"
               class="dvr-frame-badge"
-              data-tip="Live (0.0s)"
-              data-axis="top"
+              data-kit-tooltip="Live (0.0s)"
+              data-kit-tooltip-placement="top"
             >0.0s</span>
           </div>
 
@@ -1952,9 +1920,9 @@ export class PlaytestStudioUI {
               type="button"
               id="btn-dvr-resume"
               class="btn btn-xs btn-tonal"
-              data-tip="Resume live play"
-              data-kbd="F8"
-              data-axis="top"
+              data-kit-tooltip="Resume live play"
+              data-kit-tooltip-kbd="F8"
+              data-kit-tooltip-placement="top"
             >
               ${ICONS.play}<span>Resume</span>
             </button>
@@ -2011,8 +1979,8 @@ export class PlaytestStudioUI {
             id="chip-sprite-context"
             class="m3-chip hidden"
             aria-pressed="true"
-            data-tip="Include active Sprite Studio character and files"
-            data-axis="top"
+            data-kit-tooltip="Include active Sprite Studio character and files"
+            data-kit-tooltip-placement="top"
           >
             ${ICONS.sprites}<span id="chip-sprite-label">Sprite Studio</span>
           </button>
@@ -2031,8 +1999,8 @@ export class PlaytestStudioUI {
             id="chip-frame"
             class="m3-chip"
             aria-pressed="true"
-            data-tip="Include annotated PNG frame"
-            data-axis="top"
+            data-kit-tooltip="Include annotated PNG frame"
+            data-kit-tooltip-placement="top"
           >
             ${ICONS.frameCap}<span>Frame</span>
           </button>
@@ -2043,8 +2011,8 @@ export class PlaytestStudioUI {
               id="chip-clip"
               class="m3-chip"
               aria-pressed="false"
-              data-tip="Include H.264 DVR clip"
-              data-axis="top"
+              data-kit-tooltip="Include H.264 DVR clip"
+              data-kit-tooltip-placement="top"
             >
               ${ICONS.dvrClip}<span>Clip</span>
             </button>
@@ -2065,8 +2033,8 @@ export class PlaytestStudioUI {
             id="chip-logs"
             class="m3-chip"
             aria-pressed="true"
-            data-tip="Include console logs"
-            data-axis="top"
+            data-kit-tooltip="Include console logs"
+            data-kit-tooltip-placement="top"
           >
             ${ICONS.terminal}<span id="chip-logs-label">Logs</span>
           </button>
@@ -2076,8 +2044,8 @@ export class PlaytestStudioUI {
           type="button"
           id="btn-dock-download"
           class="icon-btn hidden"
-          data-tip="Save Annotated Frame (.png)"
-          data-axis="top"
+          data-kit-tooltip="Save Annotated Frame (.png)"
+          data-kit-tooltip-placement="top"
           aria-label="Save local copy"
         >
           ${ICONS.download}
@@ -2099,9 +2067,9 @@ export class PlaytestStudioUI {
             type="button"
             id="btn-dock-attach"
             class="btn btn-sm btn-tonal"
-            data-tip="Attach to next chat message"
-            data-kbd="⇧⌘↵"
-            data-axis="top"
+            data-kit-tooltip="Attach to next chat message"
+            data-kit-tooltip-kbd="⇧⌘↵"
+            data-kit-tooltip-placement="top"
             aria-label="Attach to next chat message (Shift+Cmd+Enter)"
           >
             ${ICONS.attach}<span class="dock-btn-label">Attach</span>
@@ -2111,9 +2079,9 @@ export class PlaytestStudioUI {
             type="button"
             id="btn-dock-send"
             class="btn btn-sm btn-primary"
-            data-tip="Send to chat now"
-            data-kbd="⌘↵"
-            data-axis="top"
+            data-kit-tooltip="Send to chat now"
+            data-kit-tooltip-kbd="⌘↵"
+            data-kit-tooltip-placement="top"
             aria-label="Send to chat now (Cmd+Enter)"
           >
             ${ICONS.sendUp}<span class="dock-btn-label">Send</span>
@@ -2162,7 +2130,10 @@ export class PlaytestStudioUI {
       void this.handleSendBuildErrorToChat();
     });
 
-    // Read-Only Preview local folder + Try Demo buttons (Zone 3 Ready Card)
+    // Read-Only Preview local folder + Browse + Try Demo buttons (Zone 3 Ready Card)
+    this.viewportEl.querySelector('#btn-browse-preview-folder')?.addEventListener('click', () => {
+      void this.openPreviewFolderPicker();
+    });
     this.viewportEl.querySelector('#btn-preview-local-game')?.addEventListener('click', () => {
       void this.handlePreviewLocalGame();
     });
@@ -2703,7 +2674,7 @@ export class PlaytestStudioUI {
         onProgress: ({ progress, total }) => {
           if (typeof total === 'number' && total > 0 && progress > 0 && progress < total) {
             const pct = Math.min(99, Math.round((progress / total) * 100));
-            headerBtn?.setAttribute('data-tip', `Building (${pct}%)`);
+            headerBtn?.setAttribute('data-kit-tooltip', `Building (${pct}%)`);
             this.updateBuildingProgress(this.activePkg || '.', pct, `${pct}%`);
           }
         },
@@ -2761,7 +2732,7 @@ export class PlaytestStudioUI {
       if (pauseBtn) {
         pauseBtn.innerHTML = ICONS.play;
         pauseBtn.setAttribute('aria-pressed', 'true');
-        pauseBtn.setAttribute('data-tip', 'Resume Play');
+        pauseBtn.setAttribute('data-kit-tooltip', 'Resume Play');
         pauseBtn.setAttribute('aria-label', 'Resume Play (F8)');
       }
 
@@ -2777,7 +2748,7 @@ export class PlaytestStudioUI {
       if (pauseBtn) {
         pauseBtn.innerHTML = ICONS.pause;
         pauseBtn.setAttribute('aria-pressed', 'false');
-        pauseBtn.setAttribute('data-tip', 'Pause');
+        pauseBtn.setAttribute('data-kit-tooltip', 'Pause');
         pauseBtn.setAttribute('aria-label', 'Pause and Scrub Replay (F8)');
       }
 
@@ -2877,7 +2848,7 @@ export class PlaytestStudioUI {
       }
       if (badge) {
         badge.textContent = '0.0s';
-        badge.setAttribute('data-tip', 'Live (0.0s)');
+        badge.setAttribute('data-kit-tooltip', 'Live (0.0s)');
       }
       if (prevBtn) prevBtn.disabled = true;
       if (nextBtn) nextBtn.disabled = true;
@@ -2903,7 +2874,7 @@ export class PlaytestStudioUI {
           ? `Live (0.0s) · Frame ${clampedIdx + 1}/${total}`
           : `${relSec.toFixed(2)}s · Frame ${clampedIdx + 1}/${total}`;
       badge.textContent = shortLabel;
-      badge.setAttribute('data-tip', fullTooltip);
+      badge.setAttribute('data-kit-tooltip', fullTooltip);
     }
   }
 
@@ -2971,7 +2942,7 @@ export class PlaytestStudioUI {
 
   public setStudioMode(mode: 'playtest' | 'sprites'): void {
     this.studioMode = mode;
-    this.tooltipCtrl.hide();
+    dismissKitTooltips(document);
 
     this.headerEl.querySelectorAll<HTMLButtonElement>('[data-studio-mode]').forEach((btn) => {
       const selected = btn.dataset.studioMode === mode;
@@ -3069,7 +3040,7 @@ export class PlaytestStudioUI {
       pauseBtn.disabled = true;
       pauseBtn.innerHTML = ICONS.pause;
       pauseBtn.setAttribute('aria-pressed', 'false');
-      pauseBtn.setAttribute('data-tip', 'Pause');
+      pauseBtn.setAttribute('data-kit-tooltip', 'Pause');
       pauseBtn.setAttribute('aria-label', 'Pause and Scrub Replay (F8)');
     }
 
@@ -3608,15 +3579,15 @@ export class PlaytestStudioUI {
       headerBtn.disabled = loading;
       if (loading) {
         headerBtn.innerHTML = ICONS.spinner;
-        headerBtn.setAttribute('data-tip', 'Building...');
+        headerBtn.setAttribute('data-kit-tooltip', 'Building...');
         headerBtn.setAttribute('aria-label', 'Building');
       } else if (this.runner.isRunning()) {
         headerBtn.innerHTML = ICONS.rebuild;
-        headerBtn.setAttribute('data-tip', 'Rebuild');
+        headerBtn.setAttribute('data-kit-tooltip', 'Rebuild');
         headerBtn.setAttribute('aria-label', 'Rebuild');
       } else {
         headerBtn.innerHTML = ICONS.play;
-        headerBtn.setAttribute('data-tip', 'Play');
+        headerBtn.setAttribute('data-kit-tooltip', 'Play');
         headerBtn.setAttribute('aria-label', 'Play');
       }
     }
@@ -3654,7 +3625,7 @@ export class PlaytestStudioUI {
     if (projectPillEl) {
       projectPillEl.classList.toggle('hidden', !showPkgPill);
       const tip = ws ? `${ws} (${this.activePkg || '.'})` : 'Packages and sprite projects';
-      projectPillEl.setAttribute('data-tip', tip);
+      projectPillEl.setAttribute('data-kit-tooltip', tip);
       projectPillEl.setAttribute('aria-label', `Inspect project packages: ${tip}`);
     }
 

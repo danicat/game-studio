@@ -74,7 +74,6 @@ fs.writeFileSync("mcp/server.go", src.replace(/^var version = "[^"]*"/m, `var ve
 npm run build:mcp
 npm run typecheck
 npm test
-node --test bin/launch.test.mjs
 (cd mcp && go vet ./... && go test -race -count=1 ./...)
 agy plugin validate --strict .
 

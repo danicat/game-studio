@@ -18,8 +18,10 @@ import {
   DEFAULT_BIND_REJECT_REASON,
   formatConnectMessage,
   formatUnboundEnvelope,
+  isScratchWorkspacePath,
 } from '@danicat/mcp-app-kit-ui/bind';
 import type { AuthStatusSnapshot } from '@danicat/mcp-app-kit-ui/auth-setup';
+import type { FilePickerDirectoryListing } from '@danicat/mcp-app-kit-ui/file-picker';
 import {
   fetchLoopback,
   LoopbackFetchError,
@@ -29,6 +31,10 @@ import {
   type SettingsScope,
   type TwoTierSettingsSnapshot,
 } from '@danicat/mcp-app-kit-ui/settings';
+import {
+  isToolbarLayout,
+  type ToolbarLayout,
+} from '@danicat/mcp-app-kit-ui/toolbar';
 import {
   attachPlaytestContext,
   callPlaytestTool,
@@ -114,6 +120,8 @@ export interface OpenPlaytestPayload {
   muted?: boolean;
   dvrDurationSec?: number;
   theme?: StudioThemePreference;
+  toolbarLayout?: ToolbarLayout;
+  imageModel?: string;
   runnerOrigin?: string;
   twoTierSettings?: RawTwoTierSettingsPayload;
 }
@@ -213,10 +221,18 @@ export function getWorkspacePath(): string {
 }
 
 export function isWorkspaceBound(): boolean {
-  return activeWorkspaceBound && Boolean(activeWorkspacePath.trim());
+  return (
+    activeWorkspaceBound &&
+    Boolean(activeWorkspacePath.trim()) &&
+    !isScratchWorkspacePath(activeWorkspacePath)
+  );
 }
 
 export function setWorkspaceBound(bound: boolean): void {
+  if (bound && isScratchWorkspacePath(activeWorkspacePath)) {
+    activeWorkspaceBound = false;
+    return;
+  }
   activeWorkspaceBound = Boolean(bound);
 }
 
@@ -230,6 +246,15 @@ export function setWorkspaceGitMeta(meta: GitWorkspaceMeta | null | undefined): 
 
 export function setWorkspacePath(workspacePath: string): void {
   const trimmed = workspacePath.trim();
+  if (isScratchWorkspacePath(trimmed)) {
+    activeWorkspacePath = '';
+    activeWorkspaceBound = false;
+    activeWorkspaceGitMeta = null;
+    for (const cb of workspaceChangeListeners) {
+      cb('');
+    }
+    return;
+  }
   activeWorkspacePath = trimmed;
   if (!trimmed) {
     activeWorkspaceBound = false;
@@ -318,11 +343,33 @@ export async function awaitWorkspaceBind(
   );
 }
 
+export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-3';
+
+export const GAME_STUDIO_IMAGE_MODEL_PRESETS = [
+  {
+    id: 'gemini-nano-banana-3',
+    label: 'Nano Banana 3',
+    description: 'Default high-fidelity 2D HD & pixel-art sprite sheet model',
+  },
+  {
+    id: 'gemini-nano-banana-2.1',
+    label: 'Nano Banana 2.1',
+    description: 'Faster Nano Banana image generation preset',
+  },
+  {
+    id: 'gemini-3.1-flash-lite-image',
+    label: 'Gemini 3.1 Flash Lite Image',
+    description: 'Lightweight fast image preview model',
+  },
+] as const;
+
 export interface GameStudioPreferences extends Record<string, unknown> {
   defaultPkg: string;
   dvrDurationSec: number;
   muted: boolean;
   theme: StudioThemePreference;
+  toolbarLayout: ToolbarLayout;
+  imageModel: string;
 }
 
 export const DEFAULT_GAME_STUDIO_PREFERENCES: GameStudioPreferences = {
@@ -330,7 +377,32 @@ export const DEFAULT_GAME_STUDIO_PREFERENCES: GameStudioPreferences = {
   dvrDurationSec: 30,
   muted: false,
   theme: 'host',
+  toolbarLayout: 'wrap',
+  imageModel: DEFAULT_IMAGE_MODEL,
 };
+
+function sanitizePreferencesTier(
+  tier: Partial<GameStudioPreferences> | null | undefined
+): Partial<GameStudioPreferences> {
+  if (!tier || typeof tier !== 'object') {
+    return {};
+  }
+  const out: Partial<GameStudioPreferences> = { ...tier };
+  if (out.toolbarLayout !== undefined && !isToolbarLayout(out.toolbarLayout)) {
+    delete out.toolbarLayout;
+  }
+  if (typeof out.imageModel === 'string') {
+    const trimmed = out.imageModel.trim();
+    if (trimmed) {
+      out.imageModel = trimmed;
+    } else {
+      delete out.imageModel;
+    }
+  } else if (out.imageModel !== undefined) {
+    delete out.imageModel;
+  }
+  return out;
+}
 
 export interface RawTwoTierSettingsPayload {
   global?: Partial<GameStudioPreferences> | null;
@@ -347,20 +419,22 @@ export function normalizeTwoTierSettingsResponse(
   raw: RawTwoTierSettingsPayload | null | undefined,
   fallbackBound: boolean
 ): TwoTierSettingsSnapshot<GameStudioPreferences> {
-  const workspaceBound =
+  const workspacePath = raw?.workspacePath ?? raw?.workspace_path;
+  const rawBound =
     typeof raw?.workspaceBound === 'boolean'
       ? raw.workspaceBound
       : typeof raw?.workspace_bound === 'boolean'
         ? raw.workspace_bound
         : fallbackBound;
+  const workspaceBound = rawBound && !isScratchWorkspacePath(workspacePath);
   return resolveEffectiveSettings<GameStudioPreferences>(
     DEFAULT_GAME_STUDIO_PREFERENCES,
-    raw?.global ?? {},
-    raw?.workspace ?? {},
+    sanitizePreferencesTier(raw?.global),
+    sanitizePreferencesTier(raw?.workspace),
     {
       workspaceBound,
       globalPath: raw?.globalPath ?? raw?.global_path,
-      workspacePath: raw?.workspacePath ?? raw?.workspace_path,
+      workspacePath,
     }
   );
 }
@@ -472,6 +546,52 @@ export async function appRefreshAuth(
     args.expected_backend = expectedBackend;
   }
   return await callPlaytestTool<AppSettingsOutput>('app_refresh_auth', args);
+}
+
+export interface ListDirectoryParams {
+  dirPath?: string;
+  workspace?: string;
+  dirsOnly?: boolean;
+}
+
+export async function listDirectory(
+  params: ListDirectoryParams = {}
+): Promise<FilePickerDirectoryListing> {
+  const args: Record<string, unknown> = {};
+  if (params.dirPath && params.dirPath.trim()) {
+    args.dirPath = params.dirPath.trim();
+  }
+  const ws = (params.workspace ?? '').trim();
+  if (ws && !isScratchWorkspacePath(ws)) {
+    args.workspace = ws;
+  }
+  if (params.dirsOnly) {
+    args.dirsOnly = true;
+  }
+  const res = await callPlaytestTool<FilePickerDirectoryListing>('playtest_list_directory', args);
+  return {
+    currentDir: typeof res?.currentDir === 'string' ? res.currentDir : '',
+    parentDir: typeof res?.parentDir === 'string' ? res.parentDir : null,
+    rootLabel: typeof res?.rootLabel === 'string' ? res.rootLabel : undefined,
+    entries: Array.isArray(res?.entries) ? res.entries : [],
+  };
+}
+
+export interface TestImageModelResponse {
+  model?: string;
+  verified: boolean;
+  detail?: string;
+  latency_ms?: number;
+}
+
+export async function testImageModel(modelId: string): Promise<TestImageModelResponse> {
+  const cleanId = modelId.trim();
+  if (!cleanId) {
+    throw new Error('Model ID is required.');
+  }
+  return await callPlaytestTool<TestImageModelResponse>('playtest_test_model', {
+    modelId: cleanId,
+  });
 }
 
 export async function clearAttachedChatContext(): Promise<void> {

@@ -34,6 +34,8 @@ const (
 	MinDvrDurationSec     = 5
 	MaxDvrDurationSec     = 120
 	DefaultTheme          = "host"
+	DefaultToolbarLayout  = "wrap"
+	DefaultImageModel     = "gemini-nano-banana-3"
 )
 
 // ClampDvrDurationSec normalizes a DVR buffer duration in seconds into [MinDvrDurationSec, MaxDvrDurationSec], defaulting non-positive values to DefaultDvrDurationSec.
@@ -59,6 +61,16 @@ func NormalizeTheme(theme string) string {
 		return "dark"
 	default:
 		return DefaultTheme
+	}
+}
+
+// NormalizeToolbarLayout normalizes the toolbar layout preference into "wrap" or "scroll".
+func NormalizeToolbarLayout(layout string) string {
+	switch strings.ToLower(strings.TrimSpace(layout)) {
+	case "scroll":
+		return "scroll"
+	default:
+		return DefaultToolbarLayout
 	}
 }
 

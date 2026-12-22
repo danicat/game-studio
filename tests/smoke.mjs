@@ -17,6 +17,7 @@ import { runSmokeChecks } from '@danicat/mcp-app-kit-ui/smoke';
 const htmlPath = 'mcp/playtest/assets/app.html';
 const requireBrowser = process.env.REQUIRE_BROWSER === '1';
 const screenshotsDir = process.env.SMOKE_SCREENSHOTS_DIR || undefined;
+const videoDir = process.env.VIDEO_DIR || undefined;
 
 const report = await runSmokeChecks(htmlPath, {
   requireKitTokens: true,
@@ -25,6 +26,7 @@ const report = await runSmokeChecks(htmlPath, {
   requireThemeRules: true,
   requireBrowser,
   screenshotsDir,
+  videoDir,
   screenshotPrefix: 'game-studio',
   interactions: [
     {
@@ -42,11 +44,40 @@ const report = await runSmokeChecks(htmlPath, {
       expectText: 'Read-Only Preview',
     },
     {
+      name: 'open-preview-file-picker',
+      click: '#btn-browse-preview-folder',
+      expectVisible: 'dialog.kit-file-picker-dialog[open]',
+      expectText: 'Preview Local Game Folder',
+    },
+    {
+      name: 'close-preview-file-picker',
+      click: '[data-kit-file-picker-cancel]',
+      expectHidden: 'dialog.kit-file-picker-dialog[open]',
+    },
+    {
       name: 'open-settings-dialog',
       click: '#btn-open-settings',
       expectVisible: 'dialog.kit-settings-dialog[open]',
       expectHidden: '#tab-settings-compiler',
       expectText: 'Game Studio Settings',
+    },
+    {
+      name: 'verify-model-picker',
+      click: '[data-kit-model-picker] [data-model-id="gemini-nano-banana-2.1"]',
+      expectVisible: '[data-kit-model-picker]',
+      expectText: 'App AI Image Model',
+    },
+    {
+      name: 'verify-toolbar-layout-scroll',
+      click: '[data-kit-toolbar-setting] [data-layout-option="scroll"]',
+      expectVisible: '[data-kit-toolbar-setting]',
+      expectText: 'Tool bar layout',
+    },
+    {
+      name: 'verify-toolbar-layout-wrap',
+      click: '[data-kit-toolbar-setting] [data-layout-option="wrap"]',
+      expectVisible: '[data-kit-toolbar-setting]',
+      expectText: 'Wrap',
     },
     {
       name: 'open-lazy-app-ai',
@@ -58,6 +89,11 @@ const report = await runSmokeChecks(htmlPath, {
   captureStates: [
     {
       name: 'playtest-preview',
+      themes: ['light', 'dark'],
+    },
+    {
+      name: 'preview-file-picker',
+      click: '#btn-browse-preview-folder',
       themes: ['light', 'dark'],
     },
     {
@@ -91,6 +127,7 @@ console.log(
         reason: report.browser.reason,
         details: report.browser.details,
         screenshots: report.browser.screenshots,
+        videos: report.browser.videos,
       },
     },
     null,

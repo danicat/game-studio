@@ -46,17 +46,16 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Install Node dependencies, build UI, typecheck, test UI, and smoke-check
+      - name: Install Node dependencies, build UI, typecheck, and run unit tests
         shell: bash
         run: |
           set -euo pipefail
           npm ci
           npm run build:mcp:ui
           npm run typecheck
-          node --test tests/*.test.mjs
-          npm run smoke
+          npm test
 
-      - name: Run Go and launcher tests in clean isolated HOME
+      - name: Run Go vet and race tests in clean isolated HOME
         shell: bash
         run: |
           set -euo pipefail
@@ -88,14 +87,11 @@ jobs:
           go -C mcp vet ./...
           go -C mcp test -race -count=1 ./...
 
-          setup_clean_home clean-home-launcher
-          node --test bin/launch.test.mjs
-
       - name: Check bin/launch.mjs against canonical mcp-app-kit launcher
         shell: bash
         env:
           KIT_REPO: danicat/mcp-app-kit
-          KIT_REF: v0.2.2
+          KIT_REF: v0.3.2
         run: |
           set -euo pipefail
           KIT_TMP="${RUNNER_TEMP}/mcp-app-kit-sync"

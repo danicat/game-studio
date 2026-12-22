@@ -60,6 +60,7 @@ track t bell: C5:0.2s
 }
 
 func TestMultiCueBatchExport(t *testing.T) {
+	t.Setenv("AGY_GAME_STUDIO_ALLOWED_ROOTS", "")
 	outDir := filepath.Join(t.TempDir(), "sfx_bank")
 	dsl := `
 sfx "coin" {

@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/danicat/game-studio/mcp/pathjail"
+	"github.com/danicat/mcp-app-kit/auth/gemini"
 	_ "golang.org/x/image/webp"
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/interactions"
@@ -52,19 +53,14 @@ var imageModelMap = map[string]string{
 	"gemini-nano-banana-3": modelNanoBanana3,
 }
 
-var retiredImageModels = map[string]bool{
-	"nano-banana":                 true,
-	"nano-banana-2":               true,
-	"nano-banana-2.1":             true,
-	"nano-banana-2-1":             true,
-	"nano-banana-2-lite":          true,
-	"nano-banana-lite":            true,
-	"nano-banana-pro":             true,
-	"gemini-2.5-flash-image":      true,
-	"gemini-nano-banana-2.1":      true,
-	"gemini-3.1-flash-image":      true,
-	"gemini-3.1-flash-lite-image": true,
-	"gemini-3-pro-image":          true,
+var retiredImageAliases = map[string]bool{
+	"nano-banana":        true,
+	"nano-banana-2":      true,
+	"nano-banana-2.1":    true,
+	"nano-banana-2-1":    true,
+	"nano-banana-2-lite": true,
+	"nano-banana-lite":   true,
+	"nano-banana-pro":    true,
 }
 
 var validAspectRatios = map[string]bool{
@@ -140,14 +136,25 @@ func resolveImageModel(modelArg string) (string, error) {
 	if strings.HasPrefix(normalized, "imagen-") {
 		return "", fmt.Errorf("retired Imagen model %q shut down on August 17, 2026; migrate to 'nano-banana-3' (gemini-nano-banana-3)", normalized)
 	}
-	if retiredImageModels[normalized] || strings.HasSuffix(normalized, "-preview") {
-		return "", fmt.Errorf("previous or retired model %q is no longer supported; migrate to 'nano-banana-3' (gemini-nano-banana-3)", normalized)
+	if retiredImageAliases[normalized] {
+		return "", fmt.Errorf("retired model alias %q is no longer supported; use 'nano-banana-3' (gemini-nano-banana-3) or pass a canonical Gemini model ID directly", normalized)
 	}
-	canonical, ok := imageModelMap[normalized]
-	if !ok {
-		return "", fmt.Errorf("unsupported model %q (supported: nano-banana-3 / gemini-nano-banana-3)", normalized)
+	if canonical, ok := imageModelMap[normalized]; ok {
+		return canonical, nil
 	}
-	return canonical, nil
+	validID, err := gemini.ValidateModelID(normalized)
+	if err != nil {
+		return "", fmt.Errorf("invalid image model ID %q: %w", modelArg, err)
+	}
+	return validID, nil
+}
+
+func modelRequiresGlobalEndpoint(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return lower == modelNanoBanana3 ||
+		strings.HasSuffix(lower, "/"+modelNanoBanana3) ||
+		strings.Contains(lower, "nano-banana") ||
+		strings.HasSuffix(lower, "-preview")
 }
 
 func parseCustomDimensions(raw string) (w, h int, ok bool, err error) {
@@ -365,7 +372,7 @@ func GenerateImage(ctx context.Context, opts ImageOptions) (ImageGenerateReport,
 
 	authOpts := opts.Auth
 	authOpts.UseV1Beta = true
-	authOpts.RequireGlobal = true
+	authOpts.RequireGlobal = modelRequiresGlobalEndpoint(cfg.modelID)
 	if cfg.imageSize == "8K" || cfg.task == "svg_layering" || strings.TrimSpace(opts.OutDir) != "" {
 		if authOpts.Timeout < heavyImageTimeout {
 			authOpts.Timeout = heavyImageTimeout
