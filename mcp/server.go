@@ -54,7 +54,6 @@ var version = "0.10.0"
 type MusicSynthesizeInput struct {
 	DSL            string   `json:"dsl,omitempty" jsonschema:"Inline .music DSL text"`
 	FilePath       string   `json:"filePath,omitempty" jsonschema:"Path to a .music file on disk used when dsl is omitted"`
-	Apple          bool     `json:"apple,omitempty" jsonschema:"Render using macOS Apple CoreAudio real instruments"`
 	SoloTracks     []string `json:"soloTracks,omitempty" jsonschema:"Optional list of track names to solo in the mixed output"`
 	MuteTracks     []string `json:"muteTracks,omitempty" jsonschema:"Optional list of track names to mute in the mixed output"`
 	OutWavPath     string   `json:"outWavPath,omitempty" jsonschema:"Optional output path to write the synthesized 16-bit 44.1 kHz stereo WAV file"`
@@ -686,7 +685,6 @@ func handleMusicSynthesize(_ context.Context, _ *mcp.CallToolRequest, in MusicSy
 	rep := music.Synthesize(music.SynthesizeOptions{
 		DSL:            in.DSL,
 		FilePath:       in.FilePath,
-		Apple:          in.Apple,
 		SoloTracks:     in.SoloTracks,
 		MuteTracks:     in.MuteTracks,
 		OutWavPath:     in.OutWavPath,

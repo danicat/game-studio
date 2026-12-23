@@ -19,7 +19,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
@@ -444,57 +443,6 @@ func TestGroundZero56BarScore(t *testing.T) {
 	}
 }
 
-func TestAppleHighFidelitySynthesis(t *testing.T) {
-	const appleDSL = `
-title "Apple CoreAudio High-Fidelity Test"
-type song
-synth apple
-tempo andantino 96
-time 4/4
-
-inst lead  gm=violin            vol=0.14 pan=-0.15
-inst ep    gm=epiano1           vol=0.10 pan=0.20
-inst pad   gm=string_ensemble_1 vol=0.08 pan=0.00
-inst bass  gm=synth_bass_1      vol=0.12 pan=0.00
-inst kick  drum_note=kick       vol=0.14
-inst snare drum_note=snare      vol=0.10
-inst hat   drum_note=hat        vol=0.06
-
-track ch1_lead lead: (G4:2 C5:8. G4:8. E5:8)@swell
-track ch2_ep   ep:   [C3 E3 G3 C4]:2 [C3 E3 G3 C4]:2
-track ch3_pad  pad:  ([C3 G3 C4 E4]:1)@fade_in
-track ch4_bass bass: C2:8. C2:16 R:8 C2:8 R:8 C2:8 G1:8 C2:8
-track ch5_drm:       kick:4 snare:4 kick:8 kick:8 snare:4
-track ch6_hat:       (hat:8)*8
-`
-	score, err := ParseDSL(appleDSL)
-	if err != nil {
-		t.Fatalf("ParseDSL(appleDSL) failed: %v", err)
-	}
-	if score.SynthEngine != "apple" {
-		t.Fatalf("expected SynthEngine='apple', got %q", score.SynthEngine)
-	}
-	if runtime.GOOS != "darwin" {
-		t.Skipf("CoreAudio / AudioToolbox synthesis requires macOS (current: %s)", runtime.GOOS)
-	}
-	pcm, err := synthesizeScore(score)
-	if err != nil {
-		t.Fatalf("SynthesizeScore(appleDSL) failed: %v", err)
-	}
-	if len(pcm) == 0 || len(pcm)%BytesPerFrame != 0 {
-		t.Fatalf("invalid PCM length %d", len(pcm))
-	}
-	nonZero := 0
-	for _, b := range pcm {
-		if b != 0 {
-			nonZero++
-		}
-	}
-	if nonZero == 0 {
-		t.Fatal("Apple synthesis produced all-zero PCM output")
-	}
-}
-
 func TestYM2612SynthesisAndDrumDecayHygiene(t *testing.T) {
 	// 1. Verify native 4-op YM2612 + SN76489 PSG synthesis (electric guitar lead, rhythm guitar, FM bass, DAC drums)
 	const ym2612DSL = `
@@ -528,42 +476,13 @@ track ch7_drm:            kick:4 snare:4 kick:8 kick:8 snare:4
 		t.Fatalf("ValidateScoreTheory(ym2612DSL) failed: %v", err)
 	}
 
-	// Render with default (non-Apple) YM2612 engine
+	// Render with pure-Go YM2612 engine
 	pcmDefault, err := synthesizeScore(score)
 	if err != nil {
 		t.Fatalf("SynthesizeScore(ym2612DSL) failed: %v", err)
 	}
 	if len(pcmDefault) == 0 || len(pcmDefault)%BytesPerFrame != 0 {
 		t.Fatalf("invalid default YM2612 PCM length %d", len(pcmDefault))
-	}
-
-	// Render with Apple CoreAudio real instruments (-apple) on macOS only.
-	if runtime.GOOS == "darwin" {
-		scoreApple := *score
-		scoreApple.SynthEngine = "apple"
-		pcmApple, err := synthesizeScore(&scoreApple)
-		if err != nil {
-			t.Fatalf("SynthesizeScoreApple(ym2612DSL) failed: %v", err)
-		}
-		if len(pcmApple) != len(pcmDefault) {
-			t.Fatalf("Apple PCM length %d != Default PCM length %d", len(pcmApple), len(pcmDefault))
-		}
-
-		// Verify Non-Apple and Apple produce distinct timbral waveforms (not spectrally cloned)
-		var dot, sumDefSq, sumAppSq float64
-		numFrames := len(pcmDefault) / BytesPerFrame
-		for i := range numFrames {
-			idx := i * BytesPerFrame
-			dl := float64(int16(uint16(pcmDefault[idx])|(uint16(pcmDefault[idx+1])<<8))) / 32768.0
-			al := float64(int16(uint16(pcmApple[idx])|(uint16(pcmApple[idx+1])<<8))) / 32768.0
-			dot += dl * al
-			sumDefSq += dl * dl
-			sumAppSq += al * al
-		}
-		corr := math.Abs(dot / math.Sqrt(sumDefSq*sumAppSq))
-		if corr > 0.50 {
-			t.Fatalf("expected Non-Apple and Apple waveforms to have distinct timbres (|r| <= 0.50), got |r| = %.4f", corr)
-		}
 	}
 
 	// 2. Verify percussion decay hygiene: hat, open_hat, and snare must decay cleanly with zero stationary noise tail

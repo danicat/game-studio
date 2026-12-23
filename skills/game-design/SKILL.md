@@ -88,7 +88,7 @@ Branch 4: Visual Art Direction, Craft & Stage Pipeline (game-art, pixel-art, spr
 Branch 5: Audio & Music Pipeline (game-audio)
   ├── SFX: Multi-cue .sfx bank via sfx_synthesize (outDir -> <name>.wav, tuned to BGM key)
   ├── BGM:
-  │    ├── Option A: Procedural .music via music_synthesize (8-to-10 channels, YM2612/PSG or macOS apple: true, sample-exact loops)
+  │    ├── Option A: Procedural .music via music_synthesize (8-to-10 channels, pure-Go YM2612/PSG, sample-exact loops)
   │    ├── Option B: AI studio music via music_generate (lyria-3.5 WAV or lyria-3-pro/clip MP3; full tracks, not gapless loops)
   │    └── Option C: Hybrid (Lyria for title/boss themes + procedural .music/.sfx for sample-exact stage loops and cues)
   └── Tempo (BPM), time signature, musical key, and SFX trigger map

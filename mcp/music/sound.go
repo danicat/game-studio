@@ -66,7 +66,7 @@ type Instrument struct {
 	HPF                float64 // Optional per-instrument high-pass filter alpha (0.0 to 1.0)
 	BitcrushBits       int     // Optional per-instrument bit depth (1..16)
 	BitcrushDownsample int     // Optional per-instrument downsample factor (>=1)
-	GMProgram          int     // General MIDI program number (0..127) for Apple CoreAudio synthesis
+	GMProgram          int     // General MIDI program number (0..127) used to infer pure-Go instrument defaults
 	HasGMProgram       bool    // True if GMProgram was explicitly configured via gm=/program=
 	GMDrumNote         int     // General MIDI percussion note (27..87) on Channel 10 when > 0
 }
@@ -126,7 +126,6 @@ type Score struct {
 	HasLoopSlice             bool
 	LoopStartSec             float64
 	LoopEndSec               float64
-	SynthEngine              string // "default" (pure-Go YM2612/PSG/DSP) or "apple" (macOS CoreAudio real instruments)
 	ValidateBarlines         bool
 }
 
@@ -247,17 +246,6 @@ func ParseDSLWithBarlines(dslText string, validateBarlines bool) (*Score, error)
 				return nil, fmt.Errorf("line %d: invalid type %q (must be 'song' or 'sfx')", st.lineNum, st.rest)
 			}
 			score.Type = val
-
-		case "synth", "engine":
-			val := strings.ToLower(strings.TrimSpace(unquoteDSLString(st.rest)))
-			switch val {
-			case "default", "ym2612", "megadrive", "genesis", "opn2", "procedural", "dsp", "native":
-				score.SynthEngine = "default"
-			case "apple", "coreaudio", "audiotoolbox", "dls", "macos":
-				score.SynthEngine = "apple"
-			default:
-				return nil, fmt.Errorf("line %d: invalid synth engine %q (must be 'default' or 'apple')", st.lineNum, st.rest)
-			}
 
 		case "bpm", "tempo":
 			bpm, marking, err := ParseTempoSpec(st.rest)
@@ -2505,9 +2493,6 @@ func SynthesizeScoreWithStems(score *Score) ([]byte, [][]byte, error) {
 	}
 	if estDur := EstimateScoreDurationSec(score); estDur > MaxScoreDurationSec {
 		return nil, nil, fmt.Errorf("score duration %.2fs exceeds maximum allowed duration %.0fs", estDur, MaxScoreDurationSec)
-	}
-	if strings.EqualFold(score.SynthEngine, "apple") {
-		return SynthesizeScoreAppleWithStems(score)
 	}
 	return SynthesizeScoreProceduralWithStems(score)
 }

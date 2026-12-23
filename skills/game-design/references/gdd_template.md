@@ -62,7 +62,6 @@
   - **Tempo, Time Signature & Key**: [e.g., `tempo allegro 138`, `4/4`, `C Minor`]
   - **Synthesis Engine & Palette**:
     - `[ ]` **`procedural-music` Default (Pure-Go SEGA YM2612 4-Op FM + SN76489 PSG)**: Zero-asset 16-bit stereo PCM soundtrack (`8 to 12+` channels with sub-bass/bass anchored in `C1` to `C2`).
-    - `[ ]` **`procedural-music` Apple (`apple: true` CoreAudio)**: Real sampled instruments via macOS `gs_instruments.dls`.
     - `[ ]` **`lyria` AI Studio Tracks (`music_generate`)**: 44.1 kHz stereo tracks (`lyria-3.5`, `lyria-3-pro-preview`, or `lyria-3-clip-preview`).
 
 ## Scene flow and UI/HUD layout

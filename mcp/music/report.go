@@ -97,25 +97,12 @@ type SynthesizeOptions struct {
 	DSL            string
 	FilePath       string
 	BaseDir        string
-	Apple          bool
 	SoloTracks     []string
 	MuteTracks     []string
 	OutWavPath     string
 	OutStemsPath   string
 	MinChannels    int
 	MinDurationSec float64
-}
-
-// SynthesizeScoreStemsWithOptions renders a parsed Score into both a master mix and per-track stem buffers.
-func SynthesizeScoreStemsWithOptions(score *Score, useApple bool) ([]byte, [][]byte, error) {
-	if score == nil {
-		return nil, nil, fmt.Errorf("synthesize score: score is nil")
-	}
-	sc := *score
-	if useApple {
-		sc.SynthEngine = "apple"
-	}
-	return SynthesizeScoreWithStems(&sc)
 }
 
 // ExportStemsBinary writes all rendered per-track 16-bit 44.1kHz stereo PCM stems into a single framed binary file.
@@ -289,7 +276,7 @@ func Synthesize(opts SynthesizeOptions) SynthReport {
 		}
 	}
 
-	pcm, trackPCMs, err := SynthesizeScoreStemsWithOptions(score, opts.Apple)
+	pcm, trackPCMs, err := SynthesizeScoreWithStems(score)
 	if err != nil {
 		return synthErrorReport(err)
 	}

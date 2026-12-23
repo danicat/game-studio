@@ -9,7 +9,7 @@ description: >
 license: Apache-2.0
 metadata:
   category: game-dev
-  tags: "audio, music, sfx, ym2612, psg, coreaudio, lyria, dsl, wav, ebitengine"
+  tags: "audio, music, sfx, ym2612, psg, lyria, dsl, wav, ebitengine"
   author: Daniela Petruzalek (daniela@danicat.dev)
   version: "0.10.0"
 ---
@@ -26,7 +26,7 @@ Every tool bakes **4-byte aligned, 16-bit, 44.1 kHz stereo `.wav`** (or `.mp3` o
 
 | Need | Tool | Engine / Output | Best For |
 | :--- | :--- | :--- | :--- |
-| **Sample-exact looping BGM** | `music_synthesize` | YM2612 4-op FM + SN76489 PSG, or macOS CoreAudio DLS (`apple: true`) -> `.wav` | Stage loops, boss themes, menus, victory/game-over stingers with exact barline loop boundaries. |
+| **Sample-exact looping BGM** | `music_synthesize` | Pure-Go YM2612 4-op FM + SN76489 PSG -> `.wav` | Stage loops, boss themes, menus, victory/game-over stingers with exact barline loop boundaries. |
 | **Zero-latency gameplay SFX** | `sfx_synthesize` | PolyBLEP oscillators, SVF filters, LFSR `psg_noise`, 2-op FM, 18 presets -> `.wav` | Single cues or full multi-cue `sfx "<name>" { ... }` banks exported in one call (`outDir`). |
 | **Studio orchestral / vocal BGM** | `music_generate` | Google Lyria 3 (`lyria-3.5` WAV/MP3, `lyria-3-pro-preview` / `lyria-3-clip-preview` MP3) | Flagship title themes, cinematic scenes, vocal songs, ambient soundtracks (note: Lyria produces full musical pieces, not sample-exact gapless loops; fade or crossfade in Ebitengine). |
 

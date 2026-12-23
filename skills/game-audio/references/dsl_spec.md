@@ -16,7 +16,6 @@ time 4/4
 ```
 
 - `#` (at line start or after whitespace) and `//` start comments.
-- `synth <default|apple>` selects the pure-Go YM2612/PSG engine (`default`) or macOS CoreAudio real instruments (`apple`).
 - `tempo <marking> [<bpm>]` or `bpm <number|marking>` sets tempo from a number, a classical Italian marking, or both:
 
 | Tempo Marking | Default BPM | Typical Scene Fit |
@@ -33,7 +32,7 @@ time 4/4
 
 ## 2. Instrument patches (`inst`) and defaults
 
-Every `wave=` archetype pre-populates tuned studio defaults for `vol`, `adsr`, `vib`, `lpf`, `duty`, and a matching General MIDI (`gm=` / `gm_drum=`) patch for `-apple`:
+Every `wave=` archetype pre-populates tuned studio defaults for `vol`, `adsr`, `vib`, `lpf`, `duty`, and supports General MIDI (`gm=` / `gm_drum=`) name aliases:
 
 ```text
 inst fm_brass_lead wave=ym2612_brass      pan=-0.18
@@ -46,7 +45,7 @@ inst drums         wave=kick              vol=0.28 pan=0.00
 
 > **1:1 `inst`-to-`track` channel rule**: Give each declared `inst` its own dedicated `track` channel so isolated stem rendering (`music_synthesize` with `outStemsPath`) produces one clean stereo stem per instrument with matching `vol` and `pan`. A standard **8-piece drum kit** (`kick`, `snare`, `tom_hi`, `tom_mid`, `tom_low`, `hat`, `open_hat`, `crash`) is pre-seeded for pattern events (`kick:8`, `snare:8`, `hat:8`). Declare a single primary percussion instrument (`inst drums wave=kick vol=0.28 pan=0.00`) for your drum track: adjusting its `vol` (including `vol=0` to mute) or `pan` scales and pans all pre-seeded drum hits proportionally.
 
-| Waveform (`wave=`) | Default `gm=` Upgrade (`-apple`) | Studio Defaults and Roles |
+| Waveform (`wave=`) | General MIDI Alias (`gm=`) | Studio Defaults and Roles |
 | :--- | :--- | :--- |
 | `ym2612_brass` | `brass_section` (`synth_brass_1`, `synth_brass_2`) | `vol=0.12 pan=0.20 adsr=0.025,0.16,0.86,0.14 vib=4.8,0.06 lpf=0.36`. 4-op FM synth-brass for chord stabs and fanfares. |
 | `ym2612_epiano`, `ym2612_bell` | `epiano1`, `vibraphone` (`tubular_bells`) | `epiano`: `vol=0.13 lpf=0.38`; `bell`: `vol=0.060 lpf=0.64`. Electric piano and crystal chime for inner voices and melody doubling. |
@@ -56,13 +55,13 @@ inst drums         wave=kick              vol=0.28 pan=0.00
 | `psg_square`, `psg_arp` | `lead_square`, `orchestral_harp` (`clavinet`) | `psg_square`: `vol=0.050 duty=0.50 lpf=0.42`; `psg_arp`: `vol=0.072 duty=0.25 lpf=0.44`. SN76489 chip leads, echoes, and `:16` arps. |
 | `koto`, `shamisen`, `harp`, `guitar` | `koto`, `shamisen`, `orchestral_harp`, `nylon_guitar` | Plucked string voices (`vol=0.11` to `0.13`) for fast ostinatos and acoustic intros. |
 | `violin`, `cello`, `piano`, `organ`, `oboe`, `clarinet`, `shakuhachi` | Matching GM program names | Orchestral strings, keyboard, and solo woodwind models with tuned envelopes and filter curves. |
-| `kick`, `snare`, `tom`, `hat`, `open_hat`, `crash` | `gm_drum=kick`, `snare`, `tom_hi`, `tom_mid`, `tom_low`, `hat`, `open_hat`, `crash` | Exponential-decay Mega Drive drum kit in default mode; acoustic GM drum kit in `-apple` mode. |
+| `kick`, `snare`, `tom`, `hat`, `open_hat`, `crash` | `gm_drum=kick`, `snare`, `tom_hi`, `tom_mid`, `tom_low`, `hat`, `open_hat`, `crash` | Exponential-decay Mega Drive drum kit synthesized in pure Go. |
 
 ### Instrument attributes
 
 | Attribute | Values / Format | Description |
 | :--- | :--- | :--- |
-| `gm` / `program` | `0..127` or GM name | `gs_instruments.dls` patch for `-apple` (inferred from `wave=` if omitted). |
+| `gm` / `program` | `0..127` or GM name | General MIDI alias used to infer pure-Go instrument wave and defaults if `wave=` is omitted. |
 | `gm_drum` / `drum_note` | `27..87` or drum name | General MIDI Channel 10 drum note. |
 | `vol` | `0.0` .. `1.0` | Voice gain (`0.0` mutes the track; keep mids/highs around `0.05..0.18` and bass `0.20..0.25`). |
 | `pan` | `-1.0` .. `+1.0` | Constant-power stereo pan (`-1.0` left, `0.0` center, `+1.0` right). |
@@ -104,6 +103,6 @@ Events inside `pattern` and `track` follow `<target>[:<duration>][*<repeat>][@<m
 | Category | Modifiers | Behavior |
 | :--- | :--- | :--- |
 | **Static levels** | `@ppp`, `@pp`, `@p`, `@mp`, `@mf`, `@f`, `@ff`, `@fff` | Scales note or group gain (`0.20x` to `1.55x`). |
-| **Volume ramps** | `@crescendo`, `@diminuendo`, `@fade_in`, `@fade_out`, `@swell`, `@vol=1.000->0.005` | Sample-accurate gain ramp (and MIDI `CC 11` Expression in `-apple`). |
+| **Volume ramps** | `@crescendo`, `@diminuendo`, `@fade_in`, `@fade_out`, `@swell`, `@vol=1.000->0.005` | Sample-accurate gain ramp across the note or phrase. |
 | **Articulations** | `@staccato` (`0.40`), `@spiccato` (`0.28`), `@pizzicato` (`0.35`), `@portato` (`0.70`), `@legato` (`1.0`), `@tenuto`, `@marcato` | Scales note gate ratio and attack transient without shifting beat grid. |
 | **Phrase modifiers** | `@+12` / `@-12` (or `@+N` / `@-N`), `@pan=-0.6->0.6`, `@lpf=0.35` | Transposes patterns/groups in semitones, sweeps stereo pan, or overrides filter cutoff. |

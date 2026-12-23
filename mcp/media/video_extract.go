@@ -29,9 +29,9 @@ import (
 	"strings"
 )
 
-// ExtractVideoFrames decodes an MP4 clip into RGBA frames sampled at fps (default 12 fps).
-// Uses ffmpeg when installed on PATH (or FFMPEG_PATH), or Apple's native AVFoundation on macOS.
-// Fails fast with an actionable error if no native decoder or ffmpeg binary is available.
+// ExtractVideoFrames decodes an MP4 clip into RGBA frames sampled at fps (default 12 fps)
+// using ffmpeg (FFMPEG_PATH, PATH, or standard Homebrew locations).
+// Fails fast with an actionable error if ffmpeg is not installed.
 func ExtractVideoFrames(ctx context.Context, mp4Path string, fps int) ([]*image.RGBA, error) {
 	trimmed := strings.TrimSpace(mp4Path)
 	if trimmed == "" {
@@ -50,12 +50,9 @@ func ExtractVideoFrames(ctx context.Context, mp4Path string, fps int) ([]*image.
 	if ffmpegBin := findFFmpegBinary(); ffmpegBin != "" {
 		return extractFramesFFmpeg(ctx, ffmpegBin, trimmed, fps)
 	}
-	if nativeExtractorAvailable() {
-		return extractFramesNative(ctx, trimmed, fps)
-	}
 
 	return nil, fmt.Errorf(
-		"ffmpeg is required to extract sprite frames from Gemini Omni 1.2 Flash MP4 video on %s (not found on PATH or FFMPEG_PATH). Install ffmpeg and retry",
+		"ffmpeg is required to extract sprite frames from MP4 video on %s (not found on PATH or FFMPEG_PATH). Install ffmpeg and retry",
 		runtime.GOOS,
 	)
 }
