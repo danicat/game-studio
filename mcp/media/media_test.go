@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
@@ -67,29 +66,6 @@ func clearAuthEnv(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", filepath.Join(cleanHome, "AppData", "Local"))
 	t.Setenv("CLOUDSDK_CONFIG", filepath.Join(cleanHome, ".config", "gcloud"))
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(cleanHome, "nonexistent_adc.json"))
-}
-
-func makeValidWAV(t *testing.T, sampleRate uint32, channels, bitsPerSample uint16, dataBytes int) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	blockAlign := channels * (bitsPerSample / 8)
-	byteRate := sampleRate * uint32(blockAlign)
-	riffSize := uint32(36 + dataBytes)
-	buf.WriteString("RIFF")
-	_ = binary.Write(&buf, binary.LittleEndian, riffSize)
-	buf.WriteString("WAVE")
-	buf.WriteString("fmt ")
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // PCM
-	_ = binary.Write(&buf, binary.LittleEndian, channels)
-	_ = binary.Write(&buf, binary.LittleEndian, sampleRate)
-	_ = binary.Write(&buf, binary.LittleEndian, byteRate)
-	_ = binary.Write(&buf, binary.LittleEndian, blockAlign)
-	_ = binary.Write(&buf, binary.LittleEndian, bitsPerSample)
-	buf.WriteString("data")
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataBytes))
-	buf.Write(make([]byte, dataBytes))
-	return buf.Bytes()
 }
 
 func makeTestPNG(t *testing.T, w, h int) []byte {
@@ -435,74 +411,6 @@ func TestImageCapabilityGuards(t *testing.T) {
 		InputImages: []string{"anim.gif"},
 	}); err == nil || !strings.Contains(err.Error(), "unsupported input image format") {
 		t.Fatalf("expected unsupported image format error, got %v", err)
-	}
-}
-
-func TestMusicModelResolutionAndFormatValidation(t *testing.T) {
-	validModels := map[string]string{
-		"":                     modelLyria35,
-		"lyria-3.5":            modelLyria35,
-		"3.5":                  modelLyria35,
-		"lyria-3-clip":         modelLyria3Clip,
-		"lyria-3-clip-preview": modelLyria3Clip,
-		"clip":                 modelLyria3Clip,
-		"lyria-clip":           modelLyria3Clip,
-		"lyria-3-pro":          modelLyria3Pro,
-		"lyria-3-pro-preview":  modelLyria3Pro,
-		"pro":                  modelLyria3Pro,
-		"lyria-pro":            modelLyria3Pro,
-	}
-	for input, want := range validModels {
-		got, err := resolveMusicModel(input)
-		if err != nil {
-			t.Fatalf("resolveMusicModel(%q) unexpected error: %v", input, err)
-		}
-		if got != want {
-			t.Fatalf("resolveMusicModel(%q) = %q, want %q", input, got, want)
-		}
-	}
-
-	for _, retired := range []string{"lyria-002", "lyria-realtime-exp"} {
-		if _, err := resolveMusicModel(retired); err == nil || !strings.Contains(err.Error(), "retired model") {
-			t.Fatalf("expected retired model error for %q, got %v", retired, err)
-		}
-	}
-
-	// Format inference and constraints.
-	if cfg, err := validateMusicOptions(MusicOptions{Prompt: "boss theme", OutPath: "boss.wav"}); err != nil || cfg.audioFormat != "wav" {
-		t.Fatalf("expected inferred wav for lyria-3.5, got cfg=%+v err=%v", cfg, err)
-	}
-	if cfg, err := validateMusicOptions(MusicOptions{Prompt: "boss theme", OutPath: "boss.mp3"}); err != nil || cfg.audioFormat != "mp3" {
-		t.Fatalf("expected inferred mp3 for .mp3, got cfg=%+v err=%v", cfg, err)
-	}
-	if _, err := validateMusicOptions(MusicOptions{Prompt: "boss theme", OutPath: "boss.ogg"}); err == nil {
-		t.Fatalf("expected unsupported extension .ogg to fail")
-	}
-
-	badCases := []struct {
-		name string
-		opts MusicOptions
-		want string
-	}{
-		{"missing prompt", MusicOptions{OutPath: "a.mp3"}, "prompt is required"},
-		{"missing outPath", MusicOptions{Prompt: "synthwave"}, "outPath is required"},
-		{"wav filename with mp3 format", MusicOptions{Prompt: "a", OutPath: "a.wav", Format: "mp3"}, "must end with '.mp3'"},
-		{"mp3 filename with wav format", MusicOptions{Prompt: "a", OutPath: "a.mp3", Format: "wav"}, "must end with '.wav'"},
-		{"wav on clip", MusicOptions{Prompt: "a", OutPath: "a.wav", Model: "lyria-3-clip"}, "lyria-3.5"},
-		{"wav on pro", MusicOptions{Prompt: "a", OutPath: "a.wav", Model: "lyria-3-pro"}, "lyria-3.5"},
-		{"wav on models apiMode", MusicOptions{Prompt: "a", OutPath: "a.wav", APIMode: "models"}, "interactions"},
-		{"invalid format", MusicOptions{Prompt: "a", OutPath: "a.flac", Format: "flac"}, "unsupported format"},
-		{"invalid apiMode", MusicOptions{Prompt: "a", OutPath: "a.mp3", APIMode: "grpc"}, "unsupported apiMode"},
-		{"11 input images", MusicOptions{Prompt: "a", OutPath: "a.mp3", InputImages: make([]string, 11)}, "10"},
-		{"bad image ext", MusicOptions{Prompt: "a", OutPath: "a.mp3", InputImages: []string{"bad.gif"}}, "unsupported input image format"},
-	}
-	for _, tc := range badCases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := validateMusicOptions(tc.opts)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("validateMusicOptions(%+v) = %v, want substring %q", tc.opts, err, tc.want)
-			}
-		})
 	}
 }
 
@@ -866,123 +774,6 @@ func TestNanoBanana3MultiLayerSVGAndMaskingRoundTrip(t *testing.T) {
 	}
 }
 
-func TestGenerateMusicInteractionsAndModelsRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	pngBytes := makeTestPNG(t, 4, 4)
-	refPath := filepath.Join(t.TempDir(), "cover.png")
-	if err := os.WriteFile(refPath, pngBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	fakeWav := makeValidWAV(t, 44100, 2, 16, 16)
-	fakeMP3 := []byte("ID3\x03\x00\x00\x00\x00\x00\x00")
-	var lastReq map[string]any
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &lastReq)
-
-		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "/interactions") {
-			resp := map[string]any{
-				"id":     "inter-music-1",
-				"status": "completed",
-				"steps": []any{
-					map[string]any{
-						"type": "model_output",
-						"content": []any{
-							map[string]any{
-								"type": "text",
-								"text": "[Intro]\nSynthwave pulse",
-							},
-							map[string]any{
-								"type":      "audio",
-								"data":      base64.StdEncoding.EncodeToString(fakeWav),
-								"mime_type": "audio/wav",
-							},
-						},
-					},
-				},
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-			return
-		}
-
-		resp := map[string]any{
-			"candidates": []any{
-				map[string]any{
-					"content": map[string]any{
-						"role": "model",
-						"parts": []any{
-							map[string]any{
-								"inlineData": map[string]any{
-									"mimeType": "audio/mp3",
-									"data":     base64.StdEncoding.EncodeToString(fakeMP3),
-								},
-							},
-							map[string]any{
-								"text": "[Chorus]\nArcade fire",
-							},
-						},
-					},
-				},
-			},
-		}
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	defer srv.Close()
-
-	clearAuthEnv(t)
-	t.Setenv("GEMINI_API_KEY", "test-key")
-	t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
-
-	tmpDir := t.TempDir()
-	outWav := filepath.Join(tmpDir, "nested", "theme.wav")
-	outLyrics := filepath.Join(tmpDir, "nested", "theme.txt")
-
-	rep1, err := GenerateMusic(ctx, MusicOptions{
-		Prompt:        "Synthwave boss theme",
-		InputImages:   []string{refPath},
-		OutPath:       outWav,
-		OutLyricsPath: outLyrics,
-	})
-	if err != nil {
-		t.Fatalf("GenerateMusic(interactions) failed: %v", err)
-	}
-	rf, _ := lastReq["response_format"].(map[string]any)
-	if rf["type"] != "audio" || rf["mime_type"] != "audio/wav" {
-		t.Fatalf("expected audio/wav response_format, got %+v", rf)
-	}
-	if storeVal, ok := lastReq["store"].(bool); !ok || storeVal {
-		t.Fatalf("expected store=false on music interactions request, got %#v", lastReq["store"])
-	}
-	if rep1.Format != "wav" || rep1.MIMEType != "audio/wav" || rep1.BytesWritten != len(fakeWav) || rep1.OutLyricsPath != outLyrics {
-		t.Fatalf("unexpected music report: %+v", rep1)
-	}
-	gotAudio, err := os.ReadFile(outWav)
-	if err != nil || !bytes.Equal(gotAudio, fakeWav) {
-		t.Fatalf("unexpected written audio: %v", err)
-	}
-	gotLyrics, err := os.ReadFile(outLyrics)
-	if err != nil || string(gotLyrics) != "[Intro]\nSynthwave pulse" {
-		t.Fatalf("unexpected written lyrics: %q (%v)", string(gotLyrics), err)
-	}
-
-	outMP3 := filepath.Join(tmpDir, "clip.mp3")
-	rep2, err := GenerateMusic(ctx, MusicOptions{
-		Prompt:  "Arcade loop",
-		Model:   "lyria-3-clip",
-		APIMode: "models",
-		OutPath: outMP3,
-	})
-	if err != nil {
-		t.Fatalf("GenerateMusic(models) failed: %v", err)
-	}
-	if rep2.Model != modelLyria3Clip || rep2.Format != "mp3" || rep2.MIMEType != "audio/mp3" || rep2.BytesWritten != len(fakeMP3) {
-		t.Fatalf("unexpected models music report: %+v", rep2)
-	}
-}
-
 func TestGenerateMediaWrapsAPIError(t *testing.T) {
 	ctx := context.Background()
 	const leakedSecret = "AIzaSyEchoedUpstreamSecret999999"
@@ -1079,21 +870,6 @@ func TestGenerateImageTranscodesJPEGToPNG(t *testing.T) {
 	}
 	if !bytes.HasPrefix(raw, []byte("\x89PNG\r\n\x1a\n")) {
 		t.Fatalf("expected real PNG header on disk, got %x", raw[:8])
-	}
-}
-
-func TestVerifyWAVFormat(t *testing.T) {
-	if err := verifyWAVFormat(makeValidWAV(t, 44100, 2, 16, 16)); err != nil {
-		t.Fatalf("expected valid WAV to pass: %v", err)
-	}
-	if err := verifyWAVFormat(makeValidWAV(t, 48000, 2, 16, 16)); err == nil {
-		t.Fatal("expected 48kHz WAV to fail")
-	}
-	if err := verifyWAVFormat(makeValidWAV(t, 44100, 2, 16, 14)); err == nil {
-		t.Fatal("expected non-4-byte aligned WAV to fail")
-	}
-	if err := verifyWAVFormat([]byte("not a wav")); err == nil {
-		t.Fatal("expected garbage bytes to fail")
 	}
 }
 

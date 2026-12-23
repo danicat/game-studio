@@ -98,7 +98,7 @@ Apply pixel craft deliberately to every asset class in the game, not only the he
 - Verify tile seams with `pixel_process` wrap QA (`wrapErrorX` and `wrapErrorY` close to `0`).
 
 ### UI, menus, 9-slice panels, and pixel fonts
-- Author dialogue boxes, inventory frames, and buttons as **9-slice panels** (4 fixed corners, 4 repeatable edges, 1 center fill) using `sprite_compile` (`.sprite` DSL) or exact grid-snapped pixel sheets so UI scales cleanly without stretching `1px` borders.
+- Author dialogue boxes, inventory frames, and buttons as **9-slice panels** (4 fixed corners, 4 repeatable edges, 1 center fill) using exact grid-snapped pixel sheets (`image_generate` + `pixel_process`) so UI scales cleanly without stretching `1px` borders.
 - Keep **pixel fonts** on strict bitmap cell metrics (`5x7`, `6x8`, or `8x8`) rendered at integer scale in Ebitengine (`1x`, `2x`, `3x`). Pair light glyph fills with a crisp `1px` dark drop shadow or `1px` outline so HUD text stays legible over both bright skies and dark dungeons.
 
 ### Calm dithered backgrounds
@@ -144,4 +144,4 @@ Inspect the `qa` report returned by `pixel_process` before wiring any sprite or 
 | **`orphanPixels`** | Isolated `1px` foreground specks floating outside clusters. | Check chroma tolerance or patch stray specks on Layer 2 via binary mask edit. |
 | **`uniqueColors`** | Bloated palettes caused by soft shading or compression gradients. | Snap with `maxColors`, explicit HEX palette, or `rgb333: true`. |
 | **`chromaLeakPct`** | Magenta/green halo pixels clinging to outer outlines. | Pick a chroma key absent from the character's palette (avoid `#00FF00` for green foliage/slimes) and re-extract. |
-| **`wrapErrorX` / `wrapErrorY`** | Visible seam discontinuity on left/right or top/bottom tile edges. | Heal seams deterministically via `stage_pack` offset + binary mask inpaint, or author the tile in `.sprite` DSL (`sprite_compile`). |
+| **`wrapErrorX` / `wrapErrorY`** | Visible seam discontinuity on left/right or top/bottom tile edges. | Heal seams deterministically via half-width offset + binary mask inpaint (`image_generate`) and re-verify with `pixel_process`. |

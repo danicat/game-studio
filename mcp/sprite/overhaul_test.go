@@ -21,7 +21,6 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -199,29 +198,5 @@ func TestNoBakedJumpWhitespace(t *testing.T) {
 		if maxY != 125 {
 			t.Fatalf("frame %d of jump tag was vertically offset to maxY=%d (want 125, zero baked jump whitespace)", i, maxY)
 		}
-	}
-}
-
-func TestCompileRejectsOutOfRangeTagAndPathEscape(t *testing.T) {
-	t.Setenv("AGY_GAME_STUDIO_ALLOWED_ROOTS", "")
-	tmp := t.TempDir()
-	sheet := filepath.Join(tmp, "s.png")
-	savePNG(t, sheet, makeGreenKeyStrip(2, 32, 32, false))
-
-	// Out-of-range tag must error rather than silently clamp
-	dsl := `
-title "BadTag"
-size 32x32
-grid 2x1
-sheet "s.png"
-tag idle frames=0..9 loop=forward
-`
-	if _, err := Compile(CompileOptions{DSL: dsl, BaseDir: tmp}); err == nil || !strings.Contains(err.Error(), "out of bounds") {
-		t.Fatalf("expected out-of-bounds tag error, got %v", err)
-	}
-
-	// gifPrefix traversal must fail
-	if _, err := Compile(CompileOptions{DSL: "title \"X\"\nsize 16x16\n", GifPrefix: "../evil"}); err == nil {
-		t.Fatal("expected gifPrefix traversal error")
 	}
 }

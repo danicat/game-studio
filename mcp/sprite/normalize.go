@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -51,7 +50,6 @@ type validatedNormalizeOutputs struct {
 	baseDir    string
 	outPng     string
 	outJson    string
-	outSprite  string
 	outAse     string
 	outPreview string
 	outGifDir  string
@@ -86,10 +84,6 @@ func validateNormalizeOutputs(opts NormalizeOptionsInput) (validatedNormalizeOut
 	if err != nil {
 		return validatedNormalizeOutputs{}, err
 	}
-	outSprite, err := validateOptOut(opts.OutSpritePath, "outSpritePath")
-	if err != nil {
-		return validatedNormalizeOutputs{}, err
-	}
 	outAse, err := validateOptOut(opts.OutAsepritePath, "outAsepritePath")
 	if err != nil {
 		return validatedNormalizeOutputs{}, err
@@ -110,7 +104,6 @@ func validateNormalizeOutputs(opts NormalizeOptionsInput) (validatedNormalizeOut
 		baseDir:    baseDir,
 		outPng:     outPng,
 		outJson:    outJson,
-		outSprite:  outSprite,
 		outAse:     outAse,
 		outPreview: outPreview,
 		outGifDir:  outGifDir,
@@ -125,16 +118,6 @@ func exportCompiledSpriteOutputs(cs *CompiledSprite, stem string, opts Normalize
 		}
 	}
 
-	spriteOutPath := outs.outSprite
-	if spriteOutPath == "" && outs.outPng != "" && !strings.HasPrefix(filepath.Clean(outs.outPng), filepath.Clean(os.TempDir())) {
-		ext := filepath.Ext(outs.outPng)
-		spriteOutPath = strings.TrimSuffix(outs.outPng, ext) + ".sprite"
-	}
-	if spriteOutPath != "" && outs.outPng != "" {
-		if err := ExportSpriteContainer(spriteOutPath, filepath.Base(outs.outPng), cs); err != nil {
-			return SynthReport{}, err
-		}
-	}
 	if outs.outAse != "" {
 		if err := ExportAseprite(outs.outAse, cs); err != nil {
 			return SynthReport{}, err

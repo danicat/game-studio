@@ -66,7 +66,7 @@ mygame/
 - **`internal/game`**: Implements `ebiten.Game` (`Update`, `Draw`, `Layout`). Delegates lifecycle updates to `internal/state` and propagates errors visibly to stdout/stderr.
 - **`internal/state`**: Manages state transitions and scene lifecycles. Ensures audio, particles, and camera trauma reset cleanly upon scene exit.
 - **`internal/input`**: Abstracts raw keys, gamepad buttons/axes, mouse, and touch events into rebindable game action intents.
-- **`internal/audio`**: Manages a single 44,100 Hz `audio.Context` shared across `procedural-music` (`.music`), `procedural-sfx` (`.sfx`), and `lyria` streams, enforcing 4-byte stereo PCM alignment (`&^ 3`), SFX cooldowns, and WASM late-touch `Seek()` synchronization.
+- **`internal/audio`**: Manages a single 44,100 Hz `audio.Context` shared across `.wav` and `.mp3` game audio streams, enforcing 4-byte stereo PCM alignment (`&^ 3`), SFX cooldowns, and WASM late-touch `Seek()` synchronization.
 - **`internal/camera`**: Manages world-to-screen `ebiten.GeoM` transforms, frame-rate independent exponential damping, trauma screen shake, hitstop, and spring squash-and-stretch.
 - **`internal/render`**: Houses `sprite-design` `GridSpriteSheet` and `AnimationController` playback (supporting both pixel-art and 2D HD resolutions) alongside Kage shaders (`//kage:unit pixels`) for lighting, hit-flash, and CRT effects.
 - **`internal/save`**: Build-tagged fail-fast save persistence (`os.UserConfigDir()` on desktop, `localStorage` on WASM).

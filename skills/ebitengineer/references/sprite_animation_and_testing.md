@@ -6,7 +6,7 @@ Drop-in Go implementations for the three core runtime subsystems referenced in `
 
 ## 1. Embedded PNG + Standard Aseprite JSON `AnimationController`
 
-Reads the standard Aseprite JSON emitted by `sprite_normalize` and `sprite_compile` (`frames[]` + `meta.frameTags` with `from`, `to`, `direction`) with zero third-party dependencies and zero allocations inside `Draw()`.
+Reads the standard Aseprite JSON emitted by `sprite_normalize` (`frames[]` + `meta.frameTags` with `from`, `to`, `direction`) with zero third-party dependencies and zero allocations inside `Draw()`.
 
 ```go
 package spriteanim

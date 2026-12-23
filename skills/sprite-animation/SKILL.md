@@ -50,7 +50,7 @@ Pick the right Go MCP pipeline for each asset class instead of forcing one workf
 | :--- | :--- | :--- |
 | **True-pixel multi-dir humanoids** (`side2`, `topdown4`, `iso8` at `32px` to `128px`) | `sprite_animate` (or `image_generate` Pilot Gate) -> `pixel_process` -> `sprite_normalize` | Omni 1.2 Flash or high-res virtual-pixel strips lock gait phase; native-pitch extraction yields 0% mixels; auto-mirroring saves 25% to 50% of generation calls. |
 | **2D HD characters** (`128px` to `512px`), **non-humanoid creatures, bosses, and fluid combat combos** | `sprite_animate` (NB3 `1280x720` anchor + Gemini Omni 1.2 Flash 3s video) -> `sprite_normalize` | Captures organic momentum, wings, tails, multi-limb bosses, and cloth follow-through automatically into an editable Layer 2 chroma sheet + Layer 3 RGBA sprite. |
-| **Deterministic props, projectiles, chests, flags, and pickups** | `sprite_compile` (`.sprite` DSL) or `image_generate` (`1024x256` 4-frame RGBA strip) | Guarantees exact hitboxes, crisp geometric rotations, and frame-exact state transitions (`closed -> opening -> open`). |
+| **Deterministic props, projectiles, chests, flags, and pickups** | `image_generate` (`1024x256` 4-frame RGBA strip) + `sprite_normalize` | Guarantees exact hitboxes, crisp frames, and clean state transitions (`closed -> opening -> open`). |
 | **Repeating liquid, fire, and energy FX** (waterfalls, lava, torches, plasma) | `pixel_process` CLUT palette cycling (`cycles` + `cycleFrames`) | Animates pixels mathematically from one base frame with zero jitter and gapless loops. |
 
 ---
@@ -116,7 +116,7 @@ For quadrupeds, winged dragons, slimes, floating eyeballs, and multi-armed bosse
 | **Torches, campfires, glowing crystals** | 4-frame staggered horizontal strip (`1024x256`, `background: "transparent"`) or `pixel_process` CLUT cycles | Offset flame tips and sparks across frames so the loop flows continuously at `80ms` to `110ms` per frame. |
 | **Flags, banners, grass tufts** | 4-frame sine-wave strip | Keep the pole or root pixels 100% locked while shifting the free edge `1px` to `2px` per frame. |
 | **Chests, levers, doors, breakable crates** | 3-to-4 frame non-looping strip (`direction: "forward"`) | Frame 0 = closed/intact, middle frames = anticipation + peak motion, final frame = open/settled resting state. |
-| **Projectiles & hit sparks** | `sprite_compile` `.sprite` DSL or 4-frame RGBA strip | Pass `ground: false` and `center: true` in `sprite_normalize` so projectiles pivot around their geometric center instead of sitting on the floor baseline. |
+| **Projectiles & hit sparks** | 4-frame RGBA strip (`image_generate` + `sprite_normalize`) | Pass `ground: false` and `center: true` in `sprite_normalize` so projectiles pivot around their geometric center instead of sitting on the floor baseline. |
 
 ---
 

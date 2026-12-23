@@ -13,7 +13,7 @@ Checks that your local machine has the tools needed to build Ebitengine WASM gam
 
 * **Required**: `go` (1.26+), `wasm_exec.js` (in `GOROOT`), and `node` (18+, required for `bin/launch.mjs` and Playtest UI builds).
 * **Recommended (optional)**: [`godoctor`](https://github.com/danicat/godoctor) and [`kungfu`](https://github.com/danicat/kungfu).
-* **Gemini / Vertex AI Auth (optional)**: Checks AI credentials for `image_generate` (Nano Banana 3), `sprite_animate` (Gemini Omni 1.2 Flash), and `music_generate` (Lyria 3). When a local or cached MCP binary is available, it runs `node bin/launch.mjs setup auth --check`; otherwise it inspects `${PLUGIN_DATA:-~/.gemini/antigravity/plugin_data/game-studio}/.env` (and any process environment overrides). To configure credentials, open **Configure AI support** in Game Studio (**Settings `⌘,`**), edit the `.env` file directly for API keys (using the path from `--path`), or run:
+* **Gemini / Vertex AI Auth (optional)**: Checks AI credentials for `image_generate` (Nano Banana 3) and `sprite_animate` (Gemini Omni 1.2 Flash). When a local or cached MCP binary is available, it runs `node bin/launch.mjs setup auth --check`; otherwise it inspects `${PLUGIN_DATA:-~/.gemini/antigravity/plugin_data/game-studio}/.env` (and any process environment overrides). To configure credentials, open **Configure AI support** in Game Studio (**Settings `⌘,`**), edit the `.env` file directly for API keys (using the path from `--path`), or run:
 
 ```bash
 node bin/launch.mjs setup auth --path

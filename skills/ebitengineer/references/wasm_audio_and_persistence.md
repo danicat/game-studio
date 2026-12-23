@@ -1,12 +1,12 @@
 # WebAssembly Audio Late-Sync, 44.1 kHz Stereo PCM & Fail-Fast Save Persistence Reference
 
-This module covers 4-byte aligned 44.1 kHz 16-bit stereo PCM audio playback across `procedural-sfx`, `procedural-music`, and `lyria`, WebAssembly browser autoplay unlock synchronization, and build-tagged fail-fast save storage across Desktop (`!js`) and WebAssembly (`js && wasm`).
+This module covers 4-byte aligned 44.1 kHz 16-bit stereo PCM audio playback across embedded `.wav` and `.mp3` assets, WebAssembly browser autoplay unlock synchronization, and build-tagged fail-fast save storage across Desktop (`!js`) and WebAssembly (`js && wasm`).
 
 ---
 
 ## 1. Unified 44.1 kHz Stereo PCM Audio & WebAssembly Autoplay Unlock
 
-Ebitengine's `audio.Context` operates on **16-bit signed little-endian stereo PCM at 44,100 Hz (4 bytes per sample frame: 2 bytes Left + 2 bytes Right)**. Share a single `*audio.Context` across all `procedural-sfx` (`.sfx`), `procedural-music` (`.music`), and `lyria` audio buffers.
+Ebitengine's `audio.Context` operates on **16-bit signed little-endian stereo PCM at 44,100 Hz (4 bytes per sample frame: 2 bytes Left + 2 bytes Right)**. Share a single `*audio.Context` across all embedded `.wav` and `.mp3` audio buffers.
 
 Modern browsers block WebAudio playback until the user performs an explicit interaction gesture (key press, mouse click, or touch). Meanwhile, the game's `Update()` loop and visual clocks continue running from `0:00`.
 

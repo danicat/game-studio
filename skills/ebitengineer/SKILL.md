@@ -23,9 +23,8 @@ Pure Go engineering guidelines for building modular, high-performance, cross-pla
 
 ## 1. Companion skills
 
-- **`game-design`**: Authors `GDD.md` and orchestrates end-to-end game creation (`game-design` -> `game-art` -> `game-audio` -> `ebitengineer` -> `open_playtest`).
-- **`game-art`**: Bakes `.png` + standard Aseprite `.json` (`meta.frameTags` with `from`, `to`, `direction`) via `image_generate`, `sprite_normalize`, and `sprite_compile`.
-- **`game-audio`**: Bakes 4-byte aligned `44.1 kHz` stereo `.wav` / `.mp3` files via `music_synthesize`, `sfx_synthesize`, and `music_generate`.
+- **`game-design`**: Authors `GDD.md` and orchestrates end-to-end game creation (`game-design` -> `game-art` -> `ebitengineer` -> `open_playtest`).
+- **`game-art`**: Bakes `.png` + standard Aseprite `.json` (`meta.frameTags` with `from`, `to`, `direction`) via `image_generate`, `sprite_animate`, `pixel_process`, and `sprite_normalize`.
 - **`open_playtest`**: Launches the WebAssembly Playtest Side Pane with DVR MP4 and annotated PNG capture after tests and WASM builds pass.
 
 ---
@@ -42,7 +41,7 @@ Pure Go engineering guidelines for building modular, high-performance, cross-pla
 
 ## 3. Embedded PNG + Aseprite JSON `AnimationController`
 
-Use one zero-dependency loader for every sprite sheet exported by `sprite_normalize` or `sprite_compile` (no external `goaseprite` dependency required). Pre-slice all `ebiten.Image` sub-frames once at `Boot`, read standard Aseprite JSON (`frames[]` rectangles + `meta.frameTags` with `from`, `to`, `direction`), and drive playback with zero allocations inside `Draw()`:
+Use one zero-dependency loader for every sprite sheet exported by `sprite_normalize` (no external `goaseprite` dependency required). Pre-slice all `ebiten.Image` sub-frames once at `Boot`, read standard Aseprite JSON (`frames[]` rectangles + `meta.frameTags` with `from`, `to`, `direction`), and drive playback with zero allocations inside `Draw()`:
 
 ```go
 sheet, err := LoadAsepriteSheet(assets.FS, "hero.png", "hero.json")

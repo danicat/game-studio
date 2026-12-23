@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package media implements Google Gen AI image and music generation tools for
-// Nano Banana and Lyria models using both Interactions and Models APIs.
+// Package media implements Google Gen AI image and video generation tools for
+// Nano Banana and Gemini Omni models using both Interactions and Models APIs.
 package media
 
 import (

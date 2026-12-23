@@ -4,7 +4,7 @@ description: >
   Primary workflow router and interactive 2D Game Design Document (GDD.md)
   authoring guide for the game-studio plugin. Coordinates end-to-end 2D
   game creation in Go and Ebitengine across game-design, game-art, pixel-art,
-  sprite-animation, scene-craft, game-audio, ebitengineer, and the WebAssembly
+  sprite-animation, scene-craft, ebitengineer, and the WebAssembly
   Playtest Side Pane (open_playtest).
 license: Apache-2.0
 metadata:
@@ -26,24 +26,22 @@ Use this skill as the entry point for designing, planning, and building a 2D gam
 
 ## 1. End-to-end build lifecycle
 
-Follow these 5 phases in order. Do not write gameplay code before locking `GDD.md`, and do not open `open_playtest` before headless tests and the WASM build pass.
+Follow these 4 phases in order. Do not write gameplay code before locking `GDD.md`, and do not open `open_playtest` before headless tests and the WASM build pass.
 
 ```text
-Phase 1: game-design  -> Interview one decision at a time -> write GDD.md
-Phase 2: Visual Craft -> game-art router + pixel-art / sprite-animation / scene-craft -> PNG + Aseprite JSON + audited parallax planes
-Phase 3: game-audio   -> BGM (.music -> music_synthesize or Lyria -> music_generate) + multi-cue SFX bank (sfx_synthesize)
-Phase 4: ebitengineer -> Embed assets via //go:embed -> build internal/ subsystems -> go test -race (600-frame headless test) + WASM build
-Phase 5: open_playtest -> Launch WebAssembly Playtest Side Pane -> inspect DVR MP4 / annotated bug captures
+Phase 1: game-design   -> Interview one decision at a time -> write GDD.md
+Phase 2: Visual Craft  -> game-art router + pixel-art / sprite-animation / scene-craft -> PNG + Aseprite JSON + audited parallax planes
+Phase 3: ebitengineer  -> Embed assets via //go:embed -> build internal/ subsystems -> go test -race (600-frame headless test) + WASM build
+Phase 4: open_playtest -> Launch WebAssembly Playtest Side Pane -> inspect DVR MP4 / annotated bug captures
 ```
 
 | Skill | Responsibility | MCP Tools Used |
 | :--- | :--- | :--- |
 | **`game-design`** | Socratic discovery, `GDD.md` authoring, and phase routing. | `open_playtest` |
-| **`game-art`** | Phase 2 art direction router, Character Sheets, 2D HD art, upscaling, layered SVG UI, Master Atlas packing, and `.sprite` DSL tiles/props. | `image_generate`, `sprite_normalize`, `sprite_compile` |
-| **`pixel-art`** | Low-res pixel craft (`8px` to `128px`), hue-shifted palettes, Mega Drive `RGB333`, Bayer dithering, autotiles, pixel fonts, CLUT FX, and native-pitch extraction. | `image_generate`, `pixel_process`, `sprite_compile` |
-| **`sprite-animation`** | Gait curves, multi-dir `side2`/`topdown4`/`iso8` pixel humanoids (Pilot Gate + auto-mirroring), Omni 1.2 Flash 2D HD/creature/boss motion, NPC `propScope`, props, and Gait QC. | `pose_mannequin`, `sprite_animate`, `pixel_process`, `sprite_normalize`, `sprite_compile` |
-| **`scene-craft`** | Multi-plane parallax continuity (`z-far` to `z-near`), deterministic offset seam healing, figure-ground luminance/LOD audits, Kage normal-map lighting, and 2D effects. | `image_generate`, `stage_pack`, `pixel_process` |
-| **`game-audio`** | 8-to-10 channel `.music` BGM (`@delay`, `@lpf` sweeps), multi-cue `.sfx` banks tuned to BGM key, and Lyria 3 studio tracks. | `music_synthesize`, `sfx_synthesize`, `music_generate` |
+| **`game-art`** | Phase 2 art direction router, Character Sheets, 2D HD art, upscaling, layered SVG UI, and Master Atlas packing. | `image_generate`, `sprite_normalize` |
+| **`pixel-art`** | Low-res pixel craft (`8px` to `128px`), hue-shifted palettes, Mega Drive `RGB333`, Bayer dithering, autotiles, pixel fonts, CLUT FX, and native-pitch extraction. | `image_generate`, `pixel_process` |
+| **`sprite-animation`** | Gait curves, multi-dir `side2`/`topdown4`/`iso8` pixel humanoids (Pilot Gate + auto-mirroring), Omni 1.2 Flash 2D HD/creature/boss motion, NPC `propScope`, props, and Gait QC. | `sprite_animate`, `pixel_process`, `sprite_normalize` |
+| **`scene-craft`** | Multi-plane parallax continuity (`z-far` to `z-near`), deterministic offset seam healing, figure-ground luminance/LOD audits, Kage normal-map lighting, and 2D effects. | `image_generate`, `pixel_process` |
 | **`ebitengineer`** | Pure Go / Ebitengine v2 architecture, PNG+JSON `AnimationController`, 4-byte PCM priority mixer, Kage shaders, headless `Step(InputSnapshot)` tests, and WASM builds. | `open_playtest` |
 
 ---
@@ -53,7 +51,7 @@ Phase 5: open_playtest -> Launch WebAssembly Playtest Side Pane -> inspect DVR M
 Align on vision and constraints before generating assets or writing Go code:
 
 1. **Ask one decision at a time**: Present one focused question per turn with a concrete genre-matched recommendation.
-2. **Resolve dependencies in order**: Lock **Genre and Camera Projection** -> **Simulation and Core Loop** -> **Win/Loss Rules and Controls** -> **Visual Style, Resolution, and Art Pipeline** -> **Audio and Music Pipeline** -> **Scene Flow, HUD, and Save Storage**.
+2. **Resolve dependencies in order**: Lock **Genre and Camera Projection** -> **Simulation and Core Loop** -> **Win/Loss Rules and Controls** -> **Visual Style, Resolution, and Art Pipeline** -> **Scene Flow, HUD, and Save Storage**.
 3. **Write `GDD.md` in the workspace root**: Compile confirmed choices using [`references/gdd_template.md`](references/gdd_template.md).
 
 ### Co-creation interview tree
@@ -81,19 +79,11 @@ Branch 4: Visual Art Direction, Craft & Stage Pipeline (game-art, pixel-art, spr
   ├── Pipeline path:
   │    ├── Path A (True-Pixel Multi-Dir): Character Sheet -> Pilot Gate (image_generate / sprite_animate) -> pixel_process -> sprite_normalize (auto-mirror + gait_qc)
   │    ├── Path B (2D HD / Creatures / Bosses): Character Sheet -> sprite_animate (Omni 1.2) -> sprite_normalize
-  │    ├── Path C (Deterministic Props / Tiles / FX): sprite_compile (.sprite DSL) or pixel_process (CLUT cycles)
+  │    ├── Path C (Props / Tiles / CLUT FX): image_generate -> pixel_process -> sprite_normalize
   │    └── Stage Planes (scene-craft): z-far/z-mid/z-play/z-near -> image_generate + pixel_process wrap check + binary mask seam heal
   └── Entity animation tags (e.g., idle, walk, run, jump, fall, attack, hit, death) & NPC propScope (none | handheld)
 
-Branch 5: Audio & Music Pipeline (game-audio)
-  ├── SFX: Multi-cue .sfx bank via sfx_synthesize (outDir -> <name>.wav, tuned to BGM key)
-  ├── BGM:
-  │    ├── Option A: Procedural .music via music_synthesize (8-to-10 channels, pure-Go YM2612/PSG, sample-exact loops)
-  │    ├── Option B: AI studio music via music_generate (lyria-3.5 WAV or lyria-3-pro/clip MP3; full tracks, not gapless loops)
-  │    └── Option C: Hybrid (Lyria for title/boss themes + procedural .music/.sfx for sample-exact stage loops and cues)
-  └── Tempo (BPM), time signature, musical key, and SFX trigger map
-
-Branch 6: Scene Flow, HUD & Verification (ebitengineer + open_playtest)
+Branch 5: Scene Flow, HUD & Verification (ebitengineer + open_playtest)
   ├── Scene FSM (Boot -> Title -> Gameplay -> Pause -> Victory / Game Over)
   ├── Save storage (desktop os.UserConfigDir() + WASM window.localStorage)
   └── Verification: go test -race ./... (including 600-frame headless Step test) + GOOS=js GOARCH=wasm build + open_playtest
@@ -103,7 +93,7 @@ Branch 6: Scene Flow, HUD & Verification (ebitengineer + open_playtest)
 
 ## 3. Fail-fast rules across every phase
 
-1. **Zero silent fallbacks**: If `image_generate`, `pixel_process`, `sprite_animate`, `sprite_normalize`, `sprite_compile`, `music_generate`, `music_synthesize`, or `sfx_synthesize` returns an error (such as missing Gemini/Vertex credentials or a QA failure), stop immediately and report the exact error to the user. Never substitute colored rectangles, silent WAVs, or broken sheets.
+1. **Zero silent fallbacks**: If `image_generate`, `pixel_process`, `sprite_animate`, or `sprite_normalize` returns an error (such as missing Gemini/Vertex credentials or a QA failure), stop immediately and report the exact error to the user. Never substitute colored rectangles or broken sheets.
 2. **Bake ahead of time, embed with `//go:embed`**: Never invoke external APIs or synthesize audio at game runtime. Bake all `.png`, `.json`, `.wav`, `.mp3`, and `.ttf` files under `internal/assets/` and embed them into the Go binary.
 3. **Verify before Playtest**: Always run `go test -race ./...` and `GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/game` (or `.`) before calling `open_playtest`.
 
@@ -117,5 +107,4 @@ Before moving from Phase 1 (`game-design`) to Phase 2 (`game-art` + `pixel-art` 
 - [ ] Quantitative win/loss rules and 30-second core loop.
 - [ ] Logical input actions and target devices.
 - [ ] Virtual resolution, sprite tier (`2D HD` vs `True Pixel Art`), pipeline path (`A`, `B`, `C`, or hybrid), stage parallax plan, animation tags, and NPC `propScope`.
-- [ ] Musical key, BPM, BGM mode (`procedural`, `Lyria`, or `hybrid`), and key-matched SFX cue list.
 - [ ] Scene FSM, HUD anchors, save storage, and Playtest verification plan.

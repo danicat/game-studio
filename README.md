@@ -30,9 +30,9 @@ ln -s "$(pwd)" ~/.gemini/config/plugins/game-studio
 
 When `bin/game-studio-mcp` is built locally inside the plugin folder, `bin/launch.mjs` runs your local build directly with zero network traffic.
 
-### AI art and music setup
+### AI sprite and art setup
 
-Procedural audio, pixel extraction, and WASM playtest run offline. To use `image_generate` (Nano Banana 3), `sprite_animate` (Gemini Omni 1.2 Flash), and `music_generate` (Lyria 3), Game Studio shows a centered 2-tab **Configure AI support** screen on first launch (and anytime under **Settings (`⌘,`) -> AI -> Configure AI support**):
+Pixel extraction, sprite normalization, and WASM playtest run offline. To use `image_generate` (Nano Banana 3) and `sprite_animate` (Gemini Omni 1.2 Flash), Game Studio shows a centered 2-tab **Configure AI support** screen on first launch (and anytime under **Settings (`⌘,`) -> AI -> Configure AI support**):
 
 - **Enterprise / ADC**: Run `gcloud auth application-default login`, enter your Google Cloud Project ID and Location (`global`), click **Save**, click **Test**, and click **Continue**.
 - **API Key**: Open Tab 2 of **Configure AI support** (or print the `.env` path with `node bin/launch.mjs setup auth --path`), add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY="your-api-key"` to that `.env` file, click **Refresh**, and click **Continue**.
@@ -64,12 +64,11 @@ The side pane compiles your Go game to WebAssembly and runs it live inside four 
 
 | Skill | Purpose |
 | :--- | :--- |
-| [`game-design`](skills/game-design/SKILL.md) | Runs a Socratic design interview, writes `GDD.md`, and coordinates the end-to-end build workflow across art, audio, engineering, and Playtest. |
-| [`game-art`](skills/game-art/SKILL.md) | 2D Art Direction and Asset Router covering Character Sheets, Nano Banana 3 prompting, binary mask editing, 2D HD upscaling, layered SVG UI, Master Atlas stitching (`sprite_normalize`), and `.sprite` DSL compilation. |
+| [`game-design`](skills/game-design/SKILL.md) | Runs a Socratic design interview, writes `GDD.md`, and coordinates the end-to-end build workflow across art, engineering, and Playtest. |
+| [`game-art`](skills/game-art/SKILL.md) | 2D Art Direction and Asset Router covering Character Sheets, Nano Banana 3 prompting, binary mask editing, 2D HD upscaling, layered SVG UI, and Master Atlas stitching (`sprite_normalize`). |
 | [`pixel-art`](skills/pixel-art/SKILL.md) | Low-resolution pixel craft (`8px` to `128px`): curves, sel-out outlines, opaque AA, hue-shifted ramps, Mega Drive RGB333 palettes, outline-protected Bayer dithering, CLUT palette cycling, and native-pitch extraction (`pixel_process`). |
 | [`sprite-animation`](skills/sprite-animation/SKILL.md) | Game animation craft across Pixel Art and 2D HD: Contact/Down/Passing/Up gait curves, Pilot Gate and auto-mirroring (`side2`, `topdown4`, `iso8`), `sprite_animate` for characters, creatures, and bosses, NPC `propScope` rules, and honest Gait QC stabilization. |
 | [`scene-craft`](skills/scene-craft/SKILL.md) | Multi-plane 2D parallax continuity (`z-far` to `z-near`), half-width offset seam healing with binary masks, figure-ground value/saturation ladders, and Ebitengine runtime lighting and Kage shader FX. |
-| [`game-audio`](skills/game-audio/SKILL.md) | Guides 8-to-10 channel `.music` soundtracks (`@delay`, `@lpf` sweeps), BGM-key-matched multi-cue `.sfx` banks, and Lyria 3 studio tracks. |
 | [`ebitengineer`](skills/ebitengineer/SKILL.md) | Pure Go and Ebitengine v2 engineering: modular `internal/` architecture, PNG + Aseprite JSON `AnimationController`, priority PCM mixer, Kage shaders, headless progression tests, and WASM builds. |
 
 ## MCP tools (`game-studio`)
@@ -80,13 +79,9 @@ The side pane compiles your Go game to WebAssembly and runs it live inside four 
 | `image_generate` | Generates or edits sprites, tilesets, parallax layer stacks, binary-masked edits, upscaled key art (`2K`/`4K`/`8K`), and layered SVG UI using Google Gemini Nano Banana 3 (`gemini-nano-banana-3`). |
 | `sprite_animate` | Generates smooth 2D character, creature, and boss animations using a cached Nano Banana 3 chroma anchor and Gemini Omni 1.2 Flash motion video, exporting chroma sheets and transparent PNG + Aseprite JSON. |
 | `pixel_process` | Extracts true 1x native-pitch pixel art from high-resolution virtual-pixel grids, runs chroma-key BFS and outline despill, quantizes palettes (optional RGB333 and Bayer 2x2/4x4 dithering), bakes CLUT palette-cycle strips/GIFs, and audits Pixel Craft QA. |
-| `sprite_normalize` | Normalizes native-RGBA or chroma-key sprite sheets, stabilizes frames (`stabilize`, `lock_head`), measures honest Gait QC (`gait_qc`, `head_ratio`), assembles auto-mirrored multi-direction sheets (`perspective`, `direction_strips`), stitches per-action strips, and exports PNG, Aseprite JSON, `.sprite`, `.aseprite`, preview, and GIF sheets. |
-| `sprite_compile` | Compiles `.sprite` specs into packed PNG sheets, standard Aseprite JSON manifests, `.aseprite` files, previews, and GIF animations. |
-| `music_synthesize` | Synthesizes, validates (`minChannels`, `minDurationSec`), and analyzes `.music` scores into sample-exact 16-bit 44.1 kHz stereo WAV files and optional track stems. |
-| `sfx_synthesize` | Synthesizes and validates `.sfx` cues or multi-cue `sfx "<name>"` banks into 16-bit 44.1 kHz stereo WAV files. |
-| `music_generate` | Generates 44.1 kHz stereo songs and soundtracks with Google Lyria 3 models. |
+| `sprite_normalize` | Normalizes native-RGBA or chroma-key sprite sheets, stabilizes frames (`stabilize`, `lock_head`), measures honest Gait QC (`gait_qc`, `head_ratio`), assembles auto-mirrored multi-direction sheets (`perspective`, `direction_strips`), stitches per-action strips, and exports PNG, Aseprite JSON, `.aseprite`, preview, and GIF sheets. |
 
-Games embed all baked `.png`, `.json`, `.wav`, and `.mp3` files with Go's `//go:embed`, so compiled binaries and `game.wasm` run with zero external file I/O.
+Games embed baked `.png` and `.json` assets with Go's `//go:embed`, so compiled binaries and `game.wasm` run with zero external file I/O.
 
 ## Local development and testing
 

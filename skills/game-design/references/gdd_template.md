@@ -44,25 +44,11 @@
 - **Sprite Resolution Tier**:
   - `[ ]` **Native 2D HD (`256x256` or `512x512` per frame)**: Smooth outlines and full-resolution detail.
   - `[ ]` **Retro Pixel Art (`32x32` or `64x64` per frame)**: Crisp pixel grid with binary alpha edges.
-- **Selected Visual Pipeline Mode**: `[Path A: Nano Banana 3 RGBA + sprite_normalize | Path B: Pure-Code .sprite DSL | Path C: Hybrid Pipeline]`
-  - **AI Assets (`image_generate` with `nano-banana-3` + `sprite_normalize`)**: [e.g., Hero Character Sheet -> custom `WxH` native-RGBA per-action strips (`1024x256`, `background: "transparent"`), one-shot parallax layer decomposition, binary-masked prop edits, layered SVG title screen]
-  - **Pure-Code `.sprite` DSL Assets (`sprite_compile`)**: [e.g., Seamless level tilesets, geometric enemies, projectiles, pickups, and props authored in `.sprite` SDF/pixel DSL]
+- **Selected Visual Pipeline Mode**: `[Path A: True Pixel Art (image_generate + pixel_process + sprite_normalize) | Path B: 2D HD (image_generate + sprite_animate + sprite_normalize)]`
+  - **AI Assets (`image_generate` with `nano-banana-3` + `sprite_animate` + `sprite_normalize`)**: [e.g., Hero Character Sheet -> motion clips or native-RGBA per-action strips, parallax layers, binary-masked edits, layered SVG title screen]
 - **Entity Animation Motion Tags (`AnimationController`)**:
   - **Player / Primary Unit**: [e.g., `idle`, `walk`, `run`, `jump`, `fall`, `attack`, `hit`, `death`]
   - **Enemies / Interactive Pieces**: [e.g., `idle`, `move`, `attack`, `hit`, `death` or `idle`, `hover`, `match`, `clear`]
-
-## Audio and music pipeline (`procedural-sfx`, `procedural-music`, `lyria`)
-
-- **Selected Audio Pipeline Mode**: `[Pure-Code Procedural (.sfx + .music) | Hybrid (.sfx + lyria) | AI Music + Procedural SFX]`
-- **Sound Effects (`procedural-sfx` `.sfx` DSL via `sfx_synthesize`)**:
-  - **Gameplay / Combat**: [e.g., `jump_arcade`, `laser_arcade`, `sword_clash`, `hit_punch`, `explosion_deep`]
-  - **Pickups & Progression**: [e.g., `coin_pickup`, `gem_shimmer`, `powerup_fanfare`]
-  - **UI & Menus**: [e.g., `ui_select`, `ui_confirm`, `ui_error`]
-- **Background Music (`procedural-music` `.music` DSL via `music_synthesize` or `lyria` via `music_generate`)**:
-  - **Tempo, Time Signature & Key**: [e.g., `tempo allegro 138`, `4/4`, `C Minor`]
-  - **Synthesis Engine & Palette**:
-    - `[ ]` **`procedural-music` Default (Pure-Go SEGA YM2612 4-Op FM + SN76489 PSG)**: Zero-asset 16-bit stereo PCM soundtrack (`8 to 12+` channels with sub-bass/bass anchored in `C1` to `C2`).
-    - `[ ]` **`lyria` AI Studio Tracks (`music_generate`)**: 44.1 kHz stereo tracks (`lyria-3.5`, `lyria-3-pro-preview`, or `lyria-3-clip-preview`).
 
 ## Scene flow and UI/HUD layout
 

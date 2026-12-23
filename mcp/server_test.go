@@ -203,7 +203,7 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		t.Fatalf("expected server Resources capability to be advertised, got %+v", initRes.Capabilities)
 	}
 
-	// 1. Verify all 6 model-only asset tools + 6 Playtest MCP App tools are registered
+	// 1. Verify strictly the 4 model-only Sprite Studio tools + open_playtest + app-only Playtest tools are registered
 	toolsRes, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
@@ -213,14 +213,10 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		byName[tool.Name] = tool
 	}
 	modelOnlyTools := []string{
-		"music_synthesize",
-		"sfx_synthesize",
-		"sprite_compile",
 		"sprite_normalize",
 		"pixel_process",
 		"sprite_animate",
 		"image_generate",
-		"music_generate",
 	}
 	appOnlyTools := []string{
 		"playtest_get_state",
@@ -246,7 +242,14 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"playtest_sprite_project_load",
 		"playtest_pixel_process",
 	}
-	for _, removed := range []string{"playtest_resolve_workspace", "playtest_sprite_load"} {
+	for _, removed := range []string{
+		"playtest_resolve_workspace",
+		"playtest_sprite_load",
+		"music_synthesize",
+		"sfx_synthesize",
+		"sprite_compile",
+		"music_generate",
+	} {
 		if _, exists := byName[removed]; exists {
 			t.Fatalf("removed tool %q must not be registered", removed)
 		}
@@ -288,23 +291,11 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		t.Fatalf("open_playtest aux_pane entrypoint must set hideFloatingComposer=true, got %s (err=%v)", string(openMetaBytes), err)
 	}
 
-	for _, mediaTool := range []string{"image_generate", "music_generate", "sprite_animate"} {
+	for _, mediaTool := range []string{"image_generate", "sprite_animate"} {
 		tool := byName[mediaTool]
 		schemaMap, ok := tool.InputSchema.(map[string]any)
 		if !ok {
 			t.Fatalf("%s InputSchema is not a map: %T", mediaTool, tool.InputSchema)
-		}
-		reqRaw, _ := schemaMap["required"].([]any)
-		var reqFields []string
-		for _, r := range reqRaw {
-			if s, ok := r.(string); ok {
-				reqFields = append(reqFields, s)
-			}
-		}
-		if mediaTool == "music_generate" {
-			if !slices.Contains(reqFields, "prompt") || !slices.Contains(reqFields, "outPath") || len(reqFields) != 2 {
-				t.Fatalf("%s unexpected required fields: %v", mediaTool, reqFields)
-			}
 		}
 		if props, ok := schemaMap["properties"].(map[string]any); ok {
 			if _, hasProj := props["project"]; hasProj {
@@ -328,115 +319,7 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 
 	tmpDir := t.TempDir()
 
-	// 2. sfx_synthesize (valid + invalid syntax returning IsError=true)
-	sfxWav := filepath.Join(tmpDir, "laser.wav")
-	sfxRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "sfx_synthesize",
-		Arguments: map[string]any{
-			"filePath":   filepath.Join("..", "tests", "fixtures", "sfx", "laser_arcade.sfx"),
-			"outWavPath": sfxWav,
-		},
-	})
-	if err != nil {
-		t.Fatalf("sfx_synthesize CallTool failed: %v", err)
-	}
-	if _, statErr := os.Stat(sfxWav); statErr != nil {
-		t.Fatalf("expected WAV output at %q: %v", sfxWav, statErr)
-	}
-	sfxReport := decodeStructured[map[string]any](t, sfxRes)
-	if sfxReport["passed"] != true {
-		t.Fatalf("expected laser_arcade.sfx to pass, got %+v", sfxReport)
-	}
-	assertHasTextContent(t, "sfx_synthesize", sfxRes)
-
-	badSfxRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "sfx_synthesize",
-		Arguments: map[string]any{
-			"dsl": "title \"Broken\"\ntype sfx\ninst b wave=nope vol=0.5\ntrack main b: A4:100ms\n",
-		},
-	})
-	if err != nil {
-		t.Fatalf("bad sfx_synthesize CallTool failed: %v", err)
-	}
-	if errTxt := callToolErrorText(t, badSfxRes); !strings.Contains(errTxt, "unsupported wave type") {
-		t.Fatalf("expected broken sfx DSL to return IsError=true, got %q", errTxt)
-	}
-
-	// 3. music_synthesize (with folded minChannels / minDurationSec validation)
-	musicWav := filepath.Join(tmpDir, "song.wav")
-	musicStems := filepath.Join(tmpDir, "song.stems")
-	musicDSL := `
-title "MCP Test Song"
-type song
-bpm 120
-time 4/4
-inst lead wave=ym2612_brass vol=0.16 pan=-0.20
-inst bass wave=ym2612_bass  vol=0.20 pan=0.00
-track ch1 lead: C5:4 E5:4 G5:4 C6:4
-track ch2 bass: C2:4 C2:4 G1:4 G1:4
-`
-	musicRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "music_synthesize",
-		Arguments: map[string]any{
-			"dsl":          musicDSL,
-			"soloTracks":   []string{"ch1"},
-			"outWavPath":   musicWav,
-			"outStemsPath": musicStems,
-		},
-	})
-	if err != nil {
-		t.Fatalf("music_synthesize CallTool failed: %v", err)
-	}
-	if _, statErr := os.Stat(musicWav); statErr != nil {
-		t.Fatalf("expected music WAV output: %v", statErr)
-	}
-	if _, statErr := os.Stat(musicStems); statErr != nil {
-		t.Fatalf("expected music stems output: %v", statErr)
-	}
-	musicReport := decodeStructured[map[string]any](t, musicRes)
-	if musicReport["passed"] != true {
-		t.Fatalf("expected music_synthesize to pass, got %+v", musicReport)
-	}
-	assertHasTextContent(t, "music_synthesize", musicRes)
-
-	valRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "music_synthesize",
-		Arguments: map[string]any{
-			"filePath":       filepath.Join("..", "tests", "fixtures", "music", "battle_theme.music"),
-			"minChannels":    8,
-			"minDurationSec": 30,
-		},
-	})
-	if err != nil {
-		t.Fatalf("music_synthesize(battle_theme) CallTool failed: %v", err)
-	}
-	valReport := decodeStructured[map[string]any](t, valRes)
-	if valReport["passed"] != true {
-		t.Fatalf("expected battle_theme.music validation to pass, got %+v", valReport)
-	}
-
-	// 4. sprite_compile
-	compPng := filepath.Join(tmpDir, "compiled.png")
-	compRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "sprite_compile",
-		Arguments: map[string]any{
-			"filePath":   filepath.Join("..", "tests", "fixtures", "sprite", "black_cat_anime.sprite"),
-			"outPngPath": compPng,
-		},
-	})
-	if err != nil {
-		t.Fatalf("sprite_compile CallTool failed: %v", err)
-	}
-	if _, statErr := os.Stat(compPng); statErr != nil {
-		t.Fatalf("expected compiled PNG output: %v", statErr)
-	}
-	compReport := decodeStructured[map[string]any](t, compRes)
-	if compReport["passed"] != true {
-		t.Fatalf("expected sprite_compile to pass, got %+v", compReport)
-	}
-	assertHasTextContent(t, "sprite_compile", compRes)
-
-	// 7. sprite_normalize
+	// 2. sprite_normalize
 	normPng := filepath.Join(tmpDir, "normalized.png")
 	normRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "sprite_normalize",
@@ -459,7 +342,7 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	}
 	assertHasTextContent(t, "sprite_normalize", normRes)
 
-	// 6. image_generate & music_generate fail-fast validation and auth errors
+	// 3. image_generate fail-fast validation and auth errors
 	// (connectInMemoryMCP already isolated HOME, gcloud config, ADC, and all auth env vars.)
 
 	badImgRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -507,74 +390,10 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 		t.Fatalf("expected fail-fast auth error, got %q", errTxt)
 	}
 
-	badMusRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "music_generate",
-		Arguments: map[string]any{
-			"prompt":  "synthwave boss theme",
-			"model":   "lyria-002",
-			"outPath": filepath.Join(tmpDir, "boss.mp3"),
-		},
-	})
-	if err != nil {
-		t.Fatalf("music_generate CallTool failed: %v", err)
-	}
-	if errTxt := callToolErrorText(t, badMusRes); !strings.Contains(errTxt, "retired model") {
-		t.Fatalf("expected retired Lyria model error, got %q", errTxt)
-	}
-
-	badMusRes2, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "music_generate",
-		Arguments: map[string]any{
-			"prompt":  "arcade loop",
-			"model":   "lyria-3-clip",
-			"outPath": filepath.Join(tmpDir, "loop.wav"),
-		},
-	})
-	if err != nil {
-		t.Fatalf("music_generate CallTool failed: %v", err)
-	}
-	if errTxt := callToolErrorText(t, badMusRes2); !strings.Contains(errTxt, "lyria-3.5") {
-		t.Fatalf("expected wav model guard error, got %q", errTxt)
-	}
-
-	noAuthMusRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "music_generate",
-		Arguments: map[string]any{
-			"prompt":  "arcade loop",
-			"outPath": filepath.Join(tmpDir, "loop.mp3"),
-		},
-	})
-	if err != nil {
-		t.Fatalf("music_generate CallTool failed: %v", err)
-	}
-	if errTxt := callToolErrorText(t, noAuthMusRes); !strings.Contains(errTxt, "Gemini API key") || !strings.Contains(errTxt, "Gemini Enterprise") {
-		t.Fatalf("expected fail-fast auth error, got %q", errTxt)
-	}
-
-	// End-to-end MCP tool call roundtrip for image_generate and music_generate
+	// End-to-end MCP tool call roundtrip for image_generate
 	pngData := makeMinimalPNG(t, 8, 6)
-	mp3Data := []byte("ID3-mock-mp3")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var reqBody map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&reqBody)
-		modelName, _ := reqBody["model"].(string)
-
 		w.Header().Set("Content-Type", "application/json")
-		if strings.HasPrefix(modelName, "lyria") {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":     "mcp-mus-1",
-				"status": "completed",
-				"steps": []any{
-					map[string]any{
-						"type": "model_output",
-						"content": []any{
-							map[string]any{"type": "audio", "data": base64.StdEncoding.EncodeToString(mp3Data), "mime_type": "audio/mp3"},
-						},
-					},
-				},
-			})
-			return
-		}
 		if strings.Contains(r.URL.Path, "generateContent") {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"candidates": []any{
@@ -637,23 +456,6 @@ track ch2 bass: C2:4 C2:4 G1:4 G1:4
 	if !ok || len(sourcesSlice) != 0 {
 		t.Fatalf("expected non-nil empty groundingSources array, got %#v", imgReport["groundingSources"])
 	}
-
-	musOut := filepath.Join(tmpDir, "gen_theme.mp3")
-	musCallRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "music_generate",
-		Arguments: map[string]any{
-			"prompt":  "16-bit dungeon loop",
-			"outPath": musOut,
-		},
-	})
-	if err != nil {
-		t.Fatalf("music_generate CallTool failed: %v", err)
-	}
-	musReport := decodeStructured[map[string]any](t, musCallRes)
-	if musReport["format"] != "mp3" || musReport["bytesWritten"] != float64(len(mp3Data)) {
-		t.Fatalf("unexpected music report: %+v", musReport)
-	}
-	assertHasTextContent(t, "music_generate", musCallRes)
 }
 
 func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {

@@ -30,7 +30,7 @@ Validates local environment prerequisites for Antigravity 2D Game Studio:
   - node (Node.js 18+ runtime for bin/launch.mjs and Playtest MCP App UI builds)
   - godoctor (Optional/Recommended: Go verification, linting, and mutation testing)
   - kungfu (Optional/Recommended: On-demand agent skills gateway)
-  - gemini auth (Optional: Gemini API or Vertex AI / Gemini Enterprise credentials in plugin_data/.env for image_generate, sprite_animate, and music_generate)
+  - gemini auth (Optional: Gemini API or Vertex AI / Gemini Enterprise credentials in plugin_data/.env for image_generate and sprite_animate)
 EOF
   exit 0
 fi
@@ -161,7 +161,7 @@ else
     "Optional: 'go install github.com/danicat/kungfu@latest'"
 fi
 
-# 6. Check Gemini / Vertex AI Auth (Optional, for image_generate, sprite_animate, and music_generate)
+# 6. Check Gemini / Vertex AI Auth (Optional, for image_generate and sprite_animate)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PLUGIN_DATA_DIR="${PLUGIN_DATA:-}"

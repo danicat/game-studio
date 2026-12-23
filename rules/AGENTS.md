@@ -1,6 +1,6 @@
 # Game Studio Agent Rules
 
-This workspace uses the **Game Studio** plugin (`game-studio`) for Go and Ebitengine 2D game development, WebAssembly playtesting, Sprite Studio animation workflows, and procedural audio synthesis.
+This workspace uses the **Game Studio** plugin (`game-studio`) for Go and Ebitengine 2D game development, WebAssembly playtesting, and Sprite Studio animation workflows.
 
 1. **Always pass this conversation's explicit workspace to `open_playtest`**: Whenever opening Game Studio or responding to a `[Game Studio · Connect Workspace]` message from the side pane, call `open_playtest` with this conversation's exact active workspace or linked Git worktree path, and forward any `bind_token` included in the message so an already-open side-pane tab binds in place. Never guess another repository path. If no active workspace is attached to this conversation when replying to `[Game Studio · Connect Workspace]`, immediately call `open_playtest` with the received `bind_token` and `bind_error: "No active workspace is attached to this conversation. Open a project folder or continue in unbound mode."` so the side pane unlocks right away with an inline notice instead of waiting for timeout.
 2. **Keep credentials out of chat**: Never ask the user to paste raw API keys or tokens into chat. Direct App AI setup or credential changes to Game Studio's **Configure App AI** screen (reachable via Settings `⌘,` or when triggering an App AI feature) or the `node bin/launch.mjs setup auth` CLI.

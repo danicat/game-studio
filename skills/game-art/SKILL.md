@@ -5,19 +5,18 @@ description: >
   game-studio. Routes deep pixel craft to pixel-art, motion and rigging to
   sprite-animation, and multi-plane stages and shaders to scene-craft, while
   covering Character Sheets, 2D HD art, Nano Banana 3 (image_generate),
-  editable layered SVG UI, upscaling, uniform sprite_normalize atlases, and
-  procedural .sprite DSL (sprite_compile).
+  editable layered SVG UI, upscaling, and uniform sprite_normalize atlases.
 license: Apache-2.0
 metadata:
   category: game-dev
-  tags: "sprites, art, art-direction, nano-banana-3, 2d-hd, svg, sprite-compile, sprite-normalize, router"
+  tags: "sprites, art, art-direction, nano-banana-3, 2d-hd, svg, sprite-normalize, router"
   author: Daniela Petruzalek (daniela@danicat.dev)
   version: "0.10.0"
 ---
 
 # Game Art: 2D Art Direction and Asset Router (`game-art`)
 
-Use `game-art` as the visual entry point for Phase 2 of any 2D Go and Ebitengine game. It establishes universal art-direction rules, covers **2D HD art**, **editable layered SVG UI**, **Nano Banana 3 (`image_generate`)**, **uniform atlas packing (`sprite_normalize`)**, and **procedural `.sprite` DSL (`sprite_compile`)**, and routes specialist craft directly to three companion skills.
+Use `game-art` as the visual entry point for Phase 2 of any 2D Go and Ebitengine game. It establishes universal art-direction rules, covers **2D HD art**, **editable layered SVG UI**, **Nano Banana 3 (`image_generate`)**, and **uniform atlas packing (`sprite_normalize`)**, and routes specialist craft directly to three companion skills.
 
 ---
 
@@ -27,10 +26,10 @@ Load the matching specialist skill whenever a task goes beyond a quick single-as
 
 | Visual Task | Load Skill | Primary MCP Tools |
 | :--- | :--- | :--- |
-| **Low-res pixel art (`8px` to `128px`)**: curves, outlines, hue-shifted palettes, Mega Drive `RGB333`, Bayer dithering, autotiles, pixel fonts, CLUT liquid/fire FX, Virtual-Pixel Block Law extraction | **`pixel-art`** | `image_generate`, `pixel_process`, `sprite_compile` |
-| **Animation & rigging**: gait curves, multi-dir `side2`/`topdown4`/`iso8` pixel humanoids, Pilot Gate, Omni 1.2 Flash 2D HD / creature / boss motion, NPC `propScope`, props, honest Gait QC | **`sprite-animation`** | `sprite_animate`, `image_generate`, `pixel_process`, `sprite_normalize`, `sprite_compile` |
+| **Low-res pixel art (`8px` to `128px`)**: curves, outlines, hue-shifted palettes, Mega Drive `RGB333`, Bayer dithering, autotiles, pixel fonts, CLUT liquid/fire FX, Virtual-Pixel Block Law extraction | **`pixel-art`** | `image_generate`, `pixel_process` |
+| **Animation & rigging**: gait curves, multi-dir `side2`/`topdown4`/`iso8` pixel humanoids, Pilot Gate, Omni 1.2 Flash 2D HD / creature / boss motion, NPC `propScope`, props, honest Gait QC | **`sprite-animation`** | `sprite_animate`, `image_generate`, `pixel_process`, `sprite_normalize` |
 | **Multi-plane stages & 2D FX**: `z-far`/`z-mid`/`z-play`/`z-near` parallax continuity, half-width offset seam healing, figure-ground luminance/LOD hierarchy, Kage normal-map lighting, blend modes, rotation rules | **`scene-craft`** | `image_generate`, `pixel_process` |
-| **Character Sheets, 2D HD key art, upscaling, layered SVG UI/HUDs, `.sprite` DSL, and Master Atlas packing** | **`game-art`** *(this skill)* | `image_generate`, `sprite_normalize`, `sprite_compile`, `open_playtest` |
+| **Character Sheets, 2D HD key art, upscaling, layered SVG UI/HUDs, and Master Atlas packing** | **`game-art`** *(this skill)* | `image_generate`, `sprite_normalize`, `open_playtest` |
 
 ---
 
@@ -68,7 +67,7 @@ Only **Gemini Nano Banana 3** (`nano-banana-3` / `gemini-nano-banana-3`) is supp
 
 ---
 
-## 4. 2D HD art, editable SVG UI, and `.sprite` DSL
+## 4. 2D HD art, editable SVG UI, and Master Atlas packing
 
 ### Native 2D HD sprites, portraits, and key art
 - Target `frameWidth >= 128` (`256x256` or `512x512` for hero fighters and bosses) with `pixelArt: false` in `sprite_normalize`.
@@ -78,15 +77,10 @@ Only **Gemini Nano Banana 3** (`nano-banana-3` / `gemini-nano-banana-3`) is supp
 
 ### Editable layered SVG UI, HUDs, and logos
 - Call `image_generate` with `task: "svg_layering"` and `outDir` (or `outPath`) to generate crisp title logos, menu panels, dialogue frames, and vector HUD badges containing live editable `<text>` elements alongside a flattened PNG preview.
-- Keep pixel-art 9-slice frames and bitmap fonts in `pixel-art` / `sprite_compile` so retro HUDs match the virtual pixel grid.
+- Keep pixel-art 9-slice frames and bitmap fonts grid-snapped via `pixel-art` / `pixel_process` so retro HUDs match the virtual pixel grid.
 
-### Procedural `.sprite` DSL (`sprite_compile`)
-- Use `sprite_compile` for deterministic pixel-art tilesets, UI 9-slice panels, geometric projectiles, pickups, and sheet slicing.
-- Author `.sprite` scripts using 4-step hue-shifted `ramp` definitions, SDF primitives, and frame tags (`tag idle frames=0..3 loop=forward`).
-- `sprite_compile` validates QA metrics before writing outputs and fails fast on out-of-range tags.
-- Full DSL grammar and binary `.aseprite` details:
-  - [`references/dsl-reference.md`](references/dsl-reference.md)
-  - [`references/aseprite_format.md`](references/aseprite_format.md)
+### Binary `.aseprite` export details
+- [`references/aseprite_format.md`](references/aseprite_format.md)
 
 ### Example `sprite_normalize` Master Atlas call
 
