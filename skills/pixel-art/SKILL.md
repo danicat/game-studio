@@ -12,7 +12,7 @@ metadata:
   category: game-dev
   tags: "pixel-art, palettes, dithering, autotiles, rgb333, clut, pixel-process, sprites, ui, fonts"
   author: Daniela Petruzalek (daniela@danicat.dev)
-  version: "0.11.0"
+  version: "0.11.1"
 ---
 
 # Pixel Art Craft and Native-Pitch Extraction (`pixel-art`)

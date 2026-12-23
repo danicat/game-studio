@@ -12,7 +12,7 @@ metadata:
   category: game-dev
   tags: "ebitengine, go, games, 2d, wasm, shaders, testing, animation, audio"
   author: Daniela Petruzalek (daniela@danicat.dev)
-  version: "0.11.0"
+  version: "0.11.1"
 ---
 
 # Ebitengine 2D Game Engineering (`ebitengineer`)

@@ -11,7 +11,7 @@ metadata:
   category: game-dev
   tags: "sprites, art, art-direction, nano-banana-3, 2d-hd, svg, sprite-normalize, router"
   author: Daniela Petruzalek (daniela@danicat.dev)
-  version: "0.11.0"
+  version: "0.11.1"
 ---
 
 # Game Art: 2D Art Direction and Asset Router (`game-art`)
