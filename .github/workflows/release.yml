@@ -81,14 +81,10 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - leg: darwin-arm64
+          - leg: darwin
             runs_on: macos-latest
             cgo: '1'
-            targets: 'darwin/arm64'
-          - leg: darwin-amd64
-            runs_on: macos-latest
-            cgo: '1'
-            targets: 'darwin/amd64'
+            targets: 'darwin/arm64 darwin/amd64'
           - leg: linux
             runs_on: ubuntu-latest
             cgo: '0'
