@@ -94,45 +94,50 @@ if [ -z "$VERSION" ]; then
   fi
 fi
 
-ARCHIVE_VER="${VERSION#v}"
-ARCHIVE_NAME="game-studio_${ARCHIVE_VER}_${OS}_${ARCH}.tar.gz"
+ARCHIVE_NAME="game-studio-${VERSION}.tar.gz"
+BINARY_ASSET="game-studio-mcp-${VERSION}-${OS}-${ARCH}"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Downloading ${ARCHIVE_NAME} (${VERSION})..."
+verify_sha256() {
+  local asset_name="$1"
+  local file_path="$2"
+  local expected_sha actual_sha
+  expected_sha="$(awk -v name="$asset_name" '$2 == name { print $1 }' "${TMP_DIR}/checksums.txt")"
+  if [ -z "$expected_sha" ]; then
+    echo "ERROR: Checksum entry for '${asset_name}' not found in checksums.txt." >&2
+    exit 1
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    actual_sha="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$file_path" | awk '{print $1}')"
+  else
+    echo "ERROR: Neither shasum nor sha256sum is installed; cannot verify download integrity." >&2
+    exit 1
+  fi
+  if [ "$actual_sha" != "$expected_sha" ]; then
+    echo "ERROR: SHA-256 mismatch for ${asset_name} (expected ${expected_sha}, got ${actual_sha})." >&2
+    exit 1
+  fi
+}
+
+echo "Downloading ${ARCHIVE_NAME} and ${BINARY_ASSET} (${VERSION})..."
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE_NAME}" "${BASE_URL}/${ARCHIVE_NAME}"
+curl -fsSL -o "${TMP_DIR}/${BINARY_ASSET}" "${BASE_URL}/${BINARY_ASSET}"
 curl -fsSL -o "${TMP_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"
 
-EXPECTED_SHA="$(awk -v name="$ARCHIVE_NAME" '$2 == name { print $1 }' "${TMP_DIR}/checksums.txt")"
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "ERROR: Checksum entry for '${ARCHIVE_NAME}' not found in checksums.txt." >&2
-  exit 1
-fi
-
-if command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
-elif command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
-else
-  echo "ERROR: Neither shasum nor sha256sum is installed; cannot verify download integrity." >&2
-  exit 1
-fi
-
-if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  echo "ERROR: SHA-256 mismatch for ${ARCHIVE_NAME} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})." >&2
-  exit 1
-fi
+verify_sha256 "$ARCHIVE_NAME" "${TMP_DIR}/${ARCHIVE_NAME}"
+verify_sha256 "$BINARY_ASSET" "${TMP_DIR}/${BINARY_ASSET}"
 
 STAGE_DIR="${TMP_DIR}/stage"
 mkdir -p "$STAGE_DIR"
 tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "$STAGE_DIR"
 
-if [ ! -f "${STAGE_DIR}/bin/game-studio-mcp" ]; then
-  echo "ERROR: Extracted archive is missing bin/game-studio-mcp." >&2
-  exit 1
-fi
+mkdir -p "${STAGE_DIR}/bin"
+mv "${TMP_DIR}/${BINARY_ASSET}" "${STAGE_DIR}/bin/game-studio-mcp"
 chmod +x "${STAGE_DIR}/bin/game-studio-mcp"
 
 if [ -f "${STAGE_DIR}/bin/launch.mjs" ]; then

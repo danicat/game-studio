@@ -25,7 +25,7 @@ Optional checks emit `WARN` rather than `FAIL`, so `./scripts/check_env.sh` stil
 
 ## `install.sh`
 
-Downloads a prebuilt `game-studio` release archive from GitHub Releases (macOS or Linux, `arm64` or `amd64`), verifies its SHA-256 checksum against `checksums.txt`, sets executable permissions on `bin/game-studio-mcp` and `bin/launch.mjs` while preserving `bin/launch.config.json`, and installs the plugin into `~/.gemini/config/plugins/game-studio`:
+Downloads the `game-studio` plugin archive (`game-studio-<tag>.tar.gz`) and prebuilt MCP binary (`game-studio-mcp-<tag>-<os>-<arch>`) from GitHub Releases (macOS or Linux, `arm64` or `amd64`), verifies both SHA-256 checksums against `checksums.txt`, sets executable permissions on `bin/game-studio-mcp` and `bin/launch.mjs` while preserving `bin/launch.config.json`, and installs the plugin into `~/.gemini/config/plugins/game-studio`:
 
 ```bash
 ./scripts/install.sh

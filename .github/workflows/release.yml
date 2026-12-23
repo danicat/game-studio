@@ -18,177 +18,25 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Resolve release version
-        id: version
-        shell: bash
-        run: python3 scripts/package_release.py resolve-version --github-output
-
-      - name: Verify manifest version parity
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: python3 scripts/package_release.py verify-manifest --version "$VERSION"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-
-      - name: Verify committed MCP App UI assets are up to date
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci --prefer-offline --no-audit --no-fund
-          npm run build:mcp:ui
-          git diff --exit-code mcp/playtest/assets/app.html mcp/playtest/assets/runner.html
-
-      - name: Check bin/launch.mjs matches pinned mcp-app-kit launcher
-        shell: bash
-        env:
-          KIT_SHA: 9ee517130c2d7a4133d04948f5f48b6830cb3ca4 # danicat/mcp-app-kit v0.3.2
-        run: |
-          set -euo pipefail
-          CANONICAL="${RUNNER_TEMP}/canonical-launch.mjs"
-          curl -fsSL "https://raw.githubusercontent.com/danicat/mcp-app-kit/${KIT_SHA}/distribution/bin/launch.mjs" -o "$CANONICAL"
-          cmp -s bin/launch.mjs "$CANONICAL" || {
-            echo "ERROR: bin/launch.mjs diverges from danicat/mcp-app-kit@${KIT_SHA}" >&2
-            diff -u "$CANONICAL" bin/launch.mjs || true
-            exit 1
-          }
-
-  build:
-    # Pure-Go (CGO_ENABLED=0) cross-builds for all 6 release targets in parallel on Linux.
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: true
-      matrix:
-        goos: [darwin, linux, windows]
-        goarch: [amd64, arm64]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Resolve release version
-        id: version
-        shell: bash
-        run: python3 scripts/package_release.py resolve-version --github-output
-
-      - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: 'mcp/go.mod'
-          cache-dependency-path: mcp/go.sum
-
-      - name: Cache per-target Go build layer
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/gocache-${{ matrix.goos }}-${{ matrix.goarch }}
-          key: release-gocache-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('mcp/go.mod', 'mcp/go.sum') }}
-
-      - name: Build and package target
-        shell: bash
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: '0'
-          GOCACHE: ${{ runner.temp }}/gocache-${{ matrix.goos }}-${{ matrix.goarch }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$GOCACHE"
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then
-            EXT=".exe"
-          fi
-          BIN_OUT="${RUNNER_TEMP}/game-studio-mcp-${GOOS}-${GOARCH}${EXT}"
-          go build -C mcp -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$BIN_OUT" .
-          python3 scripts/package_release.py package \
-            --version "$VERSION" \
-            --os "$GOOS" \
-            --arch "$GOARCH" \
-            --binary "$BIN_OUT" \
-            --out-dir release-dist
-
-      - name: Upload target artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: release-dist/*
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    needs: [verify, build]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Resolve release version
-        id: version
-        shell: bash
-        run: python3 scripts/package_release.py resolve-version --github-output
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: release-dist
-
-      - name: Verify archives and generate checksums
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: python3 scripts/package_release.py verify-dist --version "$VERSION" --dist-dir release-dist
-
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-dist/* --clobber
-          else
-            RELEASE_ARGS=("$TAG" release-dist/* --title "$TAG" --generate-notes)
-            if [[ "$VERSION" == *-* ]]; then
-              RELEASE_ARGS+=(--prerelease)
-            fi
-            gh release create "${RELEASE_ARGS[@]}"
-          fi
-
-      - name: Dry-run summary (non-tag or workflow_dispatch)
-        if: "!(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))"
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          echo "Dry-run verified for v${VERSION} (event: ${GITHUB_EVENT_NAME}, ref: ${GITHUB_REF})."
-          cat release-dist/checksums.txt
+  release:
+    uses: danicat/mcp-app-kit/.github/workflows/release-go.yml@20899330d2f39bc2bed5fe01f0bbf10779791a11
+    with:
+      go-version: '1.26'
+      go-dir: 'mcp'
+      node-version: '22'
+      cmd-path: '.'
+      binary-name: 'game-studio-mcp'
+      ldflags: '-s -w -X main.version=${VERSION}'
+      ui-dir: '.'
+      ui-build-cmd: 'npm ci && npm run build:mcp:ui'
+      required-files: 'plugin.json,mcp_config.json,rules/AGENTS.md,bin/launch.mjs,bin/launch.config.json,assets/logo.svg'
+      smoke-args: '--version'
