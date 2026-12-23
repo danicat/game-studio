@@ -285,3 +285,140 @@ func TestValidatePathNonExistentNestedUnderHome(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizePathURIsAndTildeExpansion(t *testing.T) {
+	fakeHome := isolatePathjailTestEnv(t)
+
+	// Empty and whitespace paths fail fast.
+	for _, raw := range []string{"", "   \t\n"} {
+		if _, err := NormalizePath(raw, ""); err == nil {
+			t.Fatalf("expected empty path %q to fail", raw)
+		}
+	}
+
+	// file:// URI handling (valid, localhost, percent-encoded, invalid host, empty path, bad escape).
+	if runtime.GOOS != "windows" {
+		got, err := NormalizePath("file:///tmp/my%20game/assets/hero.png", "")
+		if err != nil || got != "/tmp/my game/assets/hero.png" {
+			t.Fatalf("expected decoded file:// URI, got %q err=%v", got, err)
+		}
+		gotLocal, err := NormalizePath("file://localhost/tmp/game", "")
+		if err != nil || gotLocal != "/tmp/game" {
+			t.Fatalf("expected file://localhost URI to pass, got %q err=%v", gotLocal, err)
+		}
+		for _, badURI := range []string{
+			"file://evil.example/etc/passwd",
+			"file://",
+			"file:///tmp/%ZZbad",
+		} {
+			if _, err := NormalizePath(badURI, ""); err == nil {
+				t.Fatalf("expected invalid file:// URI %q to fail", badURI)
+			}
+		}
+	}
+
+	// ~/subdir expansion resolves under $HOME.
+	gotHomeSub, err := NormalizePath("~/projects/hero.png", "")
+	wantHomeSub := filepath.Join(fakeHome, "projects", "hero.png")
+	if err != nil || gotHomeSub != wantHomeSub {
+		t.Fatalf("expected ~/ expansion %q, got %q err=%v", wantHomeSub, gotHomeSub, err)
+	}
+	gotHomeOnly, err := NormalizePath("~", "")
+	if err != nil || gotHomeOnly != filepath.Clean(fakeHome) {
+		t.Fatalf("expected ~ to resolve to %q, got %q err=%v", fakeHome, gotHomeOnly, err)
+	}
+}
+
+func TestAllowedRootsDeduplicationAndBlockedRootFiltering(t *testing.T) {
+	fakeHome := isolatePathjailTestEnv(t)
+	projA := filepath.Join(fakeHome, "projA")
+	extraDir := filepath.Join(fakeHome, "plugin_data")
+	if err := os.MkdirAll(projA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// When env var is unset, AllowedRoots returns nil even with extraRoots.
+	if roots := AllowedRoots(extraDir); roots != nil {
+		t.Fatalf("expected nil AllowedRoots when env unset, got %v", roots)
+	}
+
+	// Blocked roots (/ and bare $HOME) are filtered out; duplicates are deduplicated; extraRoots are included.
+	sep := string(os.PathListSeparator)
+	blockedRoot := "/"
+	if runtime.GOOS == "windows" {
+		blockedRoot = filepath.VolumeName(fakeHome) + `\`
+	}
+	t.Setenv(EnvAllowedRoots, strings.Join([]string{blockedRoot, fakeHome, projA, projA}, sep))
+	roots := AllowedRoots(extraDir, extraDir)
+
+	hasProjA, hasExtra := false, false
+	for _, r := range roots {
+		if r == blockedRoot || r == filepath.Clean(fakeHome) {
+			t.Fatalf("blocked root %q leaked into AllowedRoots: %v", r, roots)
+		}
+		if r == filepath.Clean(projA) {
+			hasProjA = true
+		}
+		if r == filepath.Clean(extraDir) {
+			hasExtra = true
+		}
+	}
+	if !hasProjA || !hasExtra {
+		t.Fatalf("expected projA and extraDir in AllowedRoots, got %v", roots)
+	}
+	// Expect exactly 3 unique entries: projA, worktrees, extraDir.
+	if len(roots) != 3 {
+		t.Fatalf("expected 3 deduplicated roots, got %d: %v", len(roots), roots)
+	}
+}
+
+func TestValidateSubpathAndSafeFilenamePrefixBoundaries(t *testing.T) {
+	isolatePathjailTestEnv(t)
+	tmp := t.TempDir()
+	base := filepath.Join(tmp, "workspace")
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Target equal to baseDir itself (rel == ".") succeeds.
+	gotSelf, err := ValidateSubpath(base, ".")
+	if err != nil || gotSelf != filepath.Clean(base) {
+		t.Fatalf("expected ValidateSubpath(base, '.') == %q, got %q err=%v", base, gotSelf, err)
+	}
+
+	// Symlink inside baseDir pointing outside baseDir must be rejected.
+	outside := filepath.Join(tmp, "outside_secret")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(base, "escape")
+	if err := os.Symlink(outside, escapeLink); err == nil {
+		if _, err := ValidateSubpath(base, filepath.Join("escape", "secret.txt")); err == nil {
+			t.Fatal("expected symlink escaping baseDir to fail ValidateSubpath")
+		}
+	}
+
+	// Empty baseDir or blocked baseDir fails.
+	if _, err := ValidateSubpath("", "hero.png"); err == nil {
+		t.Fatal("expected empty baseDir to fail")
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := ValidateSubpath("/", "tmp/x"); err == nil {
+			t.Fatal("expected blocked root baseDir to fail")
+		}
+	}
+
+	// SafeFilenamePrefix: empty/whitespace returns "", "." is rejected, surrounding whitespace is trimmed.
+	if got, err := SafeFilenamePrefix("   "); err != nil || got != "" {
+		t.Fatalf("expected empty trimmed prefix, got %q err=%v", got, err)
+	}
+	if got, err := SafeFilenamePrefix("  walk_cycle  "); err != nil || got != "walk_cycle" {
+		t.Fatalf("expected trimmed valid prefix, got %q err=%v", got, err)
+	}
+	if _, err := SafeFilenamePrefix("."); err == nil {
+		t.Fatal("expected single dot prefix '.' to fail")
+	}
+}
