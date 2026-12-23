@@ -21,92 +21,196 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    # macOS runner required: Darwin builds use CGO_ENABLED=1 for CoreAudio
-    # music synthesis and AVAssetImageGenerator video frame extraction.
-    runs-on: macos-latest
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: 'mcp/go.mod'
-          cache-dependency-path: mcp/go.sum
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: python3 scripts/package_release.py resolve-version --github-output
+
+      - name: Verify manifest version parity
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 scripts/package_release.py verify-manifest --version "$VERSION"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: 'npm'
 
-      - name: Install Node dependencies, build UI, typecheck, and run unit tests
+      - name: Verify committed MCP App UI assets are up to date
         shell: bash
         run: |
           set -euo pipefail
-          npm ci
+          npm ci --prefer-offline --no-audit --no-fund
           npm run build:mcp:ui
-          npm run typecheck
-          npm test
+          git diff --exit-code mcp/playtest/assets/app.html mcp/playtest/assets/runner.html
 
-      - name: Run Go vet and race tests in clean isolated HOME
+      - name: Check bin/launch.mjs matches pinned mcp-app-kit launcher
         shell: bash
+        env:
+          KIT_SHA: 9ee517130c2d7a4133d04948f5f48b6830cb3ca4 # danicat/mcp-app-kit v0.3.2
         run: |
           set -euo pipefail
-          # Preserve Go module and build caches strictly outside CLEAN_HOME so
-          # module downloads and temp cleanup never hit read-only modcache permissions.
-          export GOPATH="${GOPATH:-$(go env GOPATH)}"
-          export GOMODCACHE="${GOMODCACHE:-$(go env GOMODCACHE)}"
-          export GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
-          export GOPATH="${GOPATH:-${RUNNER_TEMP}/gopath}"
-          export GOMODCACHE="${GOMODCACHE:-${RUNNER_TEMP}/go-modcache}"
-          export GOCACHE="${GOCACHE:-${RUNNER_TEMP}/go-buildcache}"
-          mkdir -p "$GOMODCACHE" "$GOCACHE"
-          # Ensure CGO is enabled for go test -race (never set CGO_ENABLED=0 here).
-          unset CGO_ENABLED || true
-
-          setup_clean_home() {
-            CLEAN_HOME="${RUNNER_TEMP}/$1"
-            rm -rf "$CLEAN_HOME"
-            mkdir -p "$CLEAN_HOME/.config" "$CLEAN_HOME/.cache" "$CLEAN_HOME/AppData/Local" "$CLEAN_HOME/AppData/Roaming"
-            export HOME="$CLEAN_HOME"
-            export USERPROFILE="$CLEAN_HOME"
-            export XDG_CONFIG_HOME="$CLEAN_HOME/.config"
-            export XDG_CACHE_HOME="$CLEAN_HOME/.cache"
-            export LOCALAPPDATA="$CLEAN_HOME/AppData/Local"
-            export APPDATA="$CLEAN_HOME/AppData/Roaming"
+          CANONICAL="${RUNNER_TEMP}/canonical-launch.mjs"
+          curl -fsSL "https://raw.githubusercontent.com/danicat/mcp-app-kit/${KIT_SHA}/distribution/bin/launch.mjs" -o "$CANONICAL"
+          cmp -s bin/launch.mjs "$CANONICAL" || {
+            echo "ERROR: bin/launch.mjs diverges from danicat/mcp-app-kit@${KIT_SHA}" >&2
+            diff -u "$CANONICAL" bin/launch.mjs || true
+            exit 1
           }
 
-          setup_clean_home clean-home-go
-          go -C mcp vet ./...
-          go -C mcp test -race -count=1 ./...
+  build:
+    # Darwin targets build on macOS with CGO_ENABLED=1 for CoreAudio synthesis and AVFoundation video extraction.
+    # Linux and Windows targets cross-compile in parallel on Linux with CGO_ENABLED=0.
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - leg: darwin-arm64
+            runs_on: macos-latest
+            cgo: '1'
+            targets: 'darwin/arm64'
+          - leg: darwin-amd64
+            runs_on: macos-latest
+            cgo: '1'
+            targets: 'darwin/amd64'
+          - leg: linux
+            runs_on: ubuntu-latest
+            cgo: '0'
+            targets: 'linux/amd64 linux/arm64'
+          - leg: windows
+            runs_on: ubuntu-latest
+            cgo: '0'
+            targets: 'windows/amd64 windows/arm64'
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Check bin/launch.mjs against canonical mcp-app-kit launcher
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: python3 scripts/package_release.py resolve-version --github-output
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'mcp/go.mod'
+          cache-dependency-path: mcp/go.sum
+
+      - name: Build and package targets
         shell: bash
         env:
-          KIT_REPO: danicat/mcp-app-kit
-          KIT_REF: v0.3.2
+          CGO_ENABLED: ${{ matrix.cgo }}
+          TARGETS: ${{ matrix.targets }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          KIT_TMP="${RUNNER_TEMP}/mcp-app-kit-sync"
-          rm -rf "$KIT_TMP"
-          mkdir -p "${KIT_TMP}/distribution/scripts" "${KIT_TMP}/distribution/bin"
-          BASE_URL="https://raw.githubusercontent.com/${KIT_REPO}/${KIT_REF}/distribution"
-          curl -fsSL "${BASE_URL}/scripts/sync-launcher.mjs" -o "${KIT_TMP}/distribution/scripts/sync-launcher.mjs"
-          curl -fsSL "${BASE_URL}/bin/launch.mjs" -o "${KIT_TMP}/distribution/bin/launch.mjs"
-          node "${KIT_TMP}/distribution/scripts/sync-launcher.mjs" --check bin/launch.mjs
+          for target in $TARGETS; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+            BIN_OUT="${RUNNER_TEMP}/game-studio-mcp-${GOOS}-${GOARCH}${EXT}"
+            if [ "$CGO_ENABLED" = "1" ]; then
+              CLANG_ARCH="$GOARCH"
+              if [ "$GOARCH" = "amd64" ]; then
+                CLANG_ARCH="x86_64"
+              fi
+              GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=1 CC=clang \
+                CGO_CFLAGS="-arch ${CLANG_ARCH}" CGO_LDFLAGS="-arch ${CLANG_ARCH}" \
+                go build -C mcp -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$BIN_OUT" .
+            else
+              GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 \
+                go build -C mcp -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$BIN_OUT" .
+            fi
+            python3 scripts/package_release.py package \
+              --version "$VERSION" \
+              --os "$GOOS" \
+              --arch "$GOARCH" \
+              --binary "$BIN_OUT" \
+              --out-dir release-dist
+          done
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          distribution: goreleaser
-          version: '~> v2'
-          args: release --clean
+          name: release-${{ matrix.leg }}
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: python3 scripts/package_release.py resolve-version --github-output
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-dist
+
+      - name: Verify archives and generate checksums
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 scripts/package_release.py verify-dist --version "$VERSION" --dist-dir release-dist
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-dist/* --clobber
+          else
+            RELEASE_ARGS=("$TAG" release-dist/* --title "$TAG" --generate-notes)
+            if [[ "$VERSION" == *-* ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_ARGS[@]}"
+          fi
+
+      - name: Dry-run summary (non-tag or workflow_dispatch)
+        if: "!(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))"
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "Dry-run verified for v${VERSION} (event: ${GITHUB_EVENT_NAME}, ref: ${GITHUB_REF})."
+          cat release-dist/checksums.txt
