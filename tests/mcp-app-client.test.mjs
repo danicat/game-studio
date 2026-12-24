@@ -811,3 +811,127 @@ test('v0.3.0 scratch-path guard blocks ephemeral scratch directories and sanitiz
   setWorkspacePath('');
   setWorkspaceBound(false);
 });
+
+test('Zone 4 Send and Attach emit strictly distinct plain-text envelopes for Frame, DVR MP4, and Build Error', async () => {
+  const { formatCaptureMessage, formatBuildErrorMessage } = await import('../src/utils/api.ts');
+
+  const frameSaved = {
+    captureId: 'abcdef0123456789abcdef0123456789',
+    filename: 'playtest-bug-456.png',
+    mimeType: 'image/png',
+    resourceUri: 'playtest://captures/abcdef0123456789abcdef0123456789/playtest-bug-456.png',
+    filePath: '/tmp/playtest-bug-456.png',
+    bytesWritten: 512,
+  };
+  const frameParams = {
+    workspace: '/tmp/mygame',
+    pkg: './cmd/game',
+    resolution: '640x360',
+    frameOffset: '-1.20s',
+    note: 'hitbox misaligned on jump',
+    consoleLogs: ['[00:02.000] [LOG] Jump triggered'],
+  };
+
+  const frameSend = formatCaptureMessage(frameSaved, frameParams, 'send');
+  const frameAttach = formatCaptureMessage(frameSaved, frameParams, 'attach');
+  assert.notEqual(frameSend, frameAttach, 'Frame Send and Attach payloads must never be identical');
+  assert.ok(frameSend.startsWith('[Game Studio · Playtest Frame]\nhitbox misaligned on jump\n\n'));
+  assert.ok(frameAttach.startsWith('[Game Studio · Playtest Frame Context]\nNote: hitbox misaligned on jump\n\n'));
+  assert.ok(frameAttach.includes("Playtest Frame attached for reference in the user's next message."));
+  assert.ok(!frameSend.includes('attached for reference'));
+  assert.doesNotMatch(frameAttach, /^###|\*\*|```|`/m);
+
+  const mp4Saved = {
+    captureId: '0123456789abcdef0123456789abcdef',
+    filename: 'playtest-clip-123.mp4',
+    mimeType: 'video/mp4',
+    resourceUri: 'playtest://captures/0123456789abcdef0123456789abcdef/playtest-clip-123.mp4',
+    filePath: '/tmp/playtest-clip-123.mp4',
+    bytesWritten: 4096,
+  };
+  const mp4Send = formatCaptureMessage(mp4Saved, { workspace: '/tmp/mygame', pkg: '.' }, 'send');
+  const mp4Attach = formatCaptureMessage(mp4Saved, { workspace: '/tmp/mygame', pkg: '.' }, 'attach');
+  assert.notEqual(mp4Send, mp4Attach, 'DVR MP4 Send and Attach payloads must never be identical');
+  assert.ok(mp4Send.startsWith('[Game Studio · DVR MP4]\n'));
+  assert.ok(mp4Attach.startsWith('[Game Studio · DVR MP4 Context]\n'));
+  assert.ok(mp4Attach.includes("DVR MP4 attached for reference in the user's next message."));
+  assert.doesNotMatch(mp4Attach, /^###|\*\*|```|`/m);
+
+  const buildParams = {
+    workspace: '/tmp/mygame',
+    pkg: './cmd/game',
+    note: 'fix compilation failure',
+    buildError: './main.go:18:2: undefined: heroVel',
+  };
+  const buildSend = formatBuildErrorMessage(buildParams, 'send');
+  const buildAttach = formatBuildErrorMessage(buildParams, 'attach');
+  assert.notEqual(buildSend, buildAttach, 'Build Error Send and Attach payloads must never be identical');
+  assert.ok(buildSend.startsWith('[Game Studio · Build Error]\nfix compilation failure\n\n'));
+  assert.ok(buildAttach.startsWith('[Game Studio · Build Error Context]\nNote: fix compilation failure\n\n'));
+  assert.ok(buildAttach.includes("Go WASM build error attached for reference in the user's next message."));
+  assert.doesNotMatch(buildAttach, /^###|\*\*|```|`/m);
+});
+
+test('Playtest UX copy, Dark Mode tokens, dead shell removal, and plain-English RPC error checks', async () => {
+  const { stripHostInlineThemeVariables } = await import('../src/utils/mcpApp.ts');
+
+  const playtestUi = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
+  assert.doesNotMatch(playtestUi, /Read-Only Preview/, 'Playtest UI must not display "Read-Only Preview" meta-commentary');
+  assert.doesNotMatch(playtestUi, /downloadCaptureFile/, 'Playtest capture Save must use $HOME MCP save instead of host ui/download-file');
+  assert.match(playtestUi, /saveLooseAsset/, 'Playtest capture Save must call saveLooseAsset for $HOME writes');
+
+  const modalsSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'StudioModals.ts'), 'utf-8');
+  assert.doesNotMatch(modalsSrc, /Follow Host/, 'Settings Theme option must be labeled "System", never "Follow Host"');
+  assert.match(modalsSrc, /data-theme-pref="host"[^>]*>System<\/button>/);
+
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf-8');
+  assert.doesNotMatch(indexHtml, /id="auth-setup-host"/, 'Dead #auth-setup-host shell must be removed from index.html');
+  assert.doesNotMatch(indexHtml, /id="floating-tip"/, 'Dead #floating-tip shell must be removed from index.html');
+  assert.doesNotMatch(indexHtml, /id="toast-live-region"/, 'Dead #toast-live-region shell must be removed from index.html');
+
+  const mainTs = fs.readFileSync(path.join(repoRoot, 'src', 'main.ts'), 'utf-8');
+  assert.doesNotMatch(mainTs, /auth-setup-host|floating-tip|toast-live-region/, 'Dead legacy overlay cleanup must be removed from src/main.ts');
+
+  const styleCss = fs.readFileSync(path.join(repoRoot, 'src', 'style.css'), 'utf-8');
+  assert.doesNotMatch(styleCss, /#11131B/i, 'Dark Mode base surface must be lifted from #11131B into #181A20-#282C36');
+  assert.doesNotMatch(styleCss, /#0B0D14/i, 'Dark Mode artboard tint must be lifted from #0B0D14 into #181A20-#282C36');
+  assert.match(styleCss, /--ui-bg-base:\s*#181A20/i, 'Explicit Dark Mode override must set --ui-bg-base to #181A20');
+
+  const mcpAppSrc = fs.readFileSync(path.join(repoRoot, 'src', 'utils', 'mcpApp.ts'), 'utf-8');
+  const thrownErrors = [...mcpAppSrc.matchAll(/throw new Error\(([\s\S]*?)\);/g)].map((m) => m[1]);
+  assert.ok(thrownErrors.length > 0);
+  for (const expr of thrownErrors) {
+    assert.doesNotMatch(
+      expr,
+      /ui\/message|ui\/download-file|ui\/update-model-context|tools\/call/,
+      `Thrown error must not leak internal RPC method names: ${expr}`
+    );
+  }
+
+  // Verify stripHostInlineThemeVariables removes host inline --color-* and --shadow-* properties
+  const props = new Map([
+    ['--color-background-primary', '#ffffff'],
+    ['--color-text-primary', '#0f172a'],
+    ['--shadow-sm', '0 1px 2px rgba(0,0,0,0.1)'],
+    ['--custom-keep', '1px'],
+  ]);
+  const fakeRoot = {
+    style: {
+      get length() {
+        return props.size;
+      },
+      item(idx) {
+        return [...props.keys()][idx] ?? '';
+      },
+      removeProperty(key) {
+        props.delete(key);
+        return '';
+      },
+    },
+  };
+  stripHostInlineThemeVariables(fakeRoot);
+  assert.equal(props.has('--color-background-primary'), false);
+  assert.equal(props.has('--color-text-primary'), false);
+  assert.equal(props.has('--shadow-sm'), false);
+  assert.equal(props.has('--custom-keep'), true);
+});

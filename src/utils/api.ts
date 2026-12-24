@@ -39,7 +39,6 @@ import {
   attachPlaytestContext,
   callPlaytestTool,
   clearPlaytestContext,
-  downloadPlaytestFile,
   getHostCapabilities,
   sendPlaytestMessage,
   type RequestOptions,
@@ -270,7 +269,7 @@ export function onWorkspaceChange(cb: (workspace: string) => void): void {
 }
 
 /**
- * Formats an unbound Read-Only Preview message envelope for the Host AI,
+ * Formats an unbound preview message envelope for the Host AI,
  * prepending the exact unbound safety warning so the Host AI never modifies
  * repository files while the developer is testing an unbound preview.
  */
@@ -289,7 +288,7 @@ export function formatGameStudioUnboundEnvelope(
 }
 
 /**
- * Wraps any outgoing Host AI message/context with the unbound Read-Only Preview
+ * Wraps any outgoing Host AI message/context with the unbound preview
  * safety warning whenever the conversation workspace is not bound.
  */
 export function wrapMessageForBindState(
@@ -656,13 +655,18 @@ export async function buildWasm(params: {
   };
 }
 
+export type HostHandoffMode = 'send' | 'attach';
+
 /**
  * Canonical plain-text wire envelope for Playtest Frame (.png) and DVR MP4 captures.
  * Strictly plain text with zero Markdown syntax (`###`, `**`, backticks, or code fences).
+ * Send (`ui/message`) and Attach (`ui/update-model-context`) always emit distinct envelopes:
+ * Send carries an immediate action request; Attach carries passive reference context.
  */
 export function formatCaptureMessage(
   saved: SaveCaptureResult,
-  params: SendBugToChatParams
+  params: SendBugToChatParams,
+  mode: HostHandoffMode = 'send'
 ): string {
   const isMp4 =
     saved.filename.toLowerCase().endsWith('.mp4') ||
@@ -673,10 +677,13 @@ export function formatCaptureMessage(
   const frameOffset = params.frameOffset || 'live';
   const workspace = (params.workspace || getWorkspacePath()).trim();
   const pkg = params.pkg || '.';
+  const note = params.note?.trim() || '';
 
-  const lines: string[] = [`[Game Studio · ${kind}]`];
-  if (params.note && params.note.trim()) {
-    lines.push(params.note.trim());
+  const lines: string[] = [
+    mode === 'attach' ? `[Game Studio · ${kind} Context]` : `[Game Studio · ${kind}]`,
+  ];
+  if (note) {
+    lines.push(mode === 'attach' ? `Note: ${note}` : note);
   }
   lines.push('', `File: ${saved.filePath}`);
   const wtLine = linkedWorktreeLine(params.worktreeBranch);
@@ -690,7 +697,14 @@ export function formatCaptureMessage(
   }
 
   const logs = Array.isArray(params.consoleLogs) ? params.consoleLogs.slice(-50) : [];
-  if (logs.length > 0) {
+  if (mode === 'attach') {
+    lines.push(
+      '',
+      'Context:',
+      `${kind} attached for reference in the user's next message.`,
+      ...logs
+    );
+  } else if (logs.length > 0) {
     lines.push('', 'Context:', ...logs);
   }
 
@@ -881,7 +895,7 @@ function extractInlineImageForMessage(
 
 export async function sendBugToChat(params: SendBugToChatParams): Promise<SendToChatResponse> {
   const saved = await saveCapture(params);
-  const messageText = wrapMessageForBindState(formatCaptureMessage(saved, params));
+  const messageText = wrapMessageForBindState(formatCaptureMessage(saved, params, 'send'));
   const inlineImage = extractInlineImageForMessage(params);
   await sendPlaytestMessage(messageText, inlineImage);
   return {
@@ -893,51 +907,14 @@ export async function sendBugToChat(params: SendBugToChatParams): Promise<SendTo
   };
 }
 
-export interface DownloadCaptureResponse {
-  downloaded: boolean;
-  cancelled: boolean;
-  filename: string;
-  resourceUri: string;
-  filePath: string;
-}
-
-export async function downloadCaptureFile(
-  params: SendBugToChatParams
-): Promise<DownloadCaptureResponse> {
-  const saved = await saveCapture(params);
-  const defaultDesc =
-    saved.mimeType === 'video/mp4'
-      ? 'Playtest DVR MP4 capture from Game Studio'
-      : 'Playtest screenshot capture from Game Studio';
-  const result = await downloadPlaytestFile([
-    {
-      type: 'resource_link',
-      uri: saved.resourceUri,
-      name: saved.filename,
-      mimeType: saved.mimeType,
-      description: params.note?.trim() || defaultDesc,
-    },
-  ]);
-  return {
-    downloaded: result.downloaded,
-    cancelled: result.cancelled,
-    filename: saved.filename,
-    resourceUri: saved.resourceUri,
-    filePath: saved.filePath,
-  };
-}
-
 export async function attachBugToChat(params: SendBugToChatParams): Promise<SendToChatResponse> {
   const saved = await saveCapture(params);
-  const summary = wrapMessageForBindState(formatCaptureMessage(saved, params));
+  const summary = wrapMessageForBindState(formatCaptureMessage(saved, params, 'attach'));
   const defaultDesc =
     saved.mimeType === 'video/mp4'
       ? 'Playtest DVR MP4 attached from Game Studio'
       : 'Playtest screenshot attached from Game Studio';
-  const chipLabel =
-    saved.mimeType === 'video/mp4'
-      ? `Game Studio · ${saved.filename}`
-      : `Game Studio · ${saved.filename}`;
+  const chipLabel = `Game Studio · ${saved.filename}`;
   await attachPlaytestContext(
     summary,
     {
@@ -958,26 +935,41 @@ export async function attachBugToChat(params: SendBugToChatParams): Promise<Send
   };
 }
 
-export function formatBuildErrorMessage(params: SendBuildErrorToChatParams): string {
+export function formatBuildErrorMessage(
+  params: SendBuildErrorToChatParams,
+  mode: HostHandoffMode = 'send'
+): string {
   const workspace = (params.workspace || getWorkspacePath()).trim();
   const pkg = params.pkg || '.';
-  const lines: string[] = ['[Game Studio · Build Error]'];
-  if (params.note && params.note.trim()) {
-    lines.push(params.note.trim());
+  const note = params.note?.trim() || '';
+  const lines: string[] = [
+    mode === 'attach' ? '[Game Studio · Build Error Context]' : '[Game Studio · Build Error]',
+  ];
+  if (note) {
+    lines.push(mode === 'attach' ? `Note: ${note}` : note);
   }
   lines.push('');
   const wtLine = linkedWorktreeLine(params.worktreeBranch);
   if (wtLine) lines.push(wtLine);
   lines.push(`Target: Go WASM · pkg ${pkg}`);
   if (workspace) lines.push(`Workspace: ${workspace}`);
-  lines.push('', 'Context:', params.buildError.trim());
+  if (mode === 'attach') {
+    lines.push(
+      '',
+      'Context:',
+      "Go WASM build error attached for reference in the user's next message.",
+      params.buildError.trim()
+    );
+  } else {
+    lines.push('', 'Context:', params.buildError.trim());
+  }
   return lines.join('\n');
 }
 
 export async function sendBuildErrorToChat(
   params: SendBuildErrorToChatParams
 ): Promise<SendToChatResponse> {
-  await sendPlaytestMessage(wrapMessageForBindState(formatBuildErrorMessage(params)));
+  await sendPlaytestMessage(wrapMessageForBindState(formatBuildErrorMessage(params, 'send')));
   return {
     success: true,
     mode: 'build-error',
@@ -988,7 +980,7 @@ export async function attachBuildErrorToChat(
   params: SendBuildErrorToChatParams
 ): Promise<SendToChatResponse> {
   await attachPlaytestContext(
-    wrapMessageForBindState(formatBuildErrorMessage(params)),
+    wrapMessageForBindState(formatBuildErrorMessage(params, 'attach')),
     undefined,
     `Game Studio · Build Error (${params.pkg || '.'})`
   );

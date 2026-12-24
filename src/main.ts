@@ -44,13 +44,6 @@ async function initGameStudio(): Promise<void> {
     const annotationBarEl = document.getElementById('annotation-bar');
     const viewportEl = document.getElementById('viewport-container');
     const bugBarEl = document.getElementById('bug-report-bar');
-    const legacyAuthHost = document.getElementById('auth-setup-host');
-    if (legacyAuthHost) {
-      legacyAuthHost.classList.add('hidden');
-      legacyAuthHost.hidden = true;
-    }
-    document.getElementById('floating-tip')?.remove();
-    document.getElementById('toast-live-region')?.remove();
 
     if (!appRootEl || !headerEl || !annotationBarEl || !viewportEl || !bugBarEl) {
       throw new Error(

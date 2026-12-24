@@ -69,7 +69,8 @@ import {
   listDirectory,
   sendBugToChat,
   attachBugToChat,
-  downloadCaptureFile,
+  saveCapture,
+  saveLooseAsset,
   sendBuildErrorToChat,
   attachBuildErrorToChat,
   sendStudioErrorToChat,
@@ -383,6 +384,12 @@ export class PlaytestStudioUI {
   private playtestPrimaryToolbar!: ResponsiveToolbarHandle;
   private playtestAnnotationToolbar!: ResponsiveToolbarHandle;
   private previewFolderPicker!: FilePickerDialogHandle;
+  private captureSavePicker!: FilePickerDialogHandle;
+  private pendingCaptureSave: {
+    sourcePath: string;
+    filename: string;
+    summaryLabel: string;
+  } | null = null;
   private toolbarLayout: ToolbarLayout = 'wrap';
 
   public readonly annotator: BugAnnotator;
@@ -487,6 +494,7 @@ export class PlaytestStudioUI {
     this.renderAnnotationBar();
     this.renderViewport();
     this.mountPreviewFolderPicker();
+    this.mountCaptureSavePicker();
     this.renderAgentDock();
 
     const spritesToolbarEl = this.annotationBarEl.querySelector(
@@ -602,7 +610,7 @@ export class PlaytestStudioUI {
   }
 
   private syncDockUI(): void {
-    const { canMessage, canUpdateModelContext, canDownloadFile } = this.hostCaps;
+    const { canMessage, canUpdateModelContext, canCallServerTools } = this.hostCaps;
     const hasAnyDockCap = canMessage || canUpdateModelContext;
     this.bugBarEl.classList.toggle('hidden', !hasAnyDockCap);
 
@@ -695,8 +703,8 @@ export class PlaytestStudioUI {
     }
 
     if (downloadBtn) {
-      downloadBtn.classList.toggle('hidden', isSprites || !canDownloadFile);
-      downloadBtn.disabled = isSprites || !canDownloadFile || !canCaptureGame || this.isDockBusy;
+      downloadBtn.classList.toggle('hidden', isSprites || !canCallServerTools);
+      downloadBtn.disabled = isSprites || !canCallServerTools || !canCaptureGame || this.isDockBusy;
       const dlTip =
         this.captureMode === 'clip'
           ? `Save ${this.dvrDurationSec}s DVR Clip (.mp4)`
@@ -1050,6 +1058,8 @@ export class PlaytestStudioUI {
     this.bindControl?.destroy();
     this.authSetupDialog?.destroy();
     this.previewFolderPicker?.destroy();
+    this.captureSavePicker?.destroy();
+    this.pendingCaptureSave = null;
     this.tooltips?.destroy();
     StudioNotifier.teardown();
     this.isBuilding = false;
@@ -1279,6 +1289,46 @@ export class PlaytestStudioUI {
           inputEl.value = targetPath;
         }
         void this.handlePreviewLocalGame();
+      },
+    });
+  }
+
+  private mountCaptureSavePicker(): void {
+    this.captureSavePicker = createFilePickerDialog({
+      mode: 'save',
+      title: 'Save Capture Under $HOME',
+      workspaceBound: false,
+      modalStack: getDefaultModalStack(),
+      mountParent: document.body,
+      listDirectory: async (dirPath) => {
+        return await listDirectory({
+          dirPath: dirPath || undefined,
+          workspace: isWorkspaceBound() ? getWorkspacePath() : undefined,
+        });
+      },
+      onConfirm: async (targetPath) => {
+        const pending = this.pendingCaptureSave;
+        if (!pending) {
+          throw new Error('No Playtest capture is ready to save. Capture a frame or clip and try again.');
+        }
+        const res = await saveLooseAsset({
+          sourcePath: pending.sourcePath,
+          destinationPath: targetPath,
+          workspace: isWorkspaceBound() ? getWorkspacePath() : undefined,
+        });
+        const savedPath = res.savedPath || targetPath;
+        this.pendingCaptureSave = null;
+        StudioNotifier.success(`Saved ${pending.summaryLabel} to ${savedPath}`);
+        return {
+          savedPath,
+          message: `Saved ${pending.summaryLabel}`,
+        };
+      },
+      onCancel: () => {
+        if (this.pendingCaptureSave) {
+          this.pendingCaptureSave = null;
+          StudioNotifier.info('Save cancelled.', 2200);
+        }
       },
     });
   }
@@ -1719,14 +1769,14 @@ export class PlaytestStudioUI {
       <!-- 0. Inline Single-Checkout Drawer (Zone 3, strictly scoped to active project) -->
       <div id="workspace-checkout-drawer" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Checkout packages and sprite projects"></div>
 
-      <!-- 1. Ready / Read-Only Preview State -->
+      <!-- 1. Ready / Preview State -->
       <div id="viewport-ready-state" class="viewport-state-panel">
         <div class="ready-card">
           <div class="ready-header">
             <div class="ready-logo-chip">${renderBrandLogoSvg(24, 'ready')}</div>
             <div>
               <h2 class="ready-title">Playtest</h2>
-              <span id="ready-mode-badge" class="ready-preview-badge${bound ? ' hidden' : ''}">Read-Only Preview</span>
+              <span id="ready-mode-badge" class="ready-preview-badge${bound ? ' hidden' : ''}">Preview</span>
             </div>
           </div>
 
@@ -2130,7 +2180,7 @@ export class PlaytestStudioUI {
       void this.handleSendBuildErrorToChat();
     });
 
-    // Read-Only Preview local folder + Browse + Try Demo buttons (Zone 3 Ready Card)
+    // Preview local folder + Browse + Try Demo buttons (Zone 3 Ready Card)
     this.viewportEl.querySelector('#btn-browse-preview-folder')?.addEventListener('click', () => {
       void this.openPreviewFolderPicker();
     });
@@ -2624,7 +2674,7 @@ export class PlaytestStudioUI {
         pauseBtn.disabled = false;
       }
       this.updateFocusPillUI(this.runner.isFocused());
-      StudioNotifier.success('Playtest Demo running (Read-Only Preview)');
+      StudioNotifier.success('Playtest Demo running');
       this.runner.focus();
     } catch (err: any) {
       this.isDemoRunning = false;
@@ -3458,7 +3508,7 @@ export class PlaytestStudioUI {
   }
 
   private async handleDownloadVideo(): Promise<void> {
-    if (!this.hostCaps.canDownloadFile || !this.runner.isRunning()) {
+    if (!this.hostCaps.canCallServerTools || !this.runner.isRunning()) {
       return;
     }
     this.setDockBusy(true, 'download');
@@ -3466,15 +3516,21 @@ export class PlaytestStudioUI {
     try {
       StudioNotifier.info(`Exporting ${this.dvrDurationSec}s DVR clip (.mp4) to save...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('download');
-      const res = await downloadCaptureFile(payload);
-      if (res.cancelled) {
-        StudioNotifier.info('MP4 save cancelled.', 2200);
-        return;
-      }
-      StudioNotifier.success(
-        `Saved ${this.dvrDurationSec}s DVR MP4 "${res.filename || filename}" (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag}).`
-      );
+      const saved = await saveCapture(payload);
+      const finalName = saved.filename || filename;
+      this.pendingCaptureSave = {
+        sourcePath: saved.filePath,
+        filename: finalName,
+        summaryLabel: `${this.dvrDurationSec}s DVR MP4 (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag})`,
+      };
+      dismissKitTooltips(document);
+      await this.captureSavePicker.open({
+        mode: 'save',
+        title: 'Save DVR Clip Under $HOME',
+        defaultFileName: finalName,
+      });
     } catch (err: any) {
+      this.pendingCaptureSave = null;
       StudioNotifier.error(
         `Failed to save ${this.dvrDurationSec}s DVR MP4`,
         err?.message || String(err)
@@ -3485,7 +3541,7 @@ export class PlaytestStudioUI {
   }
 
   private async handleDownloadFrame(): Promise<void> {
-    if (!this.hostCaps.canDownloadFile || !this.runner.isRunning()) {
+    if (!this.hostCaps.canCallServerTools || !this.runner.isRunning()) {
       return;
     }
     this.setDockBusy(true, 'download');
@@ -3493,13 +3549,21 @@ export class PlaytestStudioUI {
     try {
       await this.ensurePausedFrameLoaded();
       const { filename, params } = this.collectFrameBugPayload();
-      const res = await downloadCaptureFile(params);
-      if (res.cancelled) {
-        StudioNotifier.info('Frame save cancelled.', 2200);
-        return;
-      }
-      StudioNotifier.success(`Saved "${res.filename || filename}".`);
+      const saved = await saveCapture(params);
+      const finalName = saved.filename || filename;
+      this.pendingCaptureSave = {
+        sourcePath: saved.filePath,
+        filename: finalName,
+        summaryLabel: 'annotated frame',
+      };
+      dismissKitTooltips(document);
+      await this.captureSavePicker.open({
+        mode: 'save',
+        title: 'Save Frame Under $HOME',
+        defaultFileName: finalName,
+      });
     } catch (err: any) {
+      this.pendingCaptureSave = null;
       StudioNotifier.error('Failed to save annotated frame', err?.message || String(err));
     } finally {
       this.setDockBusy(false);

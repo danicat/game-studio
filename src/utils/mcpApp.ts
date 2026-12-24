@@ -242,7 +242,23 @@ let currentCapabilities: PlaytestHostCapabilities = deriveHostCapabilities(false
 let themePreference: StudioThemePreference = 'host';
 let lastHostTheme: 'light' | 'dark' | undefined;
 let lastHostVariables: NonNullable<NonNullable<McpUiHostContext['styles']>['variables']> | undefined;
+const appliedHostVariableKeys = new Set<string>();
 const rpcQueue = new RpcConcurrencyQueue(3);
+
+export function stripHostInlineThemeVariables(root?: HTMLElement | null): void {
+  const target = root ?? (typeof document !== 'undefined' ? document.documentElement : null);
+  if (!target?.style) return;
+  for (const key of appliedHostVariableKeys) {
+    target.style.removeProperty(key);
+  }
+  appliedHostVariableKeys.clear();
+  for (let i = target.style.length - 1; i >= 0; i--) {
+    const prop = target.style.item(i);
+    if (prop && (prop.startsWith('--color-') || prop.startsWith('--shadow-'))) {
+      target.style.removeProperty(prop);
+    }
+  }
+}
 
 function applyThemeToDocument(
   theme: 'light' | 'dark',
@@ -252,8 +268,16 @@ function applyThemeToDocument(
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.themeSource = source;
   if (source === 'host') {
+    if (styles?.variables) {
+      for (const key of Object.keys(styles.variables)) {
+        if (key.startsWith('--')) {
+          appliedHostVariableKeys.add(key);
+        }
+      }
+    }
     applyHostContext({ theme, styles });
   } else {
+    stripHostInlineThemeVariables(document.documentElement);
     applyTheme(theme);
   }
   const isLight = theme === 'light';
@@ -450,7 +474,7 @@ export async function callPlaytestTool<T = Record<string, unknown>>(
 ): Promise<T> {
   if (!activeApp) {
     throw new Error(
-      `Cannot call MCP tool "${name}": Playtest MCP App is not connected to an Antigravity host.`
+      'Game Studio is not connected to the host yet. Reopen the side pane and try again.'
     );
   }
   const app = activeApp;
@@ -466,7 +490,9 @@ export async function callPlaytestTool<T = Record<string, unknown>>(
     options?.signal
   );
   if (result.isError) {
-    const msg = extractToolResultText(result.content) || `MCP tool "${name}" failed.`;
+    const msg =
+      extractToolResultText(result.content) ||
+      'Game Studio could not complete that request. Check Logs for details and try again.';
     throw new Error(msg);
   }
   if (result.structuredContent && typeof result.structuredContent === 'object') {
@@ -488,10 +514,14 @@ export async function sendPlaytestMessage(
   inlineImage?: { data: string; mimeType: string }
 ): Promise<void> {
   if (!activeApp) {
-    throw new Error('Cannot send message: Playtest MCP App is not connected.');
+    throw new Error(
+      'Could not send to chat because Game Studio is not connected. Reopen the side pane and try again.'
+    );
   }
   if (!currentCapabilities.canMessage) {
-    throw new Error('The host does not support sending chat messages from this pane.');
+    throw new Error(
+      'Chat handoff is unavailable in this view. Open Game Studio inside an active chat session to send messages.'
+    );
   }
   const content: MessageContentBlock[] = [{ type: 'text', text }];
   if (inlineImage && currentCapabilities.canMessageImage) {
@@ -506,7 +536,9 @@ export async function sendPlaytestMessage(
     content,
   });
   if (res?.isError) {
-    throw new Error('Host rejected ui/message request.');
+    throw new Error(
+      'Could not deliver this message to chat. Wait for the active chat turn to settle or use Attach instead.'
+    );
   }
 }
 
@@ -516,10 +548,14 @@ export async function attachPlaytestContext(
   label?: string
 ): Promise<void> {
   if (!activeApp) {
-    throw new Error('Cannot attach context: Playtest MCP App is not connected.');
+    throw new Error(
+      'Could not attach context because Game Studio is not connected. Reopen the side pane and try again.'
+    );
   }
   if (!currentCapabilities.canUpdateModelContext) {
-    throw new Error('The host does not support attaching context to the next message.');
+    throw new Error(
+      'Attaching context is unavailable in this view. Use Send or copy the details into chat manually.'
+    );
   }
   const content: Array<{ type: 'text'; text: string } | ResourceLink> = [{ type: 'text', text }];
   if (resourceLink && currentCapabilities.canUpdateModelContextResourceLink) {
@@ -537,7 +573,9 @@ export async function attachPlaytestContext(
 
 export async function clearPlaytestContext(): Promise<void> {
   if (!activeApp) {
-    throw new Error('Cannot clear context: Playtest MCP App is not connected.');
+    throw new Error(
+      'Could not clear attached context because Game Studio is not connected. Reopen the side pane and try again.'
+    );
   }
   if (!currentCapabilities.canUpdateModelContext) {
     return;
@@ -549,10 +587,14 @@ export async function downloadPlaytestFile(
   contents: DownloadableResource[]
 ): Promise<{ downloaded: boolean; cancelled: boolean }> {
   if (!activeApp) {
-    throw new Error('Cannot download file: Playtest MCP App is not connected.');
+    throw new Error(
+      'Could not save the file because Game Studio is not connected. Reopen the side pane and try again.'
+    );
   }
   if (!currentCapabilities.canDownloadFile) {
-    throw new Error('The host does not support ui/download-file from this pane.');
+    throw new Error(
+      'Direct host downloads are unavailable in this view. Use Save to choose a folder under your home directory.'
+    );
   }
   const res = await activeApp.downloadFile({ contents });
   if (res?.isError) {
@@ -565,10 +607,14 @@ export async function requestPlaytestDisplayMode(
   mode: McpUiDisplayMode
 ): Promise<McpUiDisplayMode> {
   if (!activeApp) {
-    throw new Error('Cannot switch display mode: Playtest MCP App is not connected.');
+    throw new Error(
+      'Could not change the pane layout because Game Studio is not connected. Reopen the side pane and try again.'
+    );
   }
   if (!currentCapabilities.availableDisplayModes.includes(mode)) {
-    throw new Error(`Host does not support display mode "${mode}".`);
+    throw new Error(
+      `This pane does not support switching to ${mode} view. Continue using the current side-pane layout.`
+    );
   }
   const res = await activeApp.requestDisplayMode({ mode });
   const actualMode = res?.mode || mode;

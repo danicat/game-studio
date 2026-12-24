@@ -369,7 +369,7 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
           <div class="settings-row">
             <span>Theme</span>
             <div class="seg-control" role="group" aria-label="Theme preference">
-              <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="${String(currentTheme === 'host')}">Follow Host</button>
+              <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="${String(currentTheme === 'host')}">System</button>
               <button type="button" class="seg-btn" data-theme-pref="light" aria-pressed="${String(currentTheme === 'light')}">Light</button>
               <button type="button" class="seg-btn" data-theme-pref="dark" aria-pressed="${String(currentTheme === 'dark')}">Dark</button>
             </div>

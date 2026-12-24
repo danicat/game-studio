@@ -148,13 +148,13 @@
 :root[data-theme="dark"],
 :root.dark {
   color-scheme: dark;
-  --ui-bg-base: var(--color-background-primary, #11131B);
-  --ui-bg-elevated: var(--color-background-secondary, #181B26);
+  --ui-bg-base: var(--color-background-primary, #181A20);
+  --ui-bg-elevated: var(--color-background-secondary, #20232C);
   --ui-fg: var(--color-text-primary, #F4F1F8);
   --ui-fg-secondary: var(--color-text-secondary, #CEC8DB);
-  --ui-fg-muted: var(--color-text-tertiary, #968FA8);
-  --ui-border-base: var(--color-border-primary, #282D3F);
-  --ui-border-strong-base: var(--color-border-secondary, #6C7599);
+  --ui-fg-muted: var(--color-text-tertiary, #A8A1BA);
+  --ui-border-base: var(--color-border-primary, #303646);
+  --ui-border-strong-base: var(--color-border-secondary, #757FA3);
   --cv-sticker-edge: #FFFBF5;
   --ui-accent: var(--color-ring-primary, #7B66AD);
   --ui-on-accent: var(--color-text-inverse, #FFFFFF);
@@ -163,23 +163,23 @@
   --ui-warning: var(--color-ring-warning, #FBBF24);
   --ui-danger: var(--color-ring-danger, #FB7185);
 
-  /* Opaque Dark Elevation Ramp (derived from opaque --ui-surface) */
+  /* Opaque Dark Elevation Ramp (derived from opaque --ui-surface, #181A20-#282C36) */
   --ui-surface-container: color-mix(in oklab, var(--ui-surface) 93%, var(--cv-periwinkle));
-  --ui-surface-high: color-mix(in oklab, var(--ui-surface) 86%, var(--cv-periwinkle));
-  --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 90%, #FFFFFF);
+  --ui-surface-high: color-mix(in oklab, var(--ui-surface) 88%, var(--cv-periwinkle));
+  --ui-surface-highest: #282C36;
 
   /* Dark Studio Mat & Artboard Frame */
-  --ui-stage-mat: color-mix(in oklab, var(--ui-bg-base) 93%, #1E182E);
-  --ui-stage-dot: color-mix(in oklab, var(--cv-periwinkle) 10%, transparent);
-  --ui-artboard-bg: color-mix(in oklab, var(--ui-surface) 92%, #0B0D14);
+  --ui-stage-mat: color-mix(in oklab, var(--ui-bg-base) 92%, #242834);
+  --ui-stage-dot: color-mix(in oklab, var(--cv-periwinkle) 11%, transparent);
+  --ui-artboard-bg: color-mix(in oklab, var(--ui-surface) 92%, #181A20);
   --ui-artboard-border: color-mix(in oklab, var(--cv-periwinkle) 18%, var(--ui-border-strong-base));
   --ui-artboard-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.36),
-    0 14px 34px rgba(0, 0, 0, 0.48);
+    0 2px 6px rgba(0, 0, 0, 0.32),
+    0 14px 34px rgba(0, 0, 0, 0.44);
 
   /* Sprite Alpha Checkerboard Tokens (Dark) */
-  --ui-checker-a: #222634;
-  --ui-checker-b: #181B26;
+  --ui-checker-a: #262A36;
+  --ui-checker-b: #1E212B;
 
   /* 100% Opaque Inverse Tooltip Tokens (Dark Mode: dark ink on bright slate) */
   --ui-tooltip-bg: #F8FAFC;
@@ -219,13 +219,13 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
     color-scheme: dark;
-    --ui-bg-base: var(--color-background-primary, #11131B);
-    --ui-bg-elevated: var(--color-background-secondary, #181B26);
+    --ui-bg-base: var(--color-background-primary, #181A20);
+    --ui-bg-elevated: var(--color-background-secondary, #20232C);
     --ui-fg: var(--color-text-primary, #F4F1F8);
     --ui-fg-secondary: var(--color-text-secondary, #CEC8DB);
-    --ui-fg-muted: var(--color-text-tertiary, #968FA8);
-    --ui-border-base: var(--color-border-primary, #282D3F);
-    --ui-border-strong-base: var(--color-border-secondary, #6C7599);
+    --ui-fg-muted: var(--color-text-tertiary, #A8A1BA);
+    --ui-border-base: var(--color-border-primary, #303646);
+    --ui-border-strong-base: var(--color-border-secondary, #757FA3);
     --cv-sticker-edge: #FFFBF5;
     --ui-accent: var(--color-ring-primary, #7B66AD);
     --ui-on-accent: var(--color-text-inverse, #FFFFFF);
@@ -235,19 +235,19 @@
     --ui-danger: var(--color-ring-danger, #FB7185);
 
     --ui-surface-container: color-mix(in oklab, var(--ui-surface) 93%, var(--cv-periwinkle));
-    --ui-surface-high: color-mix(in oklab, var(--ui-surface) 86%, var(--cv-periwinkle));
-    --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 90%, #FFFFFF);
+    --ui-surface-high: color-mix(in oklab, var(--ui-surface) 88%, var(--cv-periwinkle));
+    --ui-surface-highest: #282C36;
 
-    --ui-stage-mat: color-mix(in oklab, var(--ui-bg-base) 93%, #1E182E);
-    --ui-stage-dot: color-mix(in oklab, var(--cv-periwinkle) 10%, transparent);
-    --ui-artboard-bg: color-mix(in oklab, var(--ui-surface) 92%, #0B0D14);
+    --ui-stage-mat: color-mix(in oklab, var(--ui-bg-base) 92%, #242834);
+    --ui-stage-dot: color-mix(in oklab, var(--cv-periwinkle) 11%, transparent);
+    --ui-artboard-bg: color-mix(in oklab, var(--ui-surface) 92%, #181A20);
     --ui-artboard-border: color-mix(in oklab, var(--cv-periwinkle) 18%, var(--ui-border-strong-base));
     --ui-artboard-shadow:
-      0 2px 6px rgba(0, 0, 0, 0.36),
-      0 14px 34px rgba(0, 0, 0, 0.48);
+      0 2px 6px rgba(0, 0, 0, 0.32),
+      0 14px 34px rgba(0, 0, 0, 0.44);
 
-    --ui-checker-a: #222634;
-    --ui-checker-b: #181B26;
+    --ui-checker-a: #262A36;
+    --ui-checker-b: #1E212B;
 
     --ui-tooltip-bg: #F8FAFC;
     --ui-tooltip-fg: #0F172A;
@@ -306,13 +306,13 @@
 
 :root[data-theme-source="user"][data-theme="dark"] {
   color-scheme: dark;
-  --ui-bg-base: #11131B;
-  --ui-bg-elevated: #181B26;
+  --ui-bg-base: #181A20;
+  --ui-bg-elevated: #20232C;
   --ui-fg: #F4F1F8;
   --ui-fg-secondary: #CEC8DB;
-  --ui-fg-muted: #968FA8;
-  --ui-border-base: #282D3F;
-  --ui-border-strong-base: #6C7599;
+  --ui-fg-muted: #A8A1BA;
+  --ui-border-base: #303646;
+  --ui-border-strong-base: #757FA3;
   --cv-sticker-edge: #FFFBF5;
   --ui-accent: #7B66AD;
   --ui-on-accent: #FFFFFF;
