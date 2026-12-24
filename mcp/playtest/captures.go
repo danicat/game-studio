@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -123,6 +124,92 @@ func (s *Service) ReadCapture(captureID, filename string) ([]byte, string, error
 		return nil, "", err
 	}
 	return data, mimeForFilename(name), nil
+}
+
+// CaptureSummary describes a saved Playtest capture resource for Host AI inspection.
+type CaptureSummary struct {
+	CaptureID   string `json:"captureId"`
+	Filename    string `json:"filename"`
+	MimeType    string `json:"mimeType"`
+	ResourceURI string `json:"resourceUri"`
+	Bytes       int64  `json:"bytes"`
+	ModifiedAt  string `json:"modifiedAt"`
+}
+
+// ListCaptures returns saved Playtest capture resources under dataDir/captures sorted newest-first.
+func (s *Service) ListCaptures(limit int) ([]CaptureSummary, error) {
+	if limit <= 0 {
+		limit = maxCaptureDirs
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	capturesRoot := filepath.Join(s.dataDir, "captures")
+	entries, err := os.ReadDir(capturesRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []CaptureSummary{}, nil
+		}
+		return nil, fmt.Errorf("read captures dir: %w", err)
+	}
+
+	type captureItem struct {
+		summary CaptureSummary
+		modNano int64
+	}
+	var items []captureItem
+	for _, entry := range entries {
+		if !entry.IsDir() || !captureIDRegex.MatchString(entry.Name()) {
+			continue
+		}
+		captureID := entry.Name()
+		subDir := filepath.Join(capturesRoot, captureID)
+		files, fErr := os.ReadDir(subDir)
+		if fErr != nil {
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir() || f.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			name := f.Name()
+			if !captureFilenameRegex.MatchString(name) {
+				continue
+			}
+			info, iErr := f.Info()
+			if iErr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			items = append(items, captureItem{
+				summary: CaptureSummary{
+					CaptureID:   captureID,
+					Filename:    name,
+					MimeType:    mimeForFilename(name),
+					ResourceURI: fmt.Sprintf("playtest://captures/%s/%s", captureID, name),
+					Bytes:       info.Size(),
+					ModifiedAt:  info.ModTime().UTC().Format(time.RFC3339),
+				},
+				modNano: info.ModTime().UnixNano(),
+			})
+		}
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].modNano != items[j].modNano {
+			return items[i].modNano > items[j].modNano
+		}
+		return items[i].summary.ResourceURI < items[j].summary.ResourceURI
+	})
+	if len(items) > limit {
+		items = items[:limit]
+	}
+
+	out := make([]CaptureSummary, len(items))
+	for i, it := range items {
+		out[i] = it.summary
+	}
+	return out, nil
 }
 
 func pruneCaptureDirs(capturesRoot string, keep int) {

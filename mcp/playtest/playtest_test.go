@@ -61,6 +61,7 @@ func isolatePlaytestTestEnv(t *testing.T) string {
 	}
 	t.Setenv("HOME", cleanHome)
 	t.Setenv("USERPROFILE", cleanHome)
+	t.Setenv("GOTELEMETRY", "off")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(cleanHome, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(cleanHome, ".cache"))
 	t.Setenv("APPDATA", filepath.Join(cleanHome, "AppData", "Roaming"))
@@ -140,9 +141,13 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("expected loopback origin, got %q", svc.Origin())
 	}
 
-	// Preferences persistence & DVR duration clamping roundtrip
-	if got := svc.GetState().DvrDurationSec; got != DefaultDvrDurationSec {
-		t.Fatalf("expected default DvrDurationSec=%d, got %d", DefaultDvrDurationSec, got)
+	// Settings persistence & DVR duration clamping roundtrip via canonical settings.json
+	initSnap, err := svc.LoadTwoTierSettings("")
+	if err != nil {
+		t.Fatalf("LoadTwoTierSettings failed: %v", err)
+	}
+	if got := initSnap.Effective["dvrDurationSec"]; got != DefaultDvrDurationSec && got != float64(DefaultDvrDurationSec) {
+		t.Fatalf("expected default DvrDurationSec=%d, got %v", DefaultDvrDurationSec, got)
 	}
 	if ClampDvrDurationSec(0) != DefaultDvrDurationSec ||
 		ClampDvrDurationSec(-5) != DefaultDvrDurationSec ||
@@ -152,38 +157,35 @@ func TestStateAndCapturesAndHTTPBridge(t *testing.T) {
 		t.Fatalf("ClampDvrDurationSec returned unexpected values")
 	}
 
-	muted := true
-	dvrSec := 60
-	theme := "light"
-	st, err := svc.UpdatePreferences(&muted, &dvrSec, &theme)
+	snap, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{
+		"muted":          true,
+		"dvrDurationSec": 60,
+		"theme":          "light",
+	})
 	if err != nil {
-		t.Fatalf("UpdatePreferences failed: %v", err)
+		t.Fatalf("SaveTwoTierSettings failed: %v", err)
 	}
-	if !st.Muted || st.DvrDurationSec != 60 || st.Theme != "light" {
-		t.Fatalf("unexpected persisted state: %+v", st)
+	if snap.Effective["muted"] != true || (snap.Effective["dvrDurationSec"] != 60 && snap.Effective["dvrDurationSec"] != float64(60)) || snap.Effective["theme"] != "light" {
+		t.Fatalf("unexpected persisted settings: %+v", snap)
 	}
 
-	// Reload from disk to verify dvrDurationSec and theme persistence
-	reloadedStore, err := newStateStore(dataDir)
+	// Reload from disk to verify dvrDurationSec and theme persistence in settings.json (no preferences.json)
+	reloadedSnap, err := svc.LoadTwoTierSettings("")
 	if err != nil {
-		t.Fatalf("newStateStore reload failed: %v", err)
+		t.Fatalf("LoadTwoTierSettings reload failed: %v", err)
 	}
-	if reloadedStore.Get().DvrDurationSec != 60 || reloadedStore.Get().Theme != "light" {
-		t.Fatalf("expected persisted DvrDurationSec=60 and Theme=light after reload, got %+v", reloadedStore.Get())
+	if (reloadedSnap.Effective["dvrDurationSec"] != 60 && reloadedSnap.Effective["dvrDurationSec"] != float64(60)) || reloadedSnap.Effective["theme"] != "light" {
+		t.Fatalf("expected persisted DvrDurationSec=60 and Theme=light after reload, got %+v", reloadedSnap.Effective)
 	}
 
-	// Verify clamping in UpdatePreferences (<5 -> 5, >120 -> 120, 0 -> 30, invalid theme -> host)
-	tooLow := 2
-	badTheme := "neon"
-	if stLow, err := svc.UpdatePreferences(nil, &tooLow, &badTheme); err != nil || stLow.DvrDurationSec != MinDvrDurationSec || stLow.Theme != DefaultTheme {
+	// Verify clamping in SaveTwoTierSettings (<5 -> 5, >120 -> 120, 0 -> 30, invalid theme -> host)
+	if stLow, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{"dvrDurationSec": 2, "theme": "neon"}); err != nil || (stLow.Effective["dvrDurationSec"] != MinDvrDurationSec && stLow.Effective["dvrDurationSec"] != float64(MinDvrDurationSec)) || stLow.Effective["theme"] != DefaultTheme {
 		t.Fatalf("expected clamped low DvrDurationSec=%d and Theme=%q, got %+v (err=%v)", MinDvrDurationSec, DefaultTheme, stLow, err)
 	}
-	tooHigh := 240
-	if stHigh, err := svc.UpdatePreferences(nil, &tooHigh, nil); err != nil || stHigh.DvrDurationSec != MaxDvrDurationSec {
+	if stHigh, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{"dvrDurationSec": 240}); err != nil || (stHigh.Effective["dvrDurationSec"] != MaxDvrDurationSec && stHigh.Effective["dvrDurationSec"] != float64(MaxDvrDurationSec)) {
 		t.Fatalf("expected clamped high DvrDurationSec=%d, got %+v (err=%v)", MaxDvrDurationSec, stHigh, err)
 	}
-	zeroSec := 0
-	if stZero, err := svc.UpdatePreferences(nil, &zeroSec, nil); err != nil || stZero.DvrDurationSec != DefaultDvrDurationSec {
+	if stZero, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{"dvrDurationSec": 0}); err != nil || (stZero.Effective["dvrDurationSec"] != DefaultDvrDurationSec && stZero.Effective["dvrDurationSec"] != float64(DefaultDvrDurationSec)) {
 		t.Fatalf("expected zero DvrDurationSec to normalize to %d, got %+v (err=%v)", DefaultDvrDurationSec, stZero, err)
 	}
 
@@ -586,60 +588,72 @@ func TestPreferencesPersistenceReloadAndAuthStore(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatalf("AuthStore.WriteKeys failed: %v", err)
 	}
-	settings := svc.AuthStore().Settings()
-	if !settings.Auth.Configured || settings.EnvPath != svc.AuthStore().EnvPath() || settings.Auth.Backend != auth.BackendAPIKey {
-		t.Fatalf("unexpected AuthStore.Settings(): %+v", settings)
+	authSettings := svc.AuthStore().Settings()
+	if !authSettings.Auth.Configured || authSettings.EnvPath != svc.AuthStore().EnvPath() || authSettings.Auth.Backend != auth.BackendAPIKey {
+		t.Fatalf("unexpected AuthStore.Settings(): %+v", authSettings)
 	}
 	goVer, wasmReady := svc.GoToolchainStatus(context.Background())
 	if goVer == "" || !wasmReady {
 		t.Fatalf("expected GoToolchainStatus to report wasmReady=true, got (%q, %v)", goVer, wasmReady)
 	}
 
-	muted := true
-	dvr := 60
-	theme := "dark"
-	st, err := svc.UpdatePreferences(&muted, &dvr, &theme)
+	snap, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{
+		"muted":          true,
+		"dvrDurationSec": 60,
+		"theme":          "dark",
+	})
 	if err != nil {
-		t.Fatalf("UpdatePreferences failed: %v", err)
+		t.Fatalf("SaveTwoTierSettings(global) failed: %v", err)
 	}
-	if !st.Muted || st.DvrDurationSec != 60 || st.Theme != "dark" {
-		t.Fatalf("unexpected PersistedState: %+v", st)
+	if snap.Effective["muted"] != true || snap.Effective["dvrDurationSec"] != float64(60) && snap.Effective["dvrDurationSec"] != 60 || snap.Effective["theme"] != "dark" {
+		t.Fatalf("unexpected settings snapshot: %+v", snap)
 	}
 
-	// Verify 0600 permissions on ${PLUGIN_DATA}/preferences.json
-	prefsPath := filepath.Join(svc.DataDir(), "preferences.json")
-	info, err := os.Stat(prefsPath)
+	// Verify duplicate legacy preferences.json is never created and settings.json holds the canonical global store.
+	legacyPrefsPath := filepath.Join(svc.DataDir(), "preferences.json")
+	if _, statErr := os.Stat(legacyPrefsPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected legacy preferences.json not to exist, got stat err=%v", statErr)
+	}
+	settingsPath := filepath.Join(svc.DataDir(), "settings.json")
+	info, err := os.Stat(settingsPath)
 	if err != nil {
-		t.Fatalf("stat preferences.json: %v", err)
+		t.Fatalf("stat settings.json: %v", err)
 	}
 	if runtime.GOOS != "windows" {
-		if perms := info.Mode().Perm(); perms != 0o600 {
-			t.Fatalf("expected preferences.json mode 0600, got %04o", perms)
+		if perms := info.Mode().Perm(); perms&0o077 != 0 {
+			t.Fatalf("expected settings.json owner-only perms, got %04o", perms)
 		}
 	}
 
-	// Verify reloading from disk picks up on-disk edits
-	rawFile, err := os.ReadFile(prefsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(prefsPath, []byte(strings.Replace(string(rawFile), `"dark"`, `"light"`, 1)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reloadedStore, err := newStateStore(dataDir)
-	if err != nil {
-		t.Fatalf("newStateStore reload failed: %v", err)
-	}
-	if reloadedStore.Get().Theme != "light" {
-		t.Fatalf("expected reloaded theme light, got %q", reloadedStore.Get().Theme)
+	// Verify secret or unknown keys are rejected fast.
+	for _, badKey := range []string{"GEMINI_API_KEY", "apiKey", "token", "unknownKey"} {
+		if _, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{badKey: "secret"}); err == nil {
+			t.Fatalf("expected SaveTwoTierSettings to reject disallowed key %q", badKey)
+		}
 	}
 
-	// Verify reloading fails fast on corrupt JSON
-	if err := os.WriteFile(prefsPath, []byte("{corrupt"), 0o600); err != nil {
+	// Verify reloading from disk picks up on-disk edits to settings.json.
+	rawFile, err := os.ReadFile(settingsPath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newStateStore(dataDir); err == nil {
-		t.Fatalf("expected newStateStore to fail fast on corrupt JSON")
+	if err := os.WriteFile(settingsPath, []byte(strings.Replace(string(rawFile), `"dark"`, `"light"`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := svc.LoadTwoTierSettings("")
+	if err != nil {
+		t.Fatalf("LoadTwoTierSettings reload failed: %v", err)
+	}
+	if reloaded.Effective["theme"] != "light" {
+		t.Fatalf("expected reloaded theme light, got %v", reloaded.Effective["theme"])
+	}
+
+	// Verify reloading fails fast on corrupt settings.json.
+	if err := os.WriteFile(settingsPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.LoadTwoTierSettings(""); err == nil {
+		t.Fatalf("expected LoadTwoTierSettings to fail fast on corrupt JSON")
 	}
 }
 
@@ -950,7 +964,7 @@ func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
 		t.Fatalf("expected RejectedError reason %q, got %v", "No folder open.", err)
 	}
 
-	// Two-tier settings: global save syncs to PersistedState; workspace overrides overlay cleanly; reset restores global.
+	// Two-tier settings: global save writes settings.json (no preferences.json); workspace overrides overlay cleanly; reset restores global.
 	snap, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{
 		"theme":          "dark",
 		"dvrDurationSec": 90,
@@ -959,8 +973,11 @@ func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SaveTwoTierSettings(global) failed: %v", err)
 	}
-	if snap.Effective["theme"] != "dark" || svc.GetState().Theme != "dark" || svc.GetState().DvrDurationSec != 90 || !svc.GetState().Muted {
-		t.Fatalf("global settings failed to sync with PersistedState: snap=%+v state=%+v", snap, svc.GetState())
+	if snap.Effective["theme"] != "dark" || snap.Effective["muted"] != true {
+		t.Fatalf("unexpected global settings snapshot: snap=%+v", snap)
+	}
+	if _, err := os.Stat(filepath.Join(svc.DataDir(), "preferences.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy preferences.json not to be created, got err=%v", err)
 	}
 
 	// Workspace save fails fast when unbound.
@@ -1153,5 +1170,63 @@ func TestTwoTierToolbarLayoutImageModelAndTestImageModel(t *testing.T) {
 	failNext = genai.APIError{Code: http.StatusNotFound, Status: "NOT_FOUND"}
 	if _, err := svc.TestImageModel(context.Background(), "models/does-not-exist"); !errors.Is(err, gemini.ErrModelNotFound) {
 		t.Fatalf("expected gemini.ErrModelNotFound, got %v", err)
+	}
+}
+
+func TestListCapturesNewestFirstAndSkipsInvalidEntries(t *testing.T) {
+	isolatePlaytestTestEnv(t)
+	svc, err := NewService(Config{DataDir: filepath.Join(t.TempDir(), "captures-data")})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	empty, err := svc.ListCaptures(0)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("expected empty capture list before writes, got %+v err=%v", empty, err)
+	}
+
+	first, err := svc.SaveCaptureBytes("first-frame.png", "image/png", []byte("png-1"))
+	if err != nil {
+		t.Fatalf("SaveCaptureBytes(first) failed: %v", err)
+	}
+	oldTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(first.FilePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.SaveCaptureBytes("second-clip.mp4", "video/mp4", []byte("mp4-22"))
+	if err != nil {
+		t.Fatalf("SaveCaptureBytes(second) failed: %v", err)
+	}
+
+	// Stray non-hex dir and disallowed file inside a capture dir must be ignored.
+	capturesRoot := filepath.Join(svc.DataDir(), "captures")
+	if err := os.MkdirAll(filepath.Join(capturesRoot, "not-a-hex-id"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(capturesRoot, "not-a-hex-id", "ignored.png"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(capturesRoot, first.CaptureID, "notes.txt"), []byte("ignored"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := svc.ListCaptures(10)
+	if err != nil {
+		t.Fatalf("ListCaptures failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 valid captures, got %d: %+v", len(got), got)
+	}
+	if got[0].ResourceURI != second.ResourceURI || got[0].MimeType != "video/mp4" || got[0].Bytes != 6 {
+		t.Fatalf("expected newest capture first, got %+v", got[0])
+	}
+	if got[1].ResourceURI != first.ResourceURI || got[1].MimeType != "image/png" || got[1].Bytes != 5 {
+		t.Fatalf("expected older capture second, got %+v", got[1])
+	}
+
+	limited, err := svc.ListCaptures(1)
+	if err != nil || len(limited) != 1 || limited[0].ResourceURI != second.ResourceURI {
+		t.Fatalf("expected limit=1 to return newest capture only, got %+v err=%v", limited, err)
 	}
 }

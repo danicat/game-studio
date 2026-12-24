@@ -85,7 +85,6 @@ type Service struct {
 	buildTimeout        time.Duration
 	token               string
 
-	state          *stateStore
 	authStore      *auth.Store
 	geminiProvider *gemini.Provider
 	settingsStore  *settings.Store
@@ -125,11 +124,6 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	if err := os.MkdirAll(absDataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create dataDir %q: %w", absDataDir, err)
-	}
-
-	st, err := newStateStore(absDataDir)
-	if err != nil {
-		return nil, err
 	}
 
 	geminiProvider := cfg.GeminiProvider
@@ -190,7 +184,6 @@ func NewService(cfg Config) (*Service, error) {
 		appHTMLOverridePath: strings.TrimSpace(cfg.AppHTMLOverridePath),
 		buildTimeout:        timeout,
 		token:               hex.EncodeToString(tokenBytes[:]),
-		state:               st,
 		authStore:           authStore,
 		geminiProvider:      geminiProvider,
 		settingsStore:       settingsStore,
@@ -452,49 +445,27 @@ func (s *Service) logError(component, format string, args ...any) {
 	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().UTC().Format(time.RFC3339), line)
 }
 
-// GetState returns the current persisted Playtest preferences.
-func (s *Service) GetState() PersistedState {
-	return s.state.Get()
+// AllowedSettingKeys lists every non-secret setting key stored in settings.json.
+var AllowedSettingKeys = map[string]struct{}{
+	"defaultPkg":     {},
+	"dvrDurationSec": {},
+	"muted":          {},
+	"theme":          {},
+	"toolbarLayout":  {},
+	"imageModel":     {},
 }
 
-// UpdatePreferences eagerly persists Layer 3 UI ergonomics preferences (mute, DVR duration, and theme)
-// to ${PLUGIN_DATA}/preferences.json and keeps the global tier of the two-tier settings store in sync.
-func (s *Service) UpdatePreferences(muted *bool, dvrDurationSec *int, theme *string) (PersistedState, error) {
-	st, err := s.state.Update(func(st *PersistedState) {
-		if muted != nil {
-			st.Muted = *muted
-		}
-		if dvrDurationSec != nil {
-			st.DvrDurationSec = ClampDvrDurationSec(*dvrDurationSec)
-		}
-		if theme != nil {
-			st.Theme = NormalizeTheme(*theme)
-		}
-	})
-	if err != nil {
-		return PersistedState{}, err
+// ValidateSettingKey ensures key is a supported non-secret setting key.
+func ValidateSettingKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if _, ok := AllowedSettingKeys[trimmed]; !ok {
+		return fmt.Errorf("unsupported setting key %q (allowed: defaultPkg, dvrDurationSec, muted, theme, toolbarLayout, imageModel; secrets must never be stored in settings)", key)
 	}
-	if s.settingsStore != nil {
-		patch := make(map[string]any, 3)
-		if muted != nil {
-			patch["muted"] = st.Muted
-		}
-		if dvrDurationSec != nil {
-			patch["dvrDurationSec"] = st.DvrDurationSec
-		}
-		if theme != nil {
-			patch["theme"] = st.Theme
-		}
-		if len(patch) > 0 {
-			if _, sErr := s.settingsStore.Save(settings.ScopeGlobal, "", patch); sErr != nil {
-				return PersistedState{}, sErr
-			}
-		}
-	}
-	return st, nil
+	return nil
 }
 
-// LoadTwoTierSettings loads the resolved two-tier preference snapshot (defaults <- global <- workspace).
+// LoadTwoTierSettings loads the resolved two-tier preference snapshot (defaults <- global <- workspace)
+// from ${PLUGIN_DATA}/settings.json and <workspace>/.game-studio/settings.json.
 func (s *Service) LoadTwoTierSettings(workspace string) (*settings.Snapshot, error) {
 	if s == nil || s.settingsStore == nil {
 		return nil, fmt.Errorf("two-tier settings store is not initialized")
@@ -510,11 +481,14 @@ func (s *Service) LoadTwoTierSettings(workspace string) (*settings.Snapshot, err
 	return s.settingsStore.Load(ws)
 }
 
-// SaveTwoTierSettings persists patch to the global or workspace preference tier and returns the updated Snapshot.
-// Global changes to muted, dvrDurationSec, or theme are mirrored to PersistedState for backward compatibility.
+// SaveTwoTierSettings persists non-secret patch keys to the global or workspace settings.json tier
+// and returns the updated Snapshot.
 func (s *Service) SaveTwoTierSettings(scope settings.Scope, workspace string, patch map[string]any) (*settings.Snapshot, error) {
 	if s == nil || s.settingsStore == nil {
 		return nil, fmt.Errorf("two-tier settings store is not initialized")
+	}
+	if scope != settings.ScopeGlobal && scope != settings.ScopeWorkspace {
+		return nil, fmt.Errorf("invalid settings scope %q: must be \"global\" or \"workspace\"", scope)
 	}
 	ws := strings.TrimSpace(workspace)
 	if scope == settings.ScopeWorkspace && ws == "" {
@@ -527,17 +501,13 @@ func (s *Service) SaveTwoTierSettings(scope settings.Scope, workspace string, pa
 		}
 		ws = resolved
 	}
-	normPatch := normalizeSettingsPatch(patch)
-	snap, err := s.settingsStore.Save(scope, ws, normPatch)
-	if err != nil {
-		return nil, err
-	}
-	if scope == settings.ScopeGlobal && s.state != nil {
-		if syncErr := s.syncGlobalSnapshotToState(snap, normPatch); syncErr != nil {
-			return nil, syncErr
+	for k := range patch {
+		if err := ValidateSettingKey(k); err != nil {
+			return nil, err
 		}
 	}
-	return snap, nil
+	normPatch := normalizeSettingsPatch(patch)
+	return s.settingsStore.Save(scope, ws, normPatch)
 }
 
 // ResetWorkspaceSettingsKey removes a single key override from the bound workspace settings file.
@@ -549,11 +519,14 @@ func (s *Service) ResetWorkspaceSettingsKey(workspace, key string) (*settings.Sn
 	if ws == "" {
 		return nil, fmt.Errorf("workspace path is required to reset a workspace setting")
 	}
+	if err := ValidateSettingKey(key); err != nil {
+		return nil, err
+	}
 	resolved, err := s.ValidateWorkspacePath(ws)
 	if err != nil {
 		return nil, err
 	}
-	return s.settingsStore.ResetWorkspaceKey(resolved, key)
+	return s.settingsStore.ResetWorkspaceKey(resolved, strings.TrimSpace(key))
 }
 
 // ResetWorkspaceSettings clears all local overrides for the bound workspace.
@@ -583,6 +556,12 @@ func normalizeSettingsPatch(patch map[string]any) map[string]any {
 			continue
 		}
 		switch k {
+		case "defaultPkg":
+			if str, ok := v.(string); ok {
+				out[k] = strings.TrimSpace(str)
+			} else {
+				out[k] = v
+			}
 		case "dvrDurationSec":
 			switch n := v.(type) {
 			case int:
@@ -617,62 +596,6 @@ func normalizeSettingsPatch(patch map[string]any) map[string]any {
 		}
 	}
 	return out
-}
-
-func (s *Service) syncGlobalSnapshotToState(snap *settings.Snapshot, patch map[string]any) error {
-	if snap == nil {
-		return nil
-	}
-	var (
-		muted *bool
-		dvr   *int
-		theme *string
-	)
-	if v, ok := snap.Global["muted"]; ok {
-		if b, ok := v.(bool); ok {
-			muted = &b
-		}
-	} else if _, deleted := patch["muted"]; deleted {
-		def := false
-		muted = &def
-	}
-	if v, ok := snap.Global["dvrDurationSec"]; ok {
-		switch n := v.(type) {
-		case float64:
-			d := ClampDvrDurationSec(int(n))
-			dvr = &d
-		case int:
-			d := ClampDvrDurationSec(n)
-			dvr = &d
-		}
-	} else if _, deleted := patch["dvrDurationSec"]; deleted {
-		def := DefaultDvrDurationSec
-		dvr = &def
-	}
-	if v, ok := snap.Global["theme"]; ok {
-		if str, ok := v.(string); ok {
-			norm := NormalizeTheme(str)
-			theme = &norm
-		}
-	} else if _, deleted := patch["theme"]; deleted {
-		def := DefaultTheme
-		theme = &def
-	}
-	if muted == nil && dvr == nil && theme == nil {
-		return nil
-	}
-	_, err := s.state.Update(func(st *PersistedState) {
-		if muted != nil {
-			st.Muted = *muted
-		}
-		if dvr != nil {
-			st.DvrDurationSec = *dvr
-		}
-		if theme != nil {
-			st.Theme = *theme
-		}
-	})
-	return err
 }
 
 // Close shuts down the ephemeral HTTP bridge cleanly.

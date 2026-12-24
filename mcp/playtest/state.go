@@ -16,17 +16,12 @@ package playtest
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/danicat/mcp-app-kit/pathguard"
 )
 
 const (
@@ -74,7 +69,7 @@ func NormalizeToolbarLayout(layout string) string {
 	}
 }
 
-// InspectGoToolchain verifies Go WASM compiler readiness for the read-only Settings status card.
+// InspectGoToolchain verifies Go WASM compiler readiness for the Settings status card.
 func InspectGoToolchain(ctx context.Context) (goToolchain string, wasmReady bool) {
 	goCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
@@ -109,91 +104,4 @@ func InspectGoToolchain(ctx context.Context) (goToolchain string, wasmReady bool
 		}
 	}
 	return fmt.Sprintf("%s (missing WebAssembly runtime)", goVer), false
-}
-
-// PersistedState holds eagerly persisted Layer 3 UI ergonomics stored in ${PLUGIN_DATA}/preferences.json.
-// Layer 1 AI credentials live strictly in ${PLUGIN_DATA}/.env (mode 0600) or process env and are never stored here.
-// Workspace binding is strictly per-request / per-view and never persisted globally across conversations.
-type PersistedState struct {
-	Muted          bool   `json:"muted"`
-	DvrDurationSec int    `json:"dvrDurationSec,omitempty"`
-	Theme          string `json:"theme,omitempty"`
-}
-
-func defaultPersistedState() PersistedState {
-	return PersistedState{
-		DvrDurationSec: DefaultDvrDurationSec,
-		Theme:          DefaultTheme,
-	}
-}
-
-func normalizePersistedState(st *PersistedState) {
-	st.DvrDurationSec = ClampDvrDurationSec(st.DvrDurationSec)
-	st.Theme = NormalizeTheme(st.Theme)
-}
-
-type stateStore struct {
-	mu       sync.RWMutex
-	filePath string
-	state    PersistedState
-}
-
-func readPersistedStateFile(fp string) (PersistedState, error) {
-	st := defaultPersistedState()
-	raw, err := os.ReadFile(fp)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return st, nil
-		}
-		return PersistedState{}, fmt.Errorf("read preferences %q: %w", fp, err)
-	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &st); err != nil {
-			return PersistedState{}, fmt.Errorf("decode corrupt preferences %q: %w", fp, err)
-		}
-	}
-	normalizePersistedState(&st)
-	return st, nil
-}
-
-func newStateStore(dataDir string) (*stateStore, error) {
-	if dataDir == "" {
-		return nil, fmt.Errorf("dataDir is required for playtest preferences store")
-	}
-	fp := filepath.Join(dataDir, "preferences.json")
-	st, err := readPersistedStateFile(fp)
-	if err != nil {
-		return nil, err
-	}
-	return &stateStore{filePath: fp, state: st}, nil
-}
-
-func (s *stateStore) Get() PersistedState {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.state
-}
-
-func (s *stateStore) Update(fn func(st *PersistedState)) (PersistedState, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	next := s.state
-	fn(&next)
-	normalizePersistedState(&next)
-
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
-		return PersistedState{}, fmt.Errorf("create preferences dir: %w", err)
-	}
-	payload, err := json.MarshalIndent(next, "", "  ")
-	if err != nil {
-		return PersistedState{}, fmt.Errorf("marshal preferences: %w", err)
-	}
-
-	if err := pathguard.WriteFileAtomic(s.filePath, payload, 0o600); err != nil {
-		return PersistedState{}, fmt.Errorf("write preferences file: %w", err)
-	}
-
-	s.state = next
-	return s.state, nil
 }

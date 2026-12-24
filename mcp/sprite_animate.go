@@ -41,7 +41,7 @@ import (
 // Reference -> 1280x720 Flat-Chroma Anchor Pose (NB3, cached per character) -> 3s 720p Motion Clip (Omni 1.2)
 // -> Automatic Best-Stride Frame Extraction -> Layer 2 Editable Chroma Sheet -> Layer 3 Normalized Transparent Sprite.
 type SpriteAnimateInput struct {
-	RefPath          string `json:"refPath" jsonschema:"Absolute path to the Layer 1 character reference image or turnaround sheet"`
+	RefPath          string `json:"refPath" jsonschema:"Absolute path to the character reference image or turnaround sheet"`
 	AnchorPosePath   string `json:"anchorPosePath,omitempty" jsonschema:"Optional pre-existing 1280x720 flat-chroma single-pose anchor PNG (reused across actions for identical scale; generated and cached automatically when omitted)"`
 	Action           string `json:"action" jsonschema:"Animation action name (e.g. run, idle, jump, attack, hit, death, or custom)"`
 	Frames           int    `json:"frames,omitempty" jsonschema:"Number of extracted animation frames (3..12; defaults to 10 for run/walk, 6 for idle/jump/attack/death, 4 for hit)"`
@@ -49,9 +49,9 @@ type SpriteAnimateInput struct {
 	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex (#00FF00 or #FF00FF); auto-selected from reference when omitted"`
 	DurationMs       int    `json:"durationMs,omitempty" jsonschema:"Optional frame duration in ms for the Aseprite JSON manifest (auto-tuned per action when omitted)"`
 	Note             string `json:"note,omitempty" jsonschema:"Optional motion direction note (e.g. heavy two-handed sword slash, cape whipping in wind)"`
-	OutChromaPngPath string `json:"outChromaPngPath,omitempty" jsonschema:"Optional output path for the Layer 2 editable opaque chroma sheet PNG"`
+	OutChromaPngPath string `json:"outChromaPngPath,omitempty" jsonschema:"Optional output path for the editable opaque chroma sheet PNG"`
 	OutVideoPath     string `json:"outVideoPath,omitempty" jsonschema:"Optional output path to save the intermediate 3s Omni 1.2 MP4 clip"`
-	OutPngPath       string `json:"outPngPath" jsonschema:"Output path for the normalized Layer 3 transparent sprite sheet PNG"`
+	OutPngPath       string `json:"outPngPath" jsonschema:"Output path for the normalized transparent sprite sheet PNG"`
 	OutJsonPath      string `json:"outJsonPath,omitempty" jsonschema:"Optional output path for the standard Aseprite JSON manifest (defaults to outPngPath with .json extension)"`
 	Model            string `json:"model,omitempty" jsonschema:"Optional image model ID for anchor pose generation (defaults to effective imageModel setting)"`
 	Enterprise       bool   `json:"enterprise,omitempty" jsonschema:"Force Vertex AI / Gemini Enterprise ADC authentication"`
@@ -513,7 +513,7 @@ type PlaytestSpriteGenerateVideoInput struct {
 	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
 	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
 	CharacterName    string `json:"characterName" jsonschema:"Character slug (e.g. hero)"`
-	RefPath          string `json:"refPath" jsonschema:"Absolute path to the Layer 1 character reference image"`
+	RefPath          string `json:"refPath" jsonschema:"Absolute path to the character reference image"`
 	AnchorPosePath   string `json:"anchorPosePath,omitempty" jsonschema:"Optional cached 1280x720 flat-chroma single-pose anchor PNG"`
 	Action           string `json:"action" jsonschema:"Action name (e.g. idle, run, jump, attack)"`
 	Prompt           string `json:"prompt,omitempty" jsonschema:"Motion description for the Omni 1.2 video reference"`

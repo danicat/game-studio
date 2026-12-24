@@ -251,11 +251,72 @@ type PlaytestTestModelInput struct {
 	ModelID string `json:"modelId" jsonschema:"Gemini or Vertex AI model ID to test live with the currently configured credentials"`
 }
 
-// PlaytestSetPreferencesInput defines arguments for the app-only playtest_set_preferences tool.
-type PlaytestSetPreferencesInput struct {
-	Muted          *bool   `json:"muted,omitempty" jsonschema:"Game audio mute preference"`
-	DvrDurationSec *int    `json:"dvrDurationSec,omitempty" jsonschema:"DVR video buffer duration in seconds (5 to 120, default 30)"`
-	Theme          *string `json:"theme,omitempty" jsonschema:"UI appearance preference (host, light, or dark)"`
+// PlaytestWorkspaceInput defines arguments for the model-visible playtest_workspace tool.
+type PlaytestWorkspaceInput struct {
+	Action    string `json:"action" jsonschema:"Action to perform: inspect (discover runnable Go packages, git worktree, and sprite projects), build (compile a Go Ebitengine package to WebAssembly and return structured compiler diagnostics), or list_captures (list saved Playtest screenshot and DVR clip resources)"`
+	Workspace string `json:"workspace,omitempty" jsonschema:"Go/Ebitengine game workspace directory path (required for inspect and build)"`
+	Pkg       string `json:"pkg,omitempty" jsonschema:"Optional relative Go main package path inside workspace (e.g. . or ./cmd/game)"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"Optional maximum number of captures to return for list_captures (default 30, max 100)"`
+}
+
+// PlaytestWorkspaceBuildOutput returns structured Go WebAssembly build status without exposing internal loopback tokens.
+type PlaytestWorkspaceBuildOutput struct {
+	OK             bool   `json:"ok"`
+	Status         int    `json:"status"`
+	BuildID        string `json:"buildId,omitempty"`
+	Workspace      string `json:"workspace"`
+	Pkg            string `json:"pkg"`
+	WasmBytes      int64  `json:"wasmBytes,omitempty"`
+	DurationMs     int64  `json:"durationMs,omitempty"`
+	Error          string `json:"error,omitempty"`
+	CompilerOutput string `json:"compilerOutput,omitempty"`
+	ExitCode       int    `json:"exitCode,omitempty"`
+}
+
+// PlaytestWorkspaceOutput returns structured workspace inspection, WASM build, or capture listing results.
+type PlaytestWorkspaceOutput struct {
+	Action                  string                        `json:"action"`
+	Workspace               string                        `json:"workspace,omitempty"`
+	Pkg                     string                        `json:"pkg,omitempty"`
+	Packages                []string                      `json:"packages,omitempty"`
+	HasGoMod                bool                          `json:"hasGoMod,omitempty"`
+	Git                     *playtest.GitWorkspaceMeta    `json:"git,omitempty"`
+	WorkspaceSpriteProjects []SpriteProjectListItem       `json:"workspaceSpriteProjects,omitempty"`
+	Build                   *PlaytestWorkspaceBuildOutput `json:"build,omitempty"`
+	Captures                []playtest.CaptureSummary     `json:"captures,omitempty"`
+}
+
+// GameStudioSettingsInput defines arguments for the model-visible game_studio_settings tool.
+type GameStudioSettingsInput struct {
+	Action         string         `json:"action" jsonschema:"Action to perform: get (load General and Workspace settings plus secret-free App AI readiness), update (persist non-secret settings to global or workspace tier), or reset_workspace (reset one key or all workspace overrides)"`
+	Scope          string         `json:"scope,omitempty" jsonschema:"Settings tier for update: global (default) or workspace"`
+	Workspace      string         `json:"workspace,omitempty" jsonschema:"Bound Go workspace directory path (optional for get; required when scope is workspace or action is reset_workspace)"`
+	Key            string         `json:"key,omitempty" jsonschema:"Optional single setting key to reset when action is reset_workspace (omit to reset all workspace overrides)"`
+	DefaultPkg     *string        `json:"defaultPkg,omitempty" jsonschema:"Default relative Go main package path (e.g. . or ./cmd/game)"`
+	DvrDurationSec *int           `json:"dvrDurationSec,omitempty" jsonschema:"DVR replay buffer duration in seconds (5 to 120, default 30)"`
+	Muted          *bool          `json:"muted,omitempty" jsonschema:"Start Playtest with audio muted"`
+	Theme          *string        `json:"theme,omitempty" jsonschema:"UI theme preference: host, light, or dark"`
+	ToolbarLayout  *string        `json:"toolbarLayout,omitempty" jsonschema:"Toolbar layout preference: wrap or scroll"`
+	ImageModel     *string        `json:"imageModel,omitempty" jsonschema:"App AI image generation model ID (e.g. gemini-nano-banana-3)"`
+	Patch          map[string]any `json:"patch,omitempty" jsonschema:"Optional key-value map of non-secret settings to merge (set a value to null to delete a key; secrets are rejected)"`
+}
+
+// GameStudioAuthReadiness reports secret-free App AI readiness for Host AI tool callers.
+type GameStudioAuthReadiness struct {
+	Configured bool   `json:"configured"`
+	Backend    string `json:"backend"`
+	Detail     string `json:"detail"`
+}
+
+// GameStudioSettingsOutput returns the resolved two-tier settings snapshot and secret-free App AI readiness.
+type GameStudioSettingsOutput struct {
+	Action         string                  `json:"action"`
+	WorkspaceBound bool                    `json:"workspaceBound"`
+	Global         map[string]any          `json:"global"`
+	Workspace      map[string]any          `json:"workspace"`
+	Effective      map[string]any          `json:"effective"`
+	Overrides      []string                `json:"overrides,omitempty"`
+	Auth           GameStudioAuthReadiness `json:"auth"`
 }
 
 // PlaytestSpriteGenerateRefInput generates or normalizes a Character Reference sheet with Nano Banana 3.
@@ -279,7 +340,7 @@ type PlaytestSpriteGenerateRefOutput struct {
 	ScratchSessionID string `json:"scratchSessionId,omitempty"`
 }
 
-// PlaytestSpriteGenerateActionOutput returns both the editable Layer 2 chroma-key sheet and the cascaded Layer 3 transparent sprite.
+// PlaytestSpriteGenerateActionOutput returns both the editable chroma-key sheet and the cascaded transparent sprite.
 type PlaytestSpriteGenerateActionOutput struct {
 	Action           string                   `json:"action"`
 	Pipeline         string                   `json:"pipeline,omitempty"`
@@ -296,32 +357,32 @@ type PlaytestSpriteGenerateActionOutput struct {
 	ScratchSessionID string                   `json:"scratchSessionId,omitempty"`
 }
 
-// PlaytestSpriteMaskEditInput runs a full-sheet Nano Banana 3 binary-mask edit directly on Layer 2
-// (the opaque chroma-key sheet) so neighboring frames preserve continuity, then cascades to Layer 3.
+// PlaytestSpriteMaskEditInput runs a full-sheet Nano Banana 3 binary-mask edit directly on
+// the opaque chroma-key sheet so neighboring frames preserve continuity, then cascades to the transparent sprite.
 type PlaytestSpriteMaskEditInput struct {
 	Workspace        string `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
 	ScratchSessionID string `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
 	CharacterName    string `json:"characterName,omitempty" jsonschema:"Character slug (e.g. hero)"`
 	Action           string `json:"action,omitempty" jsonschema:"Animation action name (e.g. idle)"`
-	ChromaPngPath    string `json:"chromaPngPath" jsonschema:"Path to the Layer 2 opaque chroma-key sheet PNG to edit"`
-	OutPngPath       string `json:"outPngPath,omitempty" jsonschema:"Optional Layer 3 transparent sprite output PNG path"`
-	Cols             int    `json:"cols" jsonschema:"Grid columns in the Layer 2 chroma sheet"`
-	Rows             int    `json:"rows" jsonschema:"Grid rows in the Layer 2 chroma sheet"`
-	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Solid chroma-key hex color of the Layer 2 sheet (e.g. #FF00FF)"`
+	ChromaPngPath    string `json:"chromaPngPath" jsonschema:"Path to the opaque chroma-key sheet PNG to edit"`
+	OutPngPath       string `json:"outPngPath,omitempty" jsonschema:"Optional transparent sprite output PNG path"`
+	Cols             int    `json:"cols" jsonschema:"Grid columns in the chroma sheet"`
+	Rows             int    `json:"rows" jsonschema:"Grid rows in the chroma sheet"`
+	ChromaKey        string `json:"chromaKey,omitempty" jsonschema:"Solid chroma-key hex color of the chroma sheet (e.g. #FF00FF)"`
 	Style            string `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd or pixel-art"`
-	DurationMs       int    `json:"durationMs,omitempty" jsonschema:"Frame duration in ms for the cascaded Layer 3 manifest"`
-	FrameIndex       int    `json:"frameIndex" jsonschema:"0-based frame index to fix inside the Layer 2 grid"`
+	DurationMs       int    `json:"durationMs,omitempty" jsonschema:"Frame duration in ms for the cascaded sprite manifest"`
+	FrameIndex       int    `json:"frameIndex" jsonschema:"0-based frame index to fix inside the chroma grid"`
 	MaskPngBase64    string `json:"maskPngBase64" jsonschema:"Base64-encoded binary PNG mask for the selected cell (white=edit, black=preserve)"`
 	Prompt           string `json:"prompt" jsonschema:"What to fix inside the painted mask region"`
-	RefPath          string `json:"refPath,omitempty" jsonschema:"Optional Layer 1 character reference image path for identity consistency"`
+	RefPath          string `json:"refPath,omitempty" jsonschema:"Optional character reference image path for identity consistency"`
 	Model            string `json:"model,omitempty" jsonschema:"Optional explicit image model ID override (defaults to effective imageModel setting)"`
 }
 
-// PlaytestSpritePackActionSpec describes one Layer 2 chroma sheet to include in the unified Layer 3 Master Atlas.
+// PlaytestSpritePackActionSpec describes one chroma sheet to include in the unified Master Atlas.
 type PlaytestSpritePackActionSpec struct {
-	Path           string `json:"path" jsonschema:"Path to the Layer 2 chroma sheet PNG"`
-	Cols           int    `json:"cols" jsonschema:"Columns in the Layer 2 grid"`
-	Rows           int    `json:"rows,omitempty" jsonschema:"Rows in the Layer 2 grid (default 1)"`
+	Path           string `json:"path" jsonschema:"Path to the chroma sheet PNG"`
+	Cols           int    `json:"cols" jsonschema:"Columns in the chroma grid"`
+	Rows           int    `json:"rows,omitempty" jsonschema:"Rows in the chroma grid (default 1)"`
 	ChromaKey      string `json:"chromaKey,omitempty" jsonschema:"Optional chroma key hex color (e.g. #FF00FF)"`
 	Tag            string `json:"tag" jsonschema:"Animation tag name"`
 	DurationMs     int    `json:"durationMs,omitempty" jsonschema:"Frame duration in ms"`
@@ -329,15 +390,15 @@ type PlaytestSpritePackActionSpec struct {
 	ExcludedFrames []int  `json:"excludedFrames,omitempty" jsonschema:"Optional 0-based frame indices to drop before packing"`
 }
 
-// PlaytestSpritePackAtlasInput packs all active Layer 2 chroma sheets into one uniform-scale Layer 3 Master Atlas.
+// PlaytestSpritePackAtlasInput packs all active chroma sheets into one uniform-scale Master Atlas.
 type PlaytestSpritePackAtlasInput struct {
 	Workspace        string                         `json:"workspace,omitempty" jsonschema:"Active Go workspace directory"`
 	ScratchSessionID string                         `json:"scratchSessionId,omitempty" jsonschema:"Optional isolated scratch session ID when running App AI in unbound mode"`
 	CharacterName    string                         `json:"characterName" jsonschema:"Character slug used for internal/assets/<character>.png and .json"`
 	Style            string                         `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd (default, 256px) or pixel-art (64px)"`
-	ChromaKey        string                         `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex color shared across Layer 2 sheets"`
+	ChromaKey        string                         `json:"chromaKey,omitempty" jsonschema:"Optional explicit chroma key hex color shared across action sheets"`
 	FrameSize        int                            `json:"frameSize,omitempty" jsonschema:"Optional explicit square frame size override"`
-	Actions          []PlaytestSpritePackActionSpec `json:"actions" jsonschema:"Ordered list of Layer 2 action sheets to cascade into the Master Atlas"`
+	Actions          []PlaytestSpritePackActionSpec `json:"actions" jsonschema:"Ordered list of action sheets to cascade into the Master Atlas"`
 }
 
 // PlaytestSpritePackAtlasOutput returns the packed Master Atlas sprite data and QA report.
@@ -396,6 +457,12 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 	})
 	if err != nil {
 		panic(fmt.Sprintf("build modelOnlyMeta: %v", err))
+	}
+	modelAndAppMeta, err := mcpui.ToolMeta(mcpui.ToolMetaOptions{
+		Visibility: []string{"model", "app"},
+	})
+	if err != nil {
+		panic(fmt.Sprintf("build modelAndAppMeta: %v", err))
 	}
 	playtestEntryMeta, err := mcpui.ToolMeta(mcpui.ToolMetaOptions{
 		ResourceURI: playtestAppURI,
@@ -491,7 +558,7 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "sprite_animate",
-		Description: "Generate a smooth 2D character animation sprite sheet from a Character Reference using Nano Banana 3 (cached 1280x720 chroma anchor) + Gemini Omni 1.2 Flash (3s motion clip) with automatic best-stride slicing, Layer 2 chroma sheet export, and Layer 3 normalized transparent PNG + Aseprite JSON",
+		Description: "Generate a smooth 2D character animation sprite sheet from a Character Reference using Nano Banana 3 (cached 1280x720 chroma anchor) + Gemini Omni 1.2 Flash (3s motion clip) with automatic best-stride slicing, opaque chroma sheet export, and normalized transparent PNG + Aseprite JSON",
 		Meta:        modelOnlyMeta,
 	}, makeSpriteAnimateHandler(playtestSvc))
 
@@ -507,6 +574,18 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 		Description: "Open or update the Game Studio Ebitengine WebAssembly Playtest UI pane with optional project path and auto-build",
 		Meta:        playtestEntryMeta,
 	}, makeOpenPlaytestHandler(playtestSvc))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "playtest_workspace",
+		Description: "Inspect a Go Ebitengine workspace (runnable packages, git worktree, sprite projects), compile a package to WebAssembly with structured compiler diagnostics, or list saved Playtest capture resources",
+		Meta:        modelAndAppMeta,
+	}, makePlaytestWorkspaceHandler(playtestSvc))
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "game_studio_settings",
+		Description: "Read, update, or reset non-secret Game Studio General and Workspace settings (defaultPkg, dvrDurationSec, muted, theme, toolbarLayout, imageModel) and inspect secret-free App AI readiness",
+		Meta:        modelAndAppMeta,
+	}, makeGameStudioSettingsHandler(playtestSvc))
 
 	mcpui.AddAppTool(server, &mcp.Tool{
 		Name:        "playtest_get_state",
@@ -553,11 +632,6 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 		Description: "App-only: validate a Gemini or Vertex AI model ID and verify live accessibility with configured credentials (zero fallback)",
 	}, makePlaytestTestModelHandler(playtestSvc))
 
-	mcpui.AddAppTool(server, &mcp.Tool{
-		Name:        "playtest_set_preferences",
-		Description: "App-only: eagerly persist Layer 3 UI ergonomics (audio mute, DVR duration, theme) to preferences.json",
-	}, makePlaytestSetPreferencesHandler(playtestSvc))
-
 	auth.RegisterAuthTools(server, playtestSvc.AuthStore())
 
 	mcpui.AddAppTool(server, &mcp.Tool{
@@ -567,7 +641,7 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 
 	mcpui.AddAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_mask_edit",
-		Description: "App-only: apply a full-sheet Nano Banana 3 binary mask edit directly on Layer 2 (opaque chroma-key sheet) and cascade automatically to Layer 3 transparent sprite",
+		Description: "App-only: apply a full-sheet Nano Banana 3 binary mask edit directly on the opaque chroma-key sheet and cascade automatically to the transparent sprite",
 	}, makePlaytestSpriteMaskEditHandler(playtestSvc))
 
 	mcpui.AddAppTool(server, &mcp.Tool{
@@ -577,7 +651,7 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 
 	mcpui.AddAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_extract_action",
-		Description: "App-only: extract a chosen number of frames from an Omni or imported motion video, pack Layer 2 chroma sheet, and cascade to Layer 3 transparent sprite",
+		Description: "App-only: extract a chosen number of frames from an Omni or imported motion video, pack an opaque chroma sheet, and cascade to a transparent sprite",
 	}, makePlaytestSpriteExtractActionHandler(playtestSvc))
 
 	mcpui.AddAppTool(server, &mcp.Tool{
@@ -597,7 +671,7 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 
 	mcpui.AddAppTool(server, &mcp.Tool{
 		Name:        "playtest_sprite_pack_atlas",
-		Description: "App-only: cascade all active Layer 2 chroma sheets into a single uniform-scale Layer 3 Master Atlas PNG and Aseprite JSON manifest",
+		Description: "App-only: cascade all active action chroma sheets into a single uniform-scale Master Atlas PNG and Aseprite JSON manifest",
 	}, makePlaytestSpritePackAtlasHandler(playtestSvc))
 
 	mcpui.AddAppTool(server, &mcp.Tool{
@@ -799,7 +873,6 @@ func applyTwoTierSettingsToOutput(out *OpenPlaytestOutput, snap *settings.Snapsh
 
 func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlaytestInput, OpenPlaytestOutput] {
 	return func(_ context.Context, _ *mcp.CallToolRequest, in OpenPlaytestInput) (*mcp.CallToolResult, OpenPlaytestOutput, error) {
-		st := svc.GetState()
 		reqWS := strings.TrimSpace(in.Workspace)
 		reqPkg := strings.TrimSpace(in.Pkg)
 		bindToken := strings.TrimSpace(in.BindToken)
@@ -807,9 +880,8 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 
 		out := OpenPlaytestOutput{
 			AutoBuild:      in.AutoBuild,
-			Muted:          st.Muted,
-			DvrDurationSec: playtest.ClampDvrDurationSec(st.DvrDurationSec),
-			Theme:          playtest.NormalizeTheme(st.Theme),
+			DvrDurationSec: playtest.DefaultDvrDurationSec,
+			Theme:          playtest.DefaultTheme,
 			RunnerOrigin:   svc.Origin(),
 		}
 
@@ -886,7 +958,7 @@ func makeOpenPlaytestHandler(svc *playtest.Service) mcp.ToolHandlerFor[OpenPlayt
 	}
 }
 
-func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st playtest.PersistedState, workspace, pkg string) PlaytestStateOutput {
+func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, workspace, pkg string) PlaytestStateOutput {
 	var authSettings auth.SettingsPayload
 	if store := svc.AuthStore(); store != nil {
 		authSettings = store.Settings()
@@ -894,9 +966,8 @@ func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st pla
 	goToolchain, wasmReady := svc.GoToolchainStatus(ctx)
 	out := PlaytestStateOutput{
 		OpenPlaytestOutput: OpenPlaytestOutput{
-			Muted:          st.Muted,
-			DvrDurationSec: playtest.ClampDvrDurationSec(st.DvrDurationSec),
-			Theme:          playtest.NormalizeTheme(st.Theme),
+			DvrDurationSec: playtest.DefaultDvrDurationSec,
+			Theme:          playtest.DefaultTheme,
 			RunnerOrigin:   svc.Origin(),
 		},
 		CaptureUploadURL: svc.CaptureUploadURL(),
@@ -926,8 +997,7 @@ func buildPlaytestStateOutput(ctx context.Context, svc *playtest.Service, st pla
 
 func makePlaytestGetStateHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestGetStateInput, PlaytestStateOutput] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestGetStateInput) (*mcp.CallToolResult, PlaytestStateOutput, error) {
-		st := svc.GetState()
-		return nil, buildPlaytestStateOutput(ctx, svc, st, in.Workspace, in.Pkg), nil
+		return nil, buildPlaytestStateOutput(ctx, svc, in.Workspace, in.Pkg), nil
 	}
 }
 
@@ -957,7 +1027,6 @@ func makePlaytestAwaitBindHandler(svc *playtest.Service) mcp.ToolHandlerFor[Play
 		if err != nil {
 			return nil, PlaytestAwaitBindOutput{}, err
 		}
-		st := svc.GetState()
 		openOut := OpenPlaytestOutput{
 			Workspace:               info.Workspace,
 			Pkg:                     info.Pkg,
@@ -966,9 +1035,8 @@ func makePlaytestAwaitBindHandler(svc *playtest.Service) mcp.ToolHandlerFor[Play
 			Git:                     info.Git,
 			WorkspaceSpriteProjects: DiscoverWorkspaceSpriteProjects(svc, info.Workspace),
 			AutoBuild:               res.AutoBuild,
-			Muted:                   st.Muted,
-			DvrDurationSec:          playtest.ClampDvrDurationSec(st.DvrDurationSec),
-			Theme:                   playtest.NormalizeTheme(st.Theme),
+			DvrDurationSec:          playtest.DefaultDvrDurationSec,
+			Theme:                   playtest.DefaultTheme,
 			RunnerOrigin:            svc.Origin(),
 		}
 		if snap, sErr := svc.LoadTwoTierSettings(info.Workspace); sErr == nil {
@@ -1186,13 +1254,192 @@ func makePlaytestSaveLooseAssetHandler(svc *playtest.Service) mcp.ToolHandlerFor
 	}
 }
 
-func makePlaytestSetPreferencesHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSetPreferencesInput, playtest.PersistedState] {
-	return func(_ context.Context, _ *mcp.CallToolRequest, in PlaytestSetPreferencesInput) (*mcp.CallToolResult, playtest.PersistedState, error) {
-		st, err := svc.UpdatePreferences(in.Muted, in.DvrDurationSec, in.Theme)
-		if err != nil {
-			return nil, playtest.PersistedState{}, err
+func makePlaytestWorkspaceHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestWorkspaceInput, PlaytestWorkspaceOutput] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in PlaytestWorkspaceInput) (*mcp.CallToolResult, PlaytestWorkspaceOutput, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		switch action {
+		case "inspect":
+			if strings.TrimSpace(in.Workspace) == "" {
+				return nil, PlaytestWorkspaceOutput{}, fmt.Errorf("workspace path is required for playtest_workspace action \"inspect\"")
+			}
+			info, err := svc.ResolveWorkspace(in.Workspace, in.Pkg)
+			if err != nil {
+				return nil, PlaytestWorkspaceOutput{}, err
+			}
+			projects := DiscoverWorkspaceSpriteProjects(svc, info.Workspace)
+			out := PlaytestWorkspaceOutput{
+				Action:                  "inspect",
+				Workspace:               info.Workspace,
+				Pkg:                     info.Pkg,
+				Packages:                info.Packages,
+				HasGoMod:                info.HasGoMod,
+				Git:                     info.Git,
+				WorkspaceSpriteProjects: projects,
+			}
+			summary := fmt.Sprintf("Inspected %s: default pkg %s (%d runnable package(s), %d sprite project(s)).", info.Workspace, info.Pkg, len(info.Packages), len(projects))
+			return mcpui.StructuredResult(summary, out)
+
+		case "build":
+			if strings.TrimSpace(in.Workspace) == "" {
+				return nil, PlaytestWorkspaceOutput{}, fmt.Errorf("workspace path is required for playtest_workspace action \"build\"")
+			}
+			reportToolProgress(ctx, req, 0, 100, "Compiling Go WebAssembly...")
+			res, err := svc.CompileGoWasm(ctx, in.Workspace, in.Pkg)
+			if err != nil {
+				return nil, PlaytestWorkspaceOutput{}, err
+			}
+			buildOut := &PlaytestWorkspaceBuildOutput{
+				OK:             res.OK,
+				Status:         res.Status,
+				BuildID:        res.BuildID,
+				Workspace:      res.Workspace,
+				Pkg:            res.Pkg,
+				WasmBytes:      res.WasmBytes,
+				DurationMs:     res.DurationMs,
+				Error:          res.Error,
+				CompilerOutput: res.CompilerOutput,
+				ExitCode:       res.ExitCode,
+			}
+			out := PlaytestWorkspaceOutput{
+				Action:    "build",
+				Workspace: res.Workspace,
+				Pkg:       res.Pkg,
+				Build:     buildOut,
+			}
+			var summary string
+			if res.OK {
+				reportToolProgress(ctx, req, 100, 100, "WASM build ready")
+				summary = fmt.Sprintf("Built Go WebAssembly for %s (%s): %d bytes in %dms.", res.Workspace, res.Pkg, res.WasmBytes, res.DurationMs)
+			} else {
+				reportToolProgress(ctx, req, 100, 100, "WASM compilation failed")
+				summary = fmt.Sprintf("Go WebAssembly build failed for %s (%s) with exit code %d: %s", res.Workspace, res.Pkg, res.ExitCode, res.Error)
+			}
+			return mcpui.StructuredResult(summary, out)
+
+		case "list_captures":
+			captures, err := svc.ListCaptures(in.Limit)
+			if err != nil {
+				return nil, PlaytestWorkspaceOutput{}, err
+			}
+			out := PlaytestWorkspaceOutput{
+				Action:   "list_captures",
+				Captures: captures,
+			}
+			summary := fmt.Sprintf("Found %d saved Playtest capture(s).", len(captures))
+			return mcpui.StructuredResult(summary, out)
+
+		default:
+			return nil, PlaytestWorkspaceOutput{}, fmt.Errorf("unsupported playtest_workspace action %q: expected \"inspect\", \"build\", or \"list_captures\"", in.Action)
 		}
-		return nil, st, nil
+	}
+}
+
+func buildGameStudioSettingsOutput(svc *playtest.Service, action string, snap *settings.Snapshot) GameStudioSettingsOutput {
+	readiness := GameStudioAuthReadiness{
+		Configured: false,
+		Backend:    string(auth.BackendNone),
+		Detail:     "App AI credentials are not configured. Open Settings -> Configure App AI.",
+	}
+	if store := svc.AuthStore(); store != nil {
+		st := store.Settings().Auth
+		readiness = GameStudioAuthReadiness{
+			Configured: st.Configured,
+			Backend:    string(st.Backend),
+			Detail:     st.Detail,
+		}
+	}
+	out := GameStudioSettingsOutput{
+		Action: action,
+		Auth:   readiness,
+	}
+	if snap != nil {
+		out.WorkspaceBound = snap.WorkspaceBound
+		out.Global = snap.Global
+		out.Workspace = snap.Workspace
+		out.Effective = snap.Effective
+		out.Overrides = snap.Overrides
+	}
+	return out
+}
+
+func makeGameStudioSettingsHandler(svc *playtest.Service) mcp.ToolHandlerFor[GameStudioSettingsInput, GameStudioSettingsOutput] {
+	return func(_ context.Context, _ *mcp.CallToolRequest, in GameStudioSettingsInput) (*mcp.CallToolResult, GameStudioSettingsOutput, error) {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		switch action {
+		case "get":
+			snap, err := svc.LoadTwoTierSettings(in.Workspace)
+			if err != nil {
+				return nil, GameStudioSettingsOutput{}, err
+			}
+			out := buildGameStudioSettingsOutput(svc, "get", snap)
+			summary := fmt.Sprintf("Loaded Game Studio settings (workspaceBound=%v, authConfigured=%v, backend=%s).", out.WorkspaceBound, out.Auth.Configured, out.Auth.Backend)
+			return mcpui.StructuredResult(summary, out)
+
+		case "update":
+			scope := settings.Scope(strings.ToLower(strings.TrimSpace(in.Scope)))
+			if scope == "" {
+				scope = settings.ScopeGlobal
+			}
+			patch := make(map[string]any, len(in.Patch)+6)
+			for k, v := range in.Patch {
+				patch[k] = v
+			}
+			if in.DefaultPkg != nil {
+				patch["defaultPkg"] = *in.DefaultPkg
+			}
+			if in.DvrDurationSec != nil {
+				patch["dvrDurationSec"] = *in.DvrDurationSec
+			}
+			if in.Muted != nil {
+				patch["muted"] = *in.Muted
+			}
+			if in.Theme != nil {
+				patch["theme"] = *in.Theme
+			}
+			if in.ToolbarLayout != nil {
+				patch["toolbarLayout"] = *in.ToolbarLayout
+			}
+			if in.ImageModel != nil {
+				patch["imageModel"] = *in.ImageModel
+			}
+			if len(patch) == 0 {
+				return nil, GameStudioSettingsOutput{}, fmt.Errorf("at least one setting field or patch key is required for game_studio_settings action \"update\"")
+			}
+			snap, err := svc.SaveTwoTierSettings(scope, in.Workspace, patch)
+			if err != nil {
+				return nil, GameStudioSettingsOutput{}, err
+			}
+			out := buildGameStudioSettingsOutput(svc, "update", snap)
+			summary := fmt.Sprintf("Updated %d Game Studio %s setting(s).", len(patch), scope)
+			return mcpui.StructuredResult(summary, out)
+
+		case "reset_workspace":
+			ws := strings.TrimSpace(in.Workspace)
+			if ws == "" {
+				return nil, GameStudioSettingsOutput{}, fmt.Errorf("workspace path is required for game_studio_settings action \"reset_workspace\"")
+			}
+			var (
+				snap *settings.Snapshot
+				err  error
+			)
+			if key := strings.TrimSpace(in.Key); key != "" {
+				snap, err = svc.ResetWorkspaceSettingsKey(ws, key)
+			} else {
+				snap, err = svc.ResetWorkspaceSettings(ws)
+			}
+			if err != nil {
+				return nil, GameStudioSettingsOutput{}, err
+			}
+			out := buildGameStudioSettingsOutput(svc, "reset_workspace", snap)
+			summary := "Reset Game Studio workspace setting overrides."
+			if key := strings.TrimSpace(in.Key); key != "" {
+				summary = fmt.Sprintf("Reset Game Studio workspace override for %q.", key)
+			}
+			return mcpui.StructuredResult(summary, out)
+
+		default:
+			return nil, GameStudioSettingsOutput{}, fmt.Errorf("unsupported game_studio_settings action %q: expected \"get\", \"update\", or \"reset_workspace\"", in.Action)
+		}
 	}
 }
 

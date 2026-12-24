@@ -218,6 +218,11 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"sprite_animate",
 		"image_generate",
 	}
+	modelAndAppTools := []string{
+		"open_playtest",
+		"playtest_workspace",
+		"game_studio_settings",
+	}
 	appOnlyTools := []string{
 		"playtest_get_state",
 		"playtest_await_bind",
@@ -228,7 +233,6 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"playtest_save_loose_asset",
 		"playtest_list_directory",
 		"playtest_test_model",
-		"playtest_set_preferences",
 		"app_get_settings",
 		"app_configure_enterprise_auth",
 		"app_refresh_auth",
@@ -245,6 +249,7 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 	for _, removed := range []string{
 		"playtest_resolve_workspace",
 		"playtest_sprite_load",
+		"playtest_set_preferences",
 		"music_synthesize",
 		"sfx_synthesize",
 		"sprite_compile",
@@ -254,7 +259,7 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 			t.Fatalf("removed tool %q must not be registered", removed)
 		}
 	}
-	wantTools := append(append([]string{}, modelOnlyTools...), "open_playtest")
+	wantTools := append(append([]string{}, modelOnlyTools...), modelAndAppTools...)
 	wantTools = append(wantTools, appOnlyTools...)
 	if len(byName) != len(wantTools) {
 		t.Fatalf("expected %d registered tools, got %d (%+v)", len(wantTools), len(byName), byName)
@@ -275,6 +280,15 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		}
 		if !strings.Contains(string(metaBytes), `"visibility":["model"]`) {
 			t.Fatalf("tool %q must explicitly set _meta.ui.visibility=[\"model\"], got %s", name, string(metaBytes))
+		}
+	}
+	for _, name := range modelAndAppTools {
+		metaBytes, err := json.Marshal(byName[name].Meta)
+		if err != nil {
+			t.Fatalf("marshal %s meta: %v", name, err)
+		}
+		if !strings.Contains(string(metaBytes), `"visibility":["model","app"]`) {
+			t.Fatalf("tool %q must explicitly set _meta.ui.visibility=[\"model\",\"app\"], got %s", name, string(metaBytes))
 		}
 	}
 	for _, name := range appOnlyTools {
@@ -575,17 +589,25 @@ func TestPlaytestMCPAppMetadataAndResources(t *testing.T) {
 		t.Fatalf("unexpected playtest_get_state({}) output: %+v", stateOut)
 	}
 
-	// Verify playtest_set_preferences persists theme override and reflects in playtest_get_state
+	// Verify game_studio_settings persists theme and DVR duration to settings.json and reflects in playtest_get_state
 	prefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "playtest_set_preferences",
-		Arguments: map[string]any{"theme": "dark", "dvrDurationSec": 60},
+		Name: "game_studio_settings",
+		Arguments: map[string]any{
+			"action":         "update",
+			"scope":          "global",
+			"theme":          "dark",
+			"dvrDurationSec": 60,
+		},
 	})
 	if err != nil {
-		t.Fatalf("playtest_set_preferences failed: %v", err)
+		t.Fatalf("game_studio_settings(update) failed: %v", err)
 	}
-	prefOut := decodeStructured[playtest.PersistedState](t, prefRes)
-	if prefOut.Theme != "dark" || prefOut.DvrDurationSec != 60 {
-		t.Fatalf("unexpected playtest_set_preferences output: %+v", prefOut)
+	prefOut := decodeStructured[GameStudioSettingsOutput](t, prefRes)
+	if prefOut.Effective["theme"] != "dark" || prefOut.Effective["dvrDurationSec"] != float64(60) {
+		t.Fatalf("unexpected game_studio_settings output: %+v", prefOut)
+	}
+	if _, statErr := os.Stat(filepath.Join(svc.DataDir(), "preferences.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected legacy preferences.json not to be created, got err=%v", statErr)
 	}
 
 	// Verify loopback HTTP capture upload via X-Playtest-Token header & binary resource template readback
@@ -691,7 +713,6 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		{name: "playtest_get_settings", args: map[string]any{}},
 		{name: "playtest_save_settings", args: map[string]any{"scope": "global", "patch": map[string]any{"theme": "dark"}}},
 		{name: "playtest_save_loose_asset", args: map[string]any{"sourcePath": "ref-template", "destinationPath": "~/Downloads/tpl.png"}},
-		{name: "playtest_set_preferences", args: map[string]any{"theme": "dark"}},
 		{name: "app_get_settings", args: map[string]any{}},
 		{name: "app_configure_enterprise_auth", args: map[string]any{"project": "cli-denied-proj"}},
 		{name: "app_refresh_auth", args: map[string]any{}},
@@ -1103,20 +1124,22 @@ func TestMCPConfigSettingsAndReload(t *testing.T) {
 	}
 
 	prefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_set_preferences",
+		Name: "game_studio_settings",
 		Arguments: map[string]any{
-			"theme": "dark",
+			"action": "update",
+			"scope":  "global",
+			"theme":  "dark",
 		},
 	})
 	if err != nil {
-		t.Fatalf("playtest_set_preferences failed: %v", err)
+		t.Fatalf("game_studio_settings(update) failed: %v", err)
 	}
 	if raw, _ := json.Marshal(prefRes); strings.Contains(string(raw), secretKey) {
-		t.Fatalf("playtest_set_preferences leaked raw GEMINI_API_KEY: %s", string(raw))
+		t.Fatalf("game_studio_settings leaked raw GEMINI_API_KEY: %s", string(raw))
 	}
-	prefState := decodeStructured[playtest.PersistedState](t, prefRes)
-	if prefState.Theme != "dark" {
-		t.Fatalf("unexpected PersistedState: %+v", prefState)
+	prefState := decodeStructured[GameStudioSettingsOutput](t, prefRes)
+	if prefState.Effective["theme"] != "dark" || !prefState.Auth.Configured || prefState.Auth.Backend != string(auth.BackendAPIKey) {
+		t.Fatalf("unexpected GameStudioSettingsOutput: %+v", prefState)
 	}
 
 	// 9. Verify image_generate authenticates using hot-reloaded .env GEMINI_API_KEY.
@@ -3222,5 +3245,237 @@ func TestPlaytestTestModelAndImageModelWiring(t *testing.T) {
 	_ = decodeStructured[PlaytestSpriteGenerateRefOutput](t, refRes)
 	if !strings.Contains(seenGenPath, "gemini-3.1-flash-lite-image") {
 		t.Fatalf("expected playtest_sprite_generate_ref to use workspace imageModel setting, got request path %q", seenGenPath)
+	}
+}
+
+func TestPlaytestWorkspaceAndGameStudioSettingsTools(t *testing.T) {
+	ctx := context.Background()
+	// Connect as a non-UI CLI / Host AI client (supportsUI=false) to prove both tools are model-visible without UI caps.
+	cliSession, svc := connectInMemoryMCPWithCaps(t, false)
+	fakeHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir failed: %v", err)
+	}
+
+	secretKey := "AIzaSy-MODEL-SETTINGS-SECRET-TEST"
+	if err := svc.AuthStore().WriteKeys(map[string]string{auth.EnvGeminiAPIKey: secretKey}, nil); err != nil {
+		t.Fatalf("WriteKeys failed: %v", err)
+	}
+
+	wsDir := filepath.Join(fakeHome, "host_ai_game")
+	cmdDir := filepath.Join(wsDir, "cmd", "game")
+	badPkgDir := filepath.Join(wsDir, "cmd", "broken")
+	for _, d := range []string{cmdDir, badPkgDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "go.mod"), []byte("module example.com/hostgame\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badPkgDir, "main.go"), []byte("package main\nfunc main() { undefinedSymbol() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. playtest_workspace(inspect) discovers runnable packages and enforces path confinement.
+	inspectRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_workspace",
+		Arguments: map[string]any{
+			"action":    "inspect",
+			"workspace": wsDir,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_workspace(inspect) failed: %v", err)
+	}
+	inspectOut := decodeStructured[PlaytestWorkspaceOutput](t, inspectRes)
+	if inspectOut.Action != "inspect" || !inspectOut.HasGoMod || len(inspectOut.Packages) != 2 {
+		t.Fatalf("unexpected playtest_workspace(inspect) output: %+v", inspectOut)
+	}
+	blockedRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_workspace",
+		Arguments: map[string]any{
+			"action":    "inspect",
+			"workspace": fakeHome,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_workspace(inspect blocked) transport err: %v", err)
+	}
+	_ = callToolErrorText(t, blockedRes)
+
+	// 2. playtest_workspace(build) compiles clean Go WASM without leaking loopback URLs/tokens,
+	//    and returns structured compiler diagnostics on broken code.
+	buildRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_workspace",
+		Arguments: map[string]any{
+			"action":    "build",
+			"workspace": wsDir,
+			"pkg":       "./cmd/game",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_workspace(build) failed: %v", err)
+	}
+	if raw, _ := json.Marshal(buildRes); strings.Contains(string(raw), svc.Token()) || strings.Contains(string(raw), "runnerUrl") {
+		t.Fatalf("playtest_workspace(build) must not leak loopback tokens or runnerUrl: %s", string(raw))
+	}
+	buildOut := decodeStructured[PlaytestWorkspaceOutput](t, buildRes)
+	if buildOut.Build == nil || !buildOut.Build.OK || buildOut.Build.WasmBytes <= 0 || buildOut.Build.Pkg != "./cmd/game" {
+		t.Fatalf("unexpected playtest_workspace(build) success output: %+v", buildOut)
+	}
+
+	brokenRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_workspace",
+		Arguments: map[string]any{
+			"action":    "build",
+			"workspace": wsDir,
+			"pkg":       "./cmd/broken",
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_workspace(build broken) failed: %v", err)
+	}
+	brokenOut := decodeStructured[PlaytestWorkspaceOutput](t, brokenRes)
+	if brokenOut.Build == nil || brokenOut.Build.OK || brokenOut.Build.ExitCode == 0 || !strings.Contains(brokenOut.Build.CompilerOutput, "undefinedSymbol") {
+		t.Fatalf("expected structured compiler error from playtest_workspace(build), got %+v", brokenOut)
+	}
+
+	// 3. playtest_workspace(list_captures) returns saved capture resources newest-first.
+	if _, err := svc.SaveCaptureBytes("bug-frame.png", "image/png", makeMinimalPNG(t, 2, 2)); err != nil {
+		t.Fatalf("SaveCaptureBytes failed: %v", err)
+	}
+	capRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "playtest_workspace",
+		Arguments: map[string]any{
+			"action": "list_captures",
+			"limit":  5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("playtest_workspace(list_captures) failed: %v", err)
+	}
+	capOut := decodeStructured[PlaytestWorkspaceOutput](t, capRes)
+	if capOut.Action != "list_captures" || len(capOut.Captures) != 1 || capOut.Captures[0].Filename != "bug-frame.png" || !strings.HasPrefix(capOut.Captures[0].ResourceURI, "playtest://captures/") {
+		t.Fatalf("unexpected playtest_workspace(list_captures) output: %+v", capOut)
+	}
+
+	badActionRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "playtest_workspace",
+		Arguments: map[string]any{"action": "bogus"},
+	})
+	if err != nil {
+		t.Fatalf("playtest_workspace(bogus) transport err: %v", err)
+	}
+	_ = callToolErrorText(t, badActionRes)
+
+	// 4. game_studio_settings manages General + Workspace settings, exposes secret-free auth readiness,
+	//    rejects secrets/unknown keys, and never writes legacy preferences.json.
+	getRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "game_studio_settings",
+		Arguments: map[string]any{
+			"action":    "get",
+			"workspace": wsDir,
+		},
+	})
+	if err != nil {
+		t.Fatalf("game_studio_settings(get) failed: %v", err)
+	}
+	if raw, _ := json.Marshal(getRes); strings.Contains(string(raw), secretKey) {
+		t.Fatalf("game_studio_settings(get) leaked raw API key: %s", string(raw))
+	}
+	getOut := decodeStructured[GameStudioSettingsOutput](t, getRes)
+	if !getOut.WorkspaceBound || !getOut.Auth.Configured || getOut.Auth.Backend != string(auth.BackendAPIKey) {
+		t.Fatalf("unexpected game_studio_settings(get) output: %+v", getOut)
+	}
+
+	updGlobalRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "game_studio_settings",
+		Arguments: map[string]any{
+			"action":         "update",
+			"scope":          "global",
+			"theme":          "dark",
+			"dvrDurationSec": 999,
+			"muted":          true,
+			"toolbarLayout":  "scroll",
+		},
+	})
+	if err != nil {
+		t.Fatalf("game_studio_settings(update global) failed: %v", err)
+	}
+	updGlobal := decodeStructured[GameStudioSettingsOutput](t, updGlobalRes)
+	if updGlobal.Effective["theme"] != "dark" || updGlobal.Effective["dvrDurationSec"] != float64(playtest.MaxDvrDurationSec) || updGlobal.Effective["muted"] != true || updGlobal.Effective["toolbarLayout"] != "scroll" {
+		t.Fatalf("unexpected global settings update: %+v", updGlobal)
+	}
+
+	updWSRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "game_studio_settings",
+		Arguments: map[string]any{
+			"action":     "update",
+			"scope":      "workspace",
+			"workspace":  wsDir,
+			"theme":      "light",
+			"defaultPkg": "./cmd/game",
+		},
+	})
+	if err != nil {
+		t.Fatalf("game_studio_settings(update workspace) failed: %v", err)
+	}
+	updWS := decodeStructured[GameStudioSettingsOutput](t, updWSRes)
+	if updWS.Effective["theme"] != "light" || updWS.Effective["defaultPkg"] != "./cmd/game" || updWS.Global["theme"] != "dark" {
+		t.Fatalf("unexpected workspace settings update: %+v", updWS)
+	}
+
+	// Secret key injection into settings patch must be rejected.
+	secretPatchRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "game_studio_settings",
+		Arguments: map[string]any{
+			"action": "update",
+			"scope":  "global",
+			"patch":  map[string]any{"GEMINI_API_KEY": "must-fail"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("game_studio_settings(secret patch) transport err: %v", err)
+	}
+	_ = callToolErrorText(t, secretPatchRes)
+
+	// Reset single workspace key, then reset all workspace overrides.
+	resetOneRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "game_studio_settings",
+		Arguments: map[string]any{
+			"action":    "reset_workspace",
+			"workspace": wsDir,
+			"key":       "theme",
+		},
+	})
+	if err != nil {
+		t.Fatalf("game_studio_settings(reset_workspace key) failed: %v", err)
+	}
+	resetOne := decodeStructured[GameStudioSettingsOutput](t, resetOneRes)
+	if resetOne.Effective["theme"] != "dark" || resetOne.Effective["defaultPkg"] != "./cmd/game" {
+		t.Fatalf("unexpected reset_workspace(key) result: %+v", resetOne)
+	}
+
+	resetAllRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "game_studio_settings",
+		Arguments: map[string]any{
+			"action":    "reset_workspace",
+			"workspace": wsDir,
+		},
+	})
+	if err != nil {
+		t.Fatalf("game_studio_settings(reset_workspace all) failed: %v", err)
+	}
+	resetAll := decodeStructured[GameStudioSettingsOutput](t, resetAllRes)
+	if len(resetAll.Overrides) != 0 || resetAll.Effective["theme"] != "dark" {
+		t.Fatalf("expected all workspace overrides cleared, got %+v", resetAll)
+	}
+
+	if _, statErr := os.Stat(filepath.Join(svc.DataDir(), "preferences.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected legacy preferences.json not to be created, got err=%v", statErr)
 	}
 }

@@ -468,15 +468,6 @@ export async function saveTwoTierSettings(params: {
   return normalizeTwoTierSettingsResponse(raw, Boolean(ws));
 }
 
-export async function savePreferences(prefs: {
-  muted?: boolean;
-  dvrDurationSec?: number;
-  theme?: StudioThemePreference;
-}): Promise<void> {
-  if (!getHostCapabilities().connected) return;
-  await callPlaytestTool('playtest_set_preferences', prefs);
-}
-
 export interface InspectWorkspaceOutput extends WorkspaceInfo {
   workspaceSpriteProjects?: SpriteProjectListItem[];
   readOnlyPreview?: boolean;

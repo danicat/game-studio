@@ -75,7 +75,7 @@ type PlaytestSpriteProjectSaveInput struct {
 	Style          string                    `json:"style,omitempty" jsonschema:"Art style preset: 2d-hd or pixel-art"`
 	RefPrompt      string                    `json:"refPrompt,omitempty" jsonschema:"Character description or normalization prompt"`
 	SourceRefPath  string                    `json:"sourceRefPath,omitempty" jsonschema:"Optional original imported source image path before NB3 normalization"`
-	RefPath        string                    `json:"refPath,omitempty" jsonschema:"Path to the active Layer 1 character reference image"`
+	RefPath        string                    `json:"refPath,omitempty" jsonschema:"Path to the active character reference image"`
 	AnchorPosePath string                    `json:"anchorPosePath,omitempty" jsonschema:"Path to the cached 1280x720 flat-chroma anchor pose"`
 	AtlasPngPath   string                    `json:"atlasPngPath,omitempty" jsonschema:"Path to the packed Master Sprite Sheet PNG"`
 	AtlasJsonPath  string                    `json:"atlasJsonPath,omitempty" jsonschema:"Path to the packed Master Sprite Sheet JSON manifest"`
