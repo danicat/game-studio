@@ -12,7 +12,7 @@ metadata:
   category: game-dev
   tags: "scene-craft, parallax, seam-healing, figure-ground, lod, shaders, kage, normal-maps, ebitengine"
   author: Daniela Petruzalek (daniela@danicat.dev)
-  version: "0.11.1"
+  version: "0.12.0"
 ---
 
 # Scene Craft: Parallax Continuity, Figure-Ground Hierarchy, and 2D FX (`scene-craft`)
