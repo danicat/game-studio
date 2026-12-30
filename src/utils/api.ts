@@ -379,7 +379,7 @@ export interface GameStudioPreferences extends Record<string, unknown> {
 
 export const DEFAULT_GAME_STUDIO_PREFERENCES: GameStudioPreferences = {
   defaultPkg: '.',
-  dvrDurationSec: 30,
+  dvrDurationSec: 120,
   muted: false,
   theme: 'host',
   toolbarLayout: 'wrap',
@@ -504,7 +504,7 @@ export async function inspectWorkspace(
 }
 
 export async function buildDemoRunnerUrl(
-  dvrDurationSec = 30,
+  dvrDurationSec = 120,
   muted = false
 ): Promise<{ runnerUrl: string; runnerOrigin: string }> {
   const cfg = await resolveCaptureUploadConfig();

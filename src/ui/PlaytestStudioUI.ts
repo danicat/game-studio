@@ -118,7 +118,9 @@ import {
   computeVideoExportLayout,
   sliceInputTimelineForWindow,
   H264FrameScrubber,
+  INSPECTION_MAX_FRAMES,
   INSPECTION_MAX_REALTIME_SEC,
+  MAX_DVR_CAPTURE_SEC,
   type DvrExportMode,
   type EncodeMp4Result,
   type Mp4FrameInput,
@@ -409,7 +411,8 @@ export class PlaytestStudioUI {
   private checkoutDrawerOpen = false;
   private isOpeningAuthSetup = false;
   private activeDvrIndex = 0;
-  private dvrDurationSec = 30;
+  private dvrTrimStartIndex = 0;
+  private dvrTrimEndIndex = 0;
   private pauseSyncPromise: Promise<void> | null = null;
   private keypadVisible = false;
   private logsDrawerVisible = false;
@@ -532,6 +535,7 @@ export class PlaytestStudioUI {
       onFrameRecorded: () => {
         const total = this.getDvrTotalFrames();
         this.activeDvrIndex = Math.max(0, total - 1);
+        this.resetDvrTrimToFullRange();
         this.updateDvrScrubberUI();
         if (this.runner.isPaused() && this.annotator.getShapes().length === 0) {
           const liveCanvas = this.runner.getFrozenCanvas();
@@ -640,9 +644,8 @@ export class PlaytestStudioUI {
     const spriteLabel = this.bugBarEl.querySelector('#chip-sprite-label') as HTMLElement | null;
     const buildErrChip = this.bugBarEl.querySelector('#chip-build-error') as HTMLButtonElement | null;
     const frameChip = this.bugBarEl.querySelector('#chip-frame') as HTMLButtonElement | null;
-    const clipGroup = this.bugBarEl.querySelector('#chip-clip-group') as HTMLElement | null;
     const clipChip = this.bugBarEl.querySelector('#chip-clip') as HTMLButtonElement | null;
-    const dvrSelect = this.bugBarEl.querySelector('#dvr-duration-select') as HTMLSelectElement | null;
+    const trimChip = this.bugBarEl.querySelector('#chip-clip-trim') as HTMLButtonElement | null;
     const inspectionChip = this.bugBarEl.querySelector('#chip-clip-inspection') as HTMLButtonElement | null;
     const dvrInspectBtn = this.dvrDockEl?.querySelector('#btn-dvr-inspection') as HTMLButtonElement | null;
     const logsChip = this.bugBarEl.querySelector('#chip-logs') as HTMLButtonElement | null;
@@ -680,27 +683,17 @@ export class PlaytestStudioUI {
       frameChip.disabled = !canCaptureGame || this.isDockBusy;
     }
 
-    if (clipChip && clipGroup) {
-      clipGroup.classList.toggle('hidden', isSprites);
+    if (clipChip) {
+      clipChip.classList.toggle('hidden', isSprites);
       const clipActive = canCaptureGame && this.captureMode === 'clip';
       clipChip.setAttribute('aria-pressed', String(clipActive));
       clipChip.disabled = !canCaptureGame || this.isDockBusy;
-      clipGroup.classList.toggle('active', clipActive);
     }
 
-    if (dvrSelect) {
-      dvrSelect.disabled = !canCaptureGame || this.isDockBusy;
-      const targetVal = String(this.dvrDurationSec);
-      if (dvrSelect.value !== targetVal) {
-        const hasOpt = Array.from(dvrSelect.options).some((opt) => opt.value === targetVal);
-        if (!hasOpt) {
-          const opt = document.createElement('option');
-          opt.value = targetVal;
-          opt.textContent = `${this.dvrDurationSec}s`;
-          dvrSelect.appendChild(opt);
-        }
-        dvrSelect.value = targetVal;
-      }
+    if (trimChip) {
+      const showTrimChip = !isSprites && canCaptureGame && this.captureMode === 'clip' && !this.runner.isPaused();
+      trimChip.classList.toggle('hidden', !showTrimChip);
+      trimChip.disabled = !canCaptureGame || this.isDockBusy;
     }
 
     const isInspection = this.dvrExportMode === 'inspection';
@@ -806,6 +799,8 @@ export class PlaytestStudioUI {
       this.lastBuildFailure = null;
       this.attachedSummary = null;
       this.activeDvrIndex = 0;
+      this.dvrTrimStartIndex = 0;
+      this.dvrTrimEndIndex = 0;
       this.h264Scrubber.cancel();
       this.annotator.resetHistory();
       this.checkoutDrawerOpen = false;
@@ -890,9 +885,6 @@ export class PlaytestStudioUI {
     if (typeof payload.muted === 'boolean') {
       this.applyMutedState(payload.muted);
     }
-    if (typeof payload.dvrDurationSec === 'number' && payload.dvrDurationSec > 0) {
-      this.setDvrDurationSec(payload.dvrDurationSec, false);
-    }
     if (payload.theme) {
       setThemePreference(normalizeThemePreference(payload.theme));
     }
@@ -948,9 +940,6 @@ export class PlaytestStudioUI {
     }
     if (typeof state.muted === 'boolean') {
       this.applyMutedState(state.muted);
-    }
-    if (typeof state.dvrDurationSec === 'number' && state.dvrDurationSec > 0) {
-      this.setDvrDurationSec(state.dvrDurationSec, false);
     }
     if (state.theme) {
       setThemePreference(normalizeThemePreference(state.theme));
@@ -1021,9 +1010,6 @@ export class PlaytestStudioUI {
     const eff = snapshot.effective;
     if (typeof eff.muted === 'boolean') {
       this.applyMutedState(eff.muted);
-    }
-    if (typeof eff.dvrDurationSec === 'number' && eff.dvrDurationSec > 0) {
-      this.setDvrDurationSec(eff.dvrDurationSec, false);
     }
     if (eff.theme) {
       setThemePreference(normalizeThemePreference(eff.theme));
@@ -1785,7 +1771,6 @@ export class PlaytestStudioUI {
 
   private renderViewport(): void {
     const bound = isWorkspaceBound();
-    const clipLengths = [10, 30, 60, 120];
     this.viewportEl.innerHTML = `
       <!-- 0. Inline Single-Checkout Drawer (Zone 3, strictly scoped to active project) -->
       <div id="workspace-checkout-drawer" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Checkout packages and sprite projects"></div>
@@ -1948,17 +1933,20 @@ export class PlaytestStudioUI {
               data-kit-tooltip-placement="top"
               aria-label="Step Back 1 Frame (Left Arrow)"
             >${ICONS.stepBack}</button>
-            <input
-              type="range"
-              id="dvr-scrubber-slider"
-              class="dvr-slider playback-slider"
-              min="0"
-              max="0"
-              step="1"
-              value="0"
-              disabled
-              aria-label="Scrub recorded gameplay frames"
-            />
+            <div class="dvr-slider-track-wrap">
+              <div id="dvr-scrubber-selection" class="dvr-trim-fill" aria-hidden="true"></div>
+              <input
+                type="range"
+                id="dvr-scrubber-slider"
+                class="dvr-slider playback-slider"
+                min="0"
+                max="0"
+                step="1"
+                value="0"
+                disabled
+                aria-label="Scrub recorded gameplay frames"
+              />
+            </div>
             <button
               type="button"
               id="btn-dvr-next"
@@ -1977,37 +1965,95 @@ export class PlaytestStudioUI {
             >0.0s</span>
           </div>
 
+          <div class="playback-dock-row dvr-trim-row">
+            <span class="dvr-trim-label">Section</span>
+            <div class="dvr-dual-range" id="dvr-trim-range">
+              <div class="dvr-dual-track" aria-hidden="true"></div>
+              <div id="dvr-trim-fill" class="dvr-trim-fill" aria-hidden="true"></div>
+              <input
+                type="range"
+                id="dvr-trim-start-slider"
+                class="dvr-range-input dvr-range-start"
+                min="0"
+                max="0"
+                step="1"
+                value="0"
+                disabled
+                aria-label="Clip start frame"
+              />
+              <input
+                type="range"
+                id="dvr-trim-end-slider"
+                class="dvr-range-input dvr-range-end"
+                min="0"
+                max="0"
+                step="1"
+                value="0"
+                disabled
+                aria-label="Clip end frame"
+              />
+            </div>
+            <span
+              id="dvr-trim-summary"
+              class="dvr-trim-summary mono"
+              data-kit-tooltip="Full recorded clip"
+              data-kit-tooltip-placement="top"
+            >0.0s</span>
+          </div>
+
           <div class="playback-dock-meta">
-            <div class="seg-control clip-duration-pills" role="group" aria-label="Replay clip length">
-              ${clipLengths
-                .map(
-                  (sec) =>
-                    `<button type="button" class="seg-btn mono" data-dock-clip-sec="${sec}" aria-pressed="${String(this.dvrDurationSec === sec)}">${sec}s</button>`
-                )
-                .join('')}
+            <div class="dvr-trim-actions" role="group" aria-label="Clip cut points">
+              <button
+                type="button"
+                id="btn-dvr-set-start"
+                class="btn btn-xs btn-outline"
+                disabled
+                data-kit-tooltip="Set clip start to current frame"
+                data-kit-tooltip-kbd="["
+                data-kit-tooltip-placement="top"
+              >Set Start</button>
+              <button
+                type="button"
+                id="btn-dvr-set-end"
+                class="btn btn-xs btn-outline"
+                disabled
+                data-kit-tooltip="Set clip end to current frame"
+                data-kit-tooltip-kbd="]"
+                data-kit-tooltip-placement="top"
+              >Set End</button>
+              <button
+                type="button"
+                id="btn-dvr-trim-reset"
+                class="btn btn-xs btn-ghost"
+                disabled
+                data-kit-tooltip="Reset to full recording (up to 120s)"
+                data-kit-tooltip-placement="top"
+              >Reset</button>
             </div>
 
-            <button
-              type="button"
-              id="btn-dvr-inspection"
-              class="btn btn-xs btn-outline"
-              aria-pressed="false"
-              data-kit-tooltip="60 Hz Frame-by-Frame Inspection (24 FPS, 2.5x slow motion, up to 10s / 600 frames)"
-              data-kit-tooltip-placement="top"
-            >
-              <span>Frame Inspect</span>
-            </button>
+            <div class="dvr-dock-right-actions">
+              <button
+                type="button"
+                id="btn-dvr-inspection"
+                class="btn btn-xs btn-outline"
+                aria-pressed="false"
+                data-kit-tooltip="60 Hz Frame-by-Frame Inspection (24 FPS, 2.5x slow motion, up to 10s / 600 frames)"
+                data-kit-tooltip-placement="top"
+              >
+                <span>Frame Inspect</span>
+              </button>
 
-            <button
-              type="button"
-              id="btn-dvr-resume"
-              class="btn btn-xs btn-tonal"
-              data-kit-tooltip="Resume live play"
-              data-kit-tooltip-kbd="F8"
-              data-kit-tooltip-placement="top"
-            >
-              ${ICONS.play}<span>Resume</span>
-            </button>
+              <button
+                type="button"
+                id="btn-dvr-resume"
+                class="btn btn-xs btn-tonal"
+                data-kit-tooltip="Resume live play"
+                data-kit-tooltip-kbd="F8"
+                data-kit-tooltip-placement="top"
+              >
+                ${ICONS.play}<span>Resume</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -2087,28 +2133,26 @@ export class PlaytestStudioUI {
             ${ICONS.frameCap}<span>Frame</span>
           </button>
 
-          <div id="chip-clip-group" class="chip-clip-group">
-            <button
-              type="button"
-              id="chip-clip"
-              class="m3-chip"
-              aria-pressed="false"
-              data-kit-tooltip="Include H.264 DVR clip"
-              data-kit-tooltip-placement="top"
-            >
-              ${ICONS.dvrClip}<span>Clip</span>
-            </button>
-            <select
-              id="dvr-duration-select"
-              class="chip-duration-select"
-              aria-label="DVR clip export length"
-            >
-              <option value="10">10s</option>
-              <option value="30" selected>30s</option>
-              <option value="60">60s</option>
-              <option value="120">120s</option>
-            </select>
-          </div>
+          <button
+            type="button"
+            id="chip-clip"
+            class="m3-chip"
+            aria-pressed="false"
+            data-kit-tooltip="Include H.264 DVR clip (records up to 120s)"
+            data-kit-tooltip-placement="top"
+          >
+            ${ICONS.dvrClip}<span>Clip</span>
+          </button>
+
+          <button
+            type="button"
+            id="chip-clip-trim"
+            class="m3-chip hidden"
+            data-kit-tooltip="Pause and cut clip start and end before sending"
+            data-kit-tooltip-placement="top"
+          >
+            ${ICONS.scissors}<span>Trim</span>
+          </button>
 
           <button
             type="button"
@@ -2396,17 +2440,44 @@ export class PlaytestStudioUI {
       }
     });
 
-    this.dvrDockEl.querySelectorAll<HTMLButtonElement>('[data-dock-clip-sec]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sec = Number.parseInt(btn.dataset.dockClipSec || '30', 10);
-        if (Number.isFinite(sec)) {
-          this.captureMode = 'clip';
-          if (sec > INSPECTION_MAX_REALTIME_SEC && this.dvrExportMode === 'inspection') {
-            this.dvrExportMode = 'realtime';
-          }
-          this.setDvrDurationSec(sec, true);
-        }
-      });
+    const trimStartSlider = this.dvrDockEl.querySelector(
+      '#dvr-trim-start-slider'
+    ) as HTMLInputElement;
+    trimStartSlider.addEventListener('input', () => {
+      const idx = Number.parseInt(trimStartSlider.value, 10);
+      if (Number.isFinite(idx)) {
+        this.setDvrTrimStart(idx, true);
+      }
+    });
+
+    const trimEndSlider = this.dvrDockEl.querySelector(
+      '#dvr-trim-end-slider'
+    ) as HTMLInputElement;
+    trimEndSlider.addEventListener('input', () => {
+      const idx = Number.parseInt(trimEndSlider.value, 10);
+      if (Number.isFinite(idx)) {
+        this.setDvrTrimEnd(idx, true);
+      }
+    });
+
+    this.dvrDockEl.querySelector('#btn-dvr-set-start')?.addEventListener('click', () => {
+      if (this.getDvrTotalFrames() > 0) {
+        this.setDvrTrimStart(this.activeDvrIndex, false);
+      }
+    });
+
+    this.dvrDockEl.querySelector('#btn-dvr-set-end')?.addEventListener('click', () => {
+      if (this.getDvrTotalFrames() > 0) {
+        this.setDvrTrimEnd(this.activeDvrIndex, false);
+      }
+    });
+
+    this.dvrDockEl.querySelector('#btn-dvr-trim-reset')?.addEventListener('click', () => {
+      if (this.getDvrTotalFrames() > 0) {
+        this.resetDvrTrimToFullRange();
+        this.updateDvrScrubberUI();
+        this.syncDockUI();
+      }
     });
 
     this.dvrDockEl.querySelector('#btn-dvr-inspection')?.addEventListener('click', () => {
@@ -2431,26 +2502,19 @@ export class PlaytestStudioUI {
       this.captureMode = 'clip';
       this.syncDockUI();
     });
+    this.bugBarEl.querySelector('#chip-clip-trim')?.addEventListener('click', () => {
+      this.captureMode = 'clip';
+      if (this.runner.isRunning() && !this.runner.isPaused()) {
+        this.runner.setPaused(true);
+      }
+      this.syncDockUI();
+    });
     this.bugBarEl.querySelector('#chip-clip-inspection')?.addEventListener('click', () => {
       this.setDvrExportMode(this.dvrExportMode === 'inspection' ? 'realtime' : 'inspection');
     });
     this.bugBarEl.querySelector('#chip-logs')?.addEventListener('click', () => {
       this.includeLogs = !this.includeLogs;
       this.syncDockUI();
-    });
-
-    const dvrDurationSelect = this.bugBarEl.querySelector(
-      '#dvr-duration-select'
-    ) as HTMLSelectElement | null;
-    dvrDurationSelect?.addEventListener('change', () => {
-      const parsed = Number.parseInt(dvrDurationSelect.value, 10);
-      if (Number.isFinite(parsed)) {
-        this.captureMode = 'clip';
-        if (parsed > INSPECTION_MAX_REALTIME_SEC && this.dvrExportMode === 'inspection') {
-          this.dvrExportMode = 'realtime';
-        }
-        this.setDvrDurationSec(parsed, true);
-      }
     });
 
     // Zone 4: Save Local Copy button
@@ -2567,6 +2631,16 @@ export class PlaytestStudioUI {
           const total = this.getDvrTotalFrames();
           if (total > 0) {
             void this.scrubToDvrFrame(Math.min(total - 1, this.activeDvrIndex + 1));
+          }
+        } else if (e.code === 'BracketLeft') {
+          e.preventDefault();
+          if (this.getDvrTotalFrames() > 0) {
+            this.setDvrTrimStart(this.activeDvrIndex, false);
+          }
+        } else if (e.code === 'BracketRight') {
+          e.preventDefault();
+          if (this.getDvrTotalFrames() > 0) {
+            this.setDvrTrimEnd(this.activeDvrIndex, false);
           }
         }
       },
@@ -2711,7 +2785,7 @@ export class PlaytestStudioUI {
 
     try {
       const { runnerUrl, runnerOrigin } = await buildDemoRunnerUrl(
-        this.dvrDurationSec,
+        MAX_DVR_CAPTURE_SEC,
         this.runner.isMuted()
       );
       this.runner.setTrustedRunnerOrigin(runnerOrigin);
@@ -2848,8 +2922,10 @@ export class PlaytestStudioUI {
       void this.ensurePausedFrameLoaded(true);
 
       this.activeDvrIndex = Math.max(0, this.getDvrTotalFrames() - 1);
+      this.resetDvrTrimToFullRange();
       this.updateDvrScrubberUI();
       this.updateFocusPillUI(false);
+      this.syncDockUI();
     } else {
       if (pauseBtn) {
         pauseBtn.innerHTML = ICONS.pause;
@@ -2862,6 +2938,7 @@ export class PlaytestStudioUI {
       this.annotator.resetHistory();
       this.syncContextualStripUI();
       this.annotationStageEl.classList.add('hidden');
+      this.syncDockUI();
       this.runner.focus();
     }
   }
@@ -2883,45 +2960,80 @@ export class PlaytestStudioUI {
     return Math.abs(raw) < 0.005 ? 0 : Number(raw.toFixed(2));
   }
 
-  public setDvrExportMode(mode: DvrExportMode): void {
-    this.dvrExportMode = mode === 'inspection' ? 'inspection' : 'realtime';
-    if (this.dvrExportMode === 'inspection') {
-      this.captureMode = 'clip';
-      if (this.dvrDurationSec > INSPECTION_MAX_REALTIME_SEC) {
-        this.setDvrDurationSec(INSPECTION_MAX_REALTIME_SEC, false);
-        return;
-      }
-    }
-    this.syncDockUI();
+  private resetDvrTrimToFullRange(): void {
+    const total = this.getDvrTotalFrames();
+    const last = Math.max(0, total - 1);
+    this.dvrTrimEndIndex = last;
+    this.dvrTrimStartIndex =
+      this.dvrExportMode === 'inspection' && total > INSPECTION_MAX_FRAMES
+        ? Math.max(0, last - INSPECTION_MAX_FRAMES + 1)
+        : 0;
   }
 
-  public setDvrDurationSec(sec: number, persist = true): void {
-    const clamped = Number.isFinite(sec) ? Math.max(5, Math.min(120, Math.round(sec))) : 30;
-    this.dvrDurationSec = clamped;
-
-    this.dvrDockEl
-      ?.querySelectorAll<HTMLButtonElement>('[data-dock-clip-sec]')
-      .forEach((btn) => {
-        btn.setAttribute('aria-pressed', String(Number(btn.dataset.dockClipSec) === clamped));
-      });
-
-    this.syncDockUI();
-    this.updateDvrScrubberUI();
-    this.updateFocusPillUI(this.runner.isFocused());
-
-    if (persist && this.hostCaps.canCallServerTools) {
-      void saveTwoTierSettings({
-        scope: 'global',
-        workspace: isWorkspaceBound() ? getWorkspacePath() : undefined,
-        patch: { dvrDurationSec: clamped },
-      })
-        .then((snap) => {
-          this.settingsSnapshot = snap;
-        })
-        .catch((err) => {
-          console.warn('[PlaytestStudioUI] Failed to persist DVR duration:', err);
-        });
+  private getDvrTrimDurationSec(): number | null {
+    const track = this.runner.getDvrVideoTrack();
+    if (!track || track.chunks.length === 0) {
+      return null;
     }
+    const last = track.chunks.length - 1;
+    const start = Math.max(0, Math.min(last, this.dvrTrimStartIndex));
+    const end = Math.max(start, Math.min(last, this.dvrTrimEndIndex));
+    const startUs = track.chunks[start].timestampUs;
+    const endChunk = track.chunks[end];
+    const endUs = endChunk.timestampUs + Math.max(1_000, endChunk.durationUs || 16_667);
+    const spanSec = Math.max(0.02, (endUs - startUs) / 1_000_000);
+    return Number(spanSec.toFixed(1));
+  }
+
+  public setDvrTrimStart(index: number, scrubPreview = true): void {
+    const total = this.getDvrTotalFrames();
+    if (total === 0) return;
+    const last = total - 1;
+    const start = Math.max(0, Math.min(last, Math.floor(index)));
+    let end = Math.max(start, Math.min(last, this.dvrTrimEndIndex));
+    if (this.dvrExportMode === 'inspection' && end - start + 1 > INSPECTION_MAX_FRAMES) {
+      end = Math.min(last, start + INSPECTION_MAX_FRAMES - 1);
+    }
+    this.dvrTrimStartIndex = start;
+    this.dvrTrimEndIndex = end;
+    this.captureMode = 'clip';
+    this.updateDvrScrubberUI();
+    this.syncDockUI();
+    if (scrubPreview) {
+      void this.scrubToDvrFrame(start);
+    }
+  }
+
+  public setDvrTrimEnd(index: number, scrubPreview = true): void {
+    const total = this.getDvrTotalFrames();
+    if (total === 0) return;
+    const last = total - 1;
+    const end = Math.max(0, Math.min(last, Math.floor(index)));
+    let start = Math.max(0, Math.min(end, this.dvrTrimStartIndex));
+    if (this.dvrExportMode === 'inspection' && end - start + 1 > INSPECTION_MAX_FRAMES) {
+      start = Math.max(0, end - INSPECTION_MAX_FRAMES + 1);
+    }
+    this.dvrTrimStartIndex = start;
+    this.dvrTrimEndIndex = end;
+    this.captureMode = 'clip';
+    this.updateDvrScrubberUI();
+    this.syncDockUI();
+    if (scrubPreview) {
+      void this.scrubToDvrFrame(end);
+    }
+  }
+
+  public setDvrExportMode(mode: DvrExportMode): void {
+    this.dvrExportMode = mode === 'inspection' ? 'inspection' : 'realtime';
+    const total = this.getDvrTotalFrames();
+    if (this.dvrExportMode === 'inspection') {
+      this.captureMode = 'clip';
+      if (total > 0 && this.dvrTrimEndIndex - this.dvrTrimStartIndex + 1 > INSPECTION_MAX_FRAMES) {
+        this.dvrTrimStartIndex = Math.max(0, this.dvrTrimEndIndex - INSPECTION_MAX_FRAMES + 1);
+      }
+    }
+    this.updateDvrScrubberUI();
+    this.syncDockUI();
   }
 
   public async scrubToDvrFrame(index: number): Promise<void> {
@@ -2955,6 +3067,18 @@ export class PlaytestStudioUI {
     const nextBtn = this.dvrDockEl.querySelector(
       '#btn-dvr-next'
     ) as HTMLButtonElement | null;
+    const trimStartSlider = this.dvrDockEl.querySelector(
+      '#dvr-trim-start-slider'
+    ) as HTMLInputElement | null;
+    const trimEndSlider = this.dvrDockEl.querySelector(
+      '#dvr-trim-end-slider'
+    ) as HTMLInputElement | null;
+    const trimFill = this.dvrDockEl.querySelector('#dvr-trim-fill') as HTMLElement | null;
+    const scrubberSel = this.dvrDockEl.querySelector('#dvr-scrubber-selection') as HTMLElement | null;
+    const trimSummary = this.dvrDockEl.querySelector('#dvr-trim-summary');
+    const setStartBtn = this.dvrDockEl.querySelector('#btn-dvr-set-start') as HTMLButtonElement | null;
+    const setEndBtn = this.dvrDockEl.querySelector('#btn-dvr-set-end') as HTMLButtonElement | null;
+    const resetBtn = this.dvrDockEl.querySelector('#btn-dvr-trim-reset') as HTMLButtonElement | null;
 
     const total = this.getDvrTotalFrames();
     if (total === 0) {
@@ -2964,26 +3088,111 @@ export class PlaytestStudioUI {
         slider.value = '0';
         slider.disabled = true;
       }
+      if (trimStartSlider) {
+        trimStartSlider.min = '0';
+        trimStartSlider.max = '0';
+        trimStartSlider.value = '0';
+        trimStartSlider.disabled = true;
+      }
+      if (trimEndSlider) {
+        trimEndSlider.min = '0';
+        trimEndSlider.max = '0';
+        trimEndSlider.value = '0';
+        trimEndSlider.disabled = true;
+      }
+      if (trimFill) {
+        trimFill.style.left = '0%';
+        trimFill.style.width = '0%';
+      }
+      if (scrubberSel) {
+        scrubberSel.style.left = '0%';
+        scrubberSel.style.width = '0%';
+      }
+      if (trimSummary) {
+        trimSummary.textContent = '0.0s';
+        trimSummary.setAttribute('data-kit-tooltip', 'No recorded frames yet');
+      }
       if (badge) {
         badge.textContent = '0.0s';
         badge.setAttribute('data-kit-tooltip', 'Live (0.0s)');
       }
       if (prevBtn) prevBtn.disabled = true;
       if (nextBtn) nextBtn.disabled = true;
+      if (setStartBtn) setStartBtn.disabled = true;
+      if (setEndBtn) setEndBtn.disabled = true;
+      if (resetBtn) resetBtn.disabled = true;
       return;
     }
 
-    const clampedIdx = Math.max(0, Math.min(total - 1, this.activeDvrIndex));
+    const last = total - 1;
+    const clampedIdx = Math.max(0, Math.min(last, this.activeDvrIndex));
+    const trimEnd = Math.max(0, Math.min(last, this.dvrTrimEndIndex));
+    const trimStart = Math.max(0, Math.min(trimEnd, this.dvrTrimStartIndex));
+    this.dvrTrimStartIndex = trimStart;
+    this.dvrTrimEndIndex = trimEnd;
+
     const relSec = this.getDvrRelativeSec(clampedIdx);
+    const startSec = this.getDvrRelativeSec(trimStart);
+    const endSec = this.getDvrRelativeSec(trimEnd);
+    const spanSec = this.getDvrTrimDurationSec() ?? 0;
 
     if (slider) {
       slider.disabled = false;
       slider.min = '0';
-      slider.max = String(total - 1);
+      slider.max = String(last);
       slider.value = String(clampedIdx);
     }
     if (prevBtn) prevBtn.disabled = clampedIdx <= 0;
-    if (nextBtn) nextBtn.disabled = clampedIdx >= total - 1;
+    if (nextBtn) nextBtn.disabled = clampedIdx >= last;
+
+    const disableTrimSliders = total <= 1;
+    if (trimStartSlider) {
+      trimStartSlider.disabled = disableTrimSliders;
+      trimStartSlider.min = '0';
+      trimStartSlider.max = String(last);
+      trimStartSlider.value = String(trimStart);
+      trimStartSlider.style.zIndex = trimStart >= last ? '4' : '2';
+    }
+    if (trimEndSlider) {
+      trimEndSlider.disabled = disableTrimSliders;
+      trimEndSlider.min = '0';
+      trimEndSlider.max = String(last);
+      trimEndSlider.value = String(trimEnd);
+      trimEndSlider.style.zIndex = trimStart >= last ? '2' : '3';
+    }
+
+    const startPct = last > 0 ? (trimStart / last) * 100 : 0;
+    const endPct = last > 0 ? (trimEnd / last) * 100 : 100;
+    const widthPct = Math.max(0, endPct - startPct);
+    if (trimFill) {
+      trimFill.style.left = `${startPct}%`;
+      trimFill.style.width = `${widthPct}%`;
+    }
+    if (scrubberSel) {
+      scrubberSel.style.left = `${startPct}%`;
+      scrubberSel.style.width = `${widthPct}%`;
+    }
+
+    const defaultStart =
+      this.dvrExportMode === 'inspection' && total > INSPECTION_MAX_FRAMES
+        ? Math.max(0, last - INSPECTION_MAX_FRAMES + 1)
+        : 0;
+    const isFullRange = trimStart === defaultStart && trimEnd === last;
+
+    if (setStartBtn) setStartBtn.disabled = false;
+    if (setEndBtn) setEndBtn.disabled = false;
+    if (resetBtn) resetBtn.disabled = isFullRange;
+
+    if (trimSummary) {
+      const frameSpan = trimEnd - trimStart + 1;
+      const startLabel = startSec !== null ? (startSec === 0 ? '0.0s' : `${startSec.toFixed(1)}s`) : '0.0s';
+      const endLabel = endSec !== null ? (endSec === 0 ? '0.0s' : `${endSec.toFixed(1)}s`) : '0.0s';
+      trimSummary.textContent = `${spanSec.toFixed(1)}s`;
+      trimSummary.setAttribute(
+        'data-kit-tooltip',
+        `Selected section: ${startLabel} to ${endLabel} (${frameSpan} frames)`
+      );
+    }
 
     if (badge && relSec !== null) {
       const shortLabel = relSec === 0 ? '0.0s' : `${relSec.toFixed(1)}s`;
@@ -3315,7 +3524,9 @@ export class PlaytestStudioUI {
       }
       await this.runner.syncDvrFromChild();
       this.activeDvrIndex = Math.max(0, this.getDvrTotalFrames() - 1);
+      this.resetDvrTrimToFullRange();
       this.updateDvrScrubberUI();
+      this.syncDockUI();
 
       if (!this.annotator.hasFrozenFrame() || forceSync) {
         const liveCanvas = this.runner.getFrozenCanvas();
@@ -3369,11 +3580,15 @@ export class PlaytestStudioUI {
   }
 
   private getClipDescription(titleCase = false): string {
+    const trimmedSec = this.getDvrTrimDurationSec();
     if (this.dvrExportMode === 'inspection') {
-      const sec = Math.min(this.dvrDurationSec, INSPECTION_MAX_REALTIME_SEC);
-      return titleCase ? `${sec}s 60Hz Inspection Clip (24 FPS)` : `${sec}s 60Hz inspection clip`;
+      const sec =
+        trimmedSec !== null ? Math.min(trimmedSec, INSPECTION_MAX_REALTIME_SEC) : null;
+      const prefix = sec !== null ? `${sec.toFixed(1)}s ` : '';
+      return titleCase ? `${prefix}60Hz Inspection Clip (24 FPS)` : `${prefix}60Hz inspection clip`;
     }
-    return titleCase ? `${this.dvrDurationSec}s DVR Clip` : `${this.dvrDurationSec}s DVR clip`;
+    const prefix = trimmedSec !== null ? `${trimmedSec.toFixed(1)}s ` : '';
+    return titleCase ? `${prefix}DVR Clip` : `${prefix}DVR clip`;
   }
 
   private async buildDvrMp4(
@@ -3388,11 +3603,15 @@ export class PlaytestStudioUI {
     if (videoTrack && videoTrack.chunks.length > 0) {
       const scaleX = baseDims.width > 0 ? videoTrack.width / baseDims.width : 1;
       const scaleY = baseDims.height > 0 ? videoTrack.height / baseDims.height : 1;
+      const last = videoTrack.chunks.length - 1;
+      const endIndex = Math.max(0, Math.min(last, this.dvrTrimEndIndex));
+      const startIndex = Math.max(0, Math.min(endIndex, this.dvrTrimStartIndex));
 
       return await exportDvrVideoTrackToMp4({
         videoTrack,
-        endIndex: this.activeDvrIndex,
-        maxDurationSec: this.dvrDurationSec,
+        startIndex,
+        endIndex,
+        maxDurationSec: MAX_DVR_CAPTURE_SEC,
         exportMode: this.dvrExportMode,
         audio: this.runner.getDvrAudio(),
         holdDurationMs: shapes.length > 0 ? 1500 : 0,
@@ -3488,7 +3707,7 @@ export class PlaytestStudioUI {
       mp4Result.sourceFps
     );
 
-    const relSec = this.getDvrRelativeSec(this.activeDvrIndex);
+    const relSec = this.getDvrRelativeSec(this.dvrTrimEndIndex);
     const endOffset =
       relSec !== null
         ? relSec === 0
@@ -3561,8 +3780,8 @@ export class PlaytestStudioUI {
       const res = await attachBugToChat(payload);
       const logsSuffix = this.includeLogs ? ' + Logs' : '';
       this.attachedSummary = isInspection
-        ? `60Hz Inspect Clip${logsSuffix}`
-        : `${this.dvrDurationSec}s Clip${logsSuffix}`;
+        ? `60Hz Inspect Clip (${mp4Result.realtimeDurationSec}s)${logsSuffix}`
+        : `${mp4Result.durationSec}s Clip${logsSuffix}`;
       StudioNotifier.success(
         `Attached ${clipDesc} "${res.filename || filename}" (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag}).`
       );
@@ -3646,7 +3865,7 @@ export class PlaytestStudioUI {
     const consoleLogs = this.includeLogs ? this.runner.getConsoleLogs() : [];
 
     const smartExport = this.annotator.exportSmartComposite();
-    const relSec = this.getDvrRelativeSec(this.activeDvrIndex);
+    const relSec = this.getDvrRelativeSec(this.dvrTrimEndIndex);
     const frameOffset =
       relSec !== null
         ? relSec === 0

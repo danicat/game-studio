@@ -179,7 +179,6 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
     options.onOpenAuthSetup();
   });
 
-  const dvrChoices = [10, 30, 60, 120];
   const pkgChoices = Array.from(
     new Set(['.', ...(options.packages || [])].map((p) => (p || '.').trim() || '.'))
   );
@@ -308,7 +307,6 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
   const renderPreferencesBody = () => {
     const currentPkg = String(getScopedSettingValue(snapshot, activeScope, 'defaultPkg') || '.');
-    const currentDvr = Number(getScopedSettingValue(snapshot, activeScope, 'dvrDurationSec') || 30);
     const currentMuted = Boolean(getScopedSettingValue(snapshot, activeScope, 'muted'));
     const currentTheme = (getScopedSettingValue(snapshot, activeScope, 'theme') ||
       'host') as StudioThemePreference;
@@ -335,21 +333,6 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
             </datalist>
           </label>
           <div class="settings-override-slot" data-override-slot="defaultPkg"></div>
-        </div>
-
-        <div class="settings-pref-item" data-pref-key="dvrDurationSec">
-          <div class="settings-row">
-            <span>Replay clip length</span>
-            <div class="seg-control" role="group" aria-label="Replay clip length">
-              ${dvrChoices
-                .map(
-                  (sec) =>
-                    `<button type="button" class="seg-btn mono" data-dvr-sec="${sec}" aria-pressed="${String(currentDvr === sec)}">${sec}s</button>`
-                )
-                .join('')}
-            </div>
-          </div>
-          <div class="settings-override-slot" data-override-slot="dvrDurationSec"></div>
         </div>
 
         <div class="settings-pref-item" data-pref-key="muted">
@@ -387,9 +370,8 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
       </div>
     `;
 
-    const keys: Array<'defaultPkg' | 'dvrDurationSec' | 'muted' | 'theme'> = [
+    const keys: Array<'defaultPkg' | 'muted' | 'theme'> = [
       'defaultPkg',
-      'dvrDurationSec',
       'muted',
       'theme',
     ];
@@ -419,14 +401,6 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
         }
       });
     }
-
-    prefsSlot.querySelectorAll<HTMLButtonElement>('[data-dvr-sec]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sec = Number(btn.dataset.dvrSec || '30');
-        if (!Number.isFinite(sec) || sec === currentDvr) return;
-        void applySave(activeScope, { dvrDurationSec: sec });
-      });
-    });
 
     const mutedCheckbox = prefsSlot.querySelector(
       '#settings-muted-checkbox'

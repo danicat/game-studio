@@ -57,6 +57,7 @@ export interface EncodeMp4Options {
   onProgress?: (encodedFrames: number, totalFrames: number) => void;
 }
 
+export const MAX_DVR_CAPTURE_SEC = 120;
 export const INSPECTION_EXPORT_FPS = 24;
 export const INSPECTION_MAX_FRAMES = 600;
 export const INSPECTION_MAX_REALTIME_SEC = 10;
@@ -107,8 +108,9 @@ export interface SlicedDvrVideoTrack {
 
 export interface ExportDvrTrackOptions {
   videoTrack: DvrVideoTrack;
+  startIndex?: number;
   endIndex: number;
-  maxDurationSec: number;
+  maxDurationSec?: number;
   exportMode?: DvrExportMode;
   audio?: CapturedAudioTrack | null;
   audioBitrate?: number;
@@ -496,16 +498,16 @@ async function encodeAudioTrackToAac(
 }
 
 /**
- * Slices a live-encoded H.264 DVR ring buffer up to `endIndex`, walking back up to
- * `maxDurationSec` (and optional `maxFrames` cap) and aligning cleanly to the nearest
- * leading IDR keyframe with a valid `decoderConfig`. Normalizes output timestamps to
- * start at `0` with monotonic positive durations.
+ * Slices a live-encoded H.264 DVR ring buffer from `options.startIndex` (or walking back
+ * up to `maxDurationSec`) through `endIndex`, respecting an optional `maxFrames` cap and
+ * aligning cleanly to the nearest leading IDR keyframe with a valid `decoderConfig`.
+ * Normalizes output timestamps to start at `0` with monotonic positive durations.
  */
 export function sliceDvrVideoTrackForWindow(
   track: DvrVideoTrack,
   endIndex: number,
   maxDurationSec: number,
-  options?: { maxFrames?: number }
+  options?: { startIndex?: number; maxFrames?: number }
 ): SlicedDvrVideoTrack {
   if (!track || !Array.isArray(track.chunks) || track.chunks.length === 0) {
     throw new Error('[Mp4Encoder] DvrVideoTrack contains no encoded H.264 chunks.');
@@ -516,16 +518,21 @@ export function sliceDvrVideoTrackForWindow(
     4_000,
     Math.round(1_000_000 / Math.max(1, track.framerate || 60))
   );
-  const endTsUs = track.chunks[clampedEnd].timestampUs;
-  const maxSpanUs = Math.max(0.1, maxDurationSec) * 1_000_000;
-  const targetStartUs = endTsUs - maxSpanUs;
 
-  // Locate the first chunk >= targetStartUs
   let windowStartIdx = 0;
-  for (let i = 0; i <= clampedEnd; i++) {
-    if (track.chunks[i].timestampUs >= targetStartUs) {
-      windowStartIdx = i;
-      break;
+  if (typeof options?.startIndex === 'number' && Number.isFinite(options.startIndex)) {
+    windowStartIdx = Math.max(0, Math.min(clampedEnd, Math.floor(options.startIndex)));
+  } else {
+    const endTsUs = track.chunks[clampedEnd].timestampUs;
+    const maxSpanUs = Math.max(0.1, maxDurationSec) * 1_000_000;
+    const targetStartUs = endTsUs - maxSpanUs;
+
+    // Locate the first chunk >= targetStartUs
+    for (let i = 0; i <= clampedEnd; i++) {
+      if (track.chunks[i].timestampUs >= targetStartUs) {
+        windowStartIdx = i;
+        break;
+      }
     }
   }
 
@@ -723,16 +730,20 @@ export async function exportDvrVideoTrackToMp4(
     videoTrack.scaleFactor && videoTrack.scaleFactor >= 1 ? Math.round(videoTrack.scaleFactor) : 1;
   const audioBitrate = options.audioBitrate ?? 128_000;
 
+  const hasExplicitStart =
+    typeof options.startIndex === 'number' && Number.isFinite(options.startIndex);
+  const baseMaxSec =
+    typeof options.maxDurationSec === 'number' && options.maxDurationSec > 0
+      ? options.maxDurationSec
+      : MAX_DVR_CAPTURE_SEC;
   const effectiveMaxSec = isInspection
-    ? Math.min(options.maxDurationSec, INSPECTION_MAX_REALTIME_SEC)
-    : options.maxDurationSec;
+    ? Math.min(baseMaxSec, INSPECTION_MAX_REALTIME_SEC)
+    : baseMaxSec;
 
-  const sliced = sliceDvrVideoTrackForWindow(
-    videoTrack,
-    endIndex,
-    effectiveMaxSec,
-    isInspection ? { maxFrames: INSPECTION_MAX_FRAMES } : undefined
-  );
+  const sliced = sliceDvrVideoTrackForWindow(videoTrack, endIndex, effectiveMaxSec, {
+    startIndex: hasExplicitStart ? options.startIndex : undefined,
+    maxFrames: isInspection ? INSPECTION_MAX_FRAMES : undefined,
+  });
 
   const retimed = isInspection
     ? retimeChunksForInspection(sliced.chunks, INSPECTION_EXPORT_FPS)

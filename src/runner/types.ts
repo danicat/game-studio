@@ -142,7 +142,7 @@ export function parseRunnerBootstrapConfig(rawJson: string): RunnerBootstrapConf
     dvrDurationSec:
       typeof parsed.dvrDurationSec === 'number' && parsed.dvrDurationSec >= 5
         ? Math.min(120, Math.round(parsed.dvrDurationSec))
-        : 30,
+        : 120,
     initialMuted: Boolean(parsed.initialMuted),
   };
 }

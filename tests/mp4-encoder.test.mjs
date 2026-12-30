@@ -639,3 +639,104 @@ test('exportDvrVideoTrackToMp4 preserves inline annotations on 10s (600-frame) i
     globalThis.EncodedVideoChunk = savedGlobals.EncodedVideoChunk;
   }
 });
+
+test('exportDvrVideoTrackToMp4 trims arbitrary [startIndex, endIndex] sections across a 120s recording in both realtime and inspection modes', async () => {
+  const avcDescription = new Uint8Array([
+    1, 0x42, 0xe0, 0x2a, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xe0, 0x2a, 0x01, 0x00, 0x02, 0x68, 0xce,
+  ]);
+  const cfg = {
+    codec: 'avc1.42e02a',
+    codedWidth: 640,
+    codedHeight: 448,
+    description: avcDescription,
+  };
+
+  // Build full 120 seconds (7200 frames @ 60 FPS) across 240 GOPs (keyframe every 30 frames / 0.5s)
+  const frameUs = 16_667;
+  const chunks = [];
+  for (let i = 0; i < 120 * 60; i++) {
+    const isKey = i % 30 === 0;
+    chunks.push({
+      data: new Uint8Array([0x00, 0x00, 0x00, 0x04, isKey ? 0x65 : 0x41, i & 0xff, (i >> 8) & 0xff, 0x22]),
+      type: isKey ? 'key' : 'delta',
+      timestampUs: i * frameUs,
+      durationUs: frameUs,
+      decoderConfig: isKey ? cfg : undefined,
+    });
+  }
+
+  const videoTrack = {
+    width: 640,
+    height: 448,
+    nativeWidth: 320,
+    nativeHeight: 224,
+    scaleFactor: 2,
+    codec: 'avc1.42e02a',
+    framerate: 60,
+    chunks,
+  };
+
+  // 1. Mid-recording section cut: 20.0s (frame 1200) to 26.0s (frame 1559) -> 6.0s clip (360 frames)
+  const midRealtime = await exportDvrVideoTrackToMp4({
+    videoTrack,
+    startIndex: 1200,
+    endIndex: 1559,
+    exportMode: 'realtime',
+  });
+  assert.equal(midRealtime.exportMode, 'realtime');
+  assert.equal(midRealtime.frameCount, 360);
+  assert.ok(midRealtime.durationSec >= 5.95 && midRealtime.durationSec <= 6.05);
+  assert.ok(Math.abs(midRealtime.windowStartMs - 20_000) < 20);
+
+  // Verify input timeline aligns strictly to the cut section [20s..26s]
+  const events = [
+    { timestampMs: 15_000, type: 'down', control: 'ArrowRight' },
+    { timestampMs: 21_500, type: 'down', control: 'Space' },
+    { timestampMs: 22_000, type: 'up', control: 'Space' },
+    { timestampMs: 30_000, type: 'up', control: 'ArrowRight' },
+  ];
+  const timeline = sliceInputTimelineForWindow(
+    events,
+    midRealtime.windowStartMs,
+    midRealtime.realtimeDurationSec,
+    midRealtime.sourceFps
+  );
+  assert.deepEqual(timeline, [
+    '0.00s (f0): ArrowRight held',
+    '1.50s (f90): Space down',
+    '2.00s (f120): Space up',
+  ]);
+
+  // 2. Short section cut in 24 FPS inspection mode: 40.0s (frame 2400) to 43.0s (frame 2579) -> 180 frames @ 24 FPS = 7.5s
+  const midInspect = await exportDvrVideoTrackToMp4({
+    videoTrack,
+    startIndex: 2400,
+    endIndex: 2579,
+    exportMode: 'inspection',
+  });
+  assert.equal(midInspect.exportMode, 'inspection');
+  assert.equal(midInspect.fps, INSPECTION_EXPORT_FPS);
+  assert.equal(midInspect.frameCount, 180);
+  assert.equal(midInspect.durationSec, 7.5);
+  assert.ok(midInspect.realtimeDurationSec >= 2.95 && midInspect.realtimeDurationSec <= 3.05);
+
+  // 3. Long section cut (>10s) in inspection mode caps cleanly to <= 600 frames ending at endIndex
+  const cappedInspect = await exportDvrVideoTrackToMp4({
+    videoTrack,
+    startIndex: 1200,
+    endIndex: 2999, // 30s selected
+    exportMode: 'inspection',
+  });
+  assert.ok(cappedInspect.frameCount > 570 && cappedInspect.frameCount <= INSPECTION_MAX_FRAMES);
+  assert.ok(cappedInspect.realtimeDurationSec <= 10.1);
+
+  // 4. Full 120s export when startIndex=0 and endIndex=last
+  const full120 = await exportDvrVideoTrackToMp4({
+    videoTrack,
+    startIndex: 0,
+    endIndex: chunks.length - 1,
+    exportMode: 'realtime',
+  });
+  assert.equal(full120.frameCount, 7200);
+  assert.ok(full120.durationSec >= 119.9 && full120.durationSec <= 120.1);
+});
