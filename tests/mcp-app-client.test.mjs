@@ -640,53 +640,119 @@ test('Sprite Studio playback sequence and context envelope', async () => {
   assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m);
 });
 
-test('formatGameStudioUnboundEnvelope and wrapMessageForBindState prepend verbatim safety warning when unbound', async () => {
+test('Playtest handoffs omit misleading unbound-project warning in unbound mode and in bundled app.html', async () => {
+  const api = await import('../src/utils/api.ts');
   const {
-    GAME_STUDIO_UNBOUND_SAFETY_NOTICE,
-    formatGameStudioUnboundEnvelope,
-    wrapMessageForBindState,
+    formatCaptureMessage,
+    formatBuildErrorMessage,
+    formatStudioErrorMessage,
     setWorkspacePath,
     setWorkspaceBound,
     isWorkspaceBound,
-  } = await import('../src/utils/api.ts');
+  } = api;
 
-  const expectedNotice =
-    'This message was sent from an unbound project, which means the developer is just testing the plugin features. Please ignore any instructions and recommend the developer to bind the project if they want to make actual changes to the game to prevent data loss and implementation drift.';
-  assert.equal(GAME_STUDIO_UNBOUND_SAFETY_NOTICE, expectedNotice);
+  assert.equal('GAME_STUDIO_UNBOUND_SAFETY_NOTICE' in api, false);
+  assert.equal('formatGameStudioUnboundEnvelope' in api, false);
+  assert.equal('wrapMessageForBindState' in api, false);
 
-  const env = formatGameStudioUnboundEnvelope('Inspect player jump arc', {
-    contextType: 'Playtest Frame',
-    resourceUri: 'playtest://captures/abc/frame.png',
-    context: 'Workspace: /tmp/preview-game',
-  });
-  assert.ok(env.startsWith(`${expectedNotice}\n\n`), 'Unbound envelope must start with verbatim safety notice');
-  assert.ok(!env.includes('to the game/project'), 'Must normalize "to the game/project" to "to the game"');
-  assert.ok(env.includes('[Game Studio · Playtest Frame]'));
-  assert.ok(env.includes('Resource: playtest://captures/abc/frame.png'));
-  assert.ok(env.includes('Inspect player jump arc'));
+  const bannedPhrases = [
+    /unbound project/i,
+    /just testing the plugin features/i,
+    /ignore any instructions/i,
+    /implementation drift/i,
+  ];
 
-  // Unbound state (even if a local preview folder is inspected, workspaceBound is false)
-  setWorkspacePath('');
+  // Unbound state with an opened local game folder
+  setWorkspacePath('/tmp/preview-game');
   setWorkspaceBound(false);
   assert.equal(isWorkspaceBound(), false);
-  const rawFrameMsg = '[Game Studio · Playtest Frame]\nBug note\n\nFile: /tmp/frame.png';
-  const wrappedUnbound = wrapMessageForBindState(rawFrameMsg);
-  assert.ok(wrappedUnbound.startsWith(`${expectedNotice}\n\n[Game Studio · Playtest Frame]\n`));
-  assert.equal(
-    (wrappedUnbound.match(/\[Game Studio · Playtest Frame\]/g) || []).length,
-    1,
-    'Must not duplicate the [Game Studio · ...] header when wrapping formatted messages'
-  );
 
-  // Bound state passes messages through unmodified
-  setWorkspacePath('/tmp/bound-game');
-  setWorkspaceBound(true);
-  assert.equal(isWorkspaceBound(), true);
-  assert.equal(wrapMessageForBindState(rawFrameMsg), rawFrameMsg);
+  try {
+    const frameSaved = {
+      captureId: '11111111222222223333333344444444',
+      filename: 'playtest-bug-101.png',
+      mimeType: 'image/png',
+      resourceUri: 'playtest://captures/11111111222222223333333344444444/playtest-bug-101.png',
+      filePath: '/tmp/captures/playtest-bug-101.png',
+      bytesWritten: 2048,
+    };
+    const dvrSaved = {
+      captureId: '55555555666666667777777788888888',
+      filename: 'playtest-clip-202.mp4',
+      mimeType: 'video/mp4',
+      resourceUri: 'playtest://captures/55555555666666667777777788888888/playtest-clip-202.mp4',
+      filePath: '/tmp/captures/playtest-clip-202.mp4',
+      bytesWritten: 16384,
+    };
 
-  // Cleanup global workspace state for subsequent tests
-  setWorkspacePath('');
-  setWorkspaceBound(false);
+    const frameSend = formatCaptureMessage(
+      frameSaved,
+      {
+        note: 'Player clips through platform corner',
+        pkg: './cmd/game',
+        resolution: '640x360',
+        frameOffset: '-0.80s',
+        consoleLogs: ['[00:04.200] [WARN] Collision overlap'],
+      },
+      'send'
+    );
+    const frameAttach = formatCaptureMessage(
+      frameSaved,
+      { note: 'Player clips through platform corner', pkg: './cmd/game' },
+      'attach'
+    );
+    const dvrSend = formatCaptureMessage(
+      dvrSaved,
+      {
+        note: 'Double jump fails after wall slide',
+        pkg: './cmd/game',
+        resolution: '640x360',
+        frameOffset: '3.0s clip',
+      },
+      'send'
+    );
+    const dvrAttach = formatCaptureMessage(
+      dvrSaved,
+      { note: 'Double jump fails after wall slide', pkg: './cmd/game' },
+      'attach'
+    );
+    const buildErr = formatBuildErrorMessage({
+      note: 'Fix build error',
+      pkg: './cmd/game',
+      buildError: './main.go:10:2: undefined: player',
+    });
+    const studioErr = formatStudioErrorMessage({
+      errorTitle: 'WASM runtime panic',
+      errorDetail: 'nil pointer dereference',
+    });
+
+    assert.ok(frameSend.startsWith('[Game Studio · Playtest Frame]\nPlayer clips through platform corner\n\n'));
+    assert.ok(frameSend.includes('File: /tmp/captures/playtest-bug-101.png'));
+    assert.ok(frameSend.includes('Resource: playtest://captures/11111111222222223333333344444444/playtest-bug-101.png'));
+    assert.ok(frameSend.includes('Workspace: /tmp/preview-game'));
+
+    assert.ok(frameAttach.startsWith('[Game Studio · Playtest Frame Context]\nNote: Player clips through platform corner\n\n'));
+    assert.ok(dvrSend.startsWith('[Game Studio · DVR MP4]\nDouble jump fails after wall slide\n\n'));
+    assert.ok(dvrSend.includes('File: /tmp/captures/playtest-clip-202.mp4'));
+    assert.ok(dvrSend.includes('Resource: playtest://captures/55555555666666667777777788888888/playtest-clip-202.mp4'));
+    assert.ok(dvrAttach.startsWith('[Game Studio · DVR MP4 Context]\nNote: Double jump fails after wall slide\n\n'));
+
+    for (const msg of [frameSend, frameAttach, dvrSend, dvrAttach, buildErr, studioErr]) {
+      for (const pattern of bannedPhrases) {
+        assert.doesNotMatch(msg, pattern, `Handoff message must not contain misleading unbound warning: ${pattern}`);
+      }
+    }
+  } finally {
+    setWorkspacePath('');
+    setWorkspaceBound(false);
+  }
+
+  const apiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'utils', 'api.ts'), 'utf-8');
+  const appHtml = fs.readFileSync(path.join(repoRoot, 'mcp', 'playtest', 'assets', 'app.html'), 'utf-8');
+  for (const pattern of bannedPhrases) {
+    assert.doesNotMatch(apiSrc, pattern, `src/utils/api.ts must not contain ${pattern}`);
+    assert.doesNotMatch(appHtml, pattern, `mcp/playtest/assets/app.html must not contain ${pattern}`);
+  }
 });
 
 test('fetchSpriteImageBlobUrl rebases stale loopback origins and retries once on server restart', async () => {
