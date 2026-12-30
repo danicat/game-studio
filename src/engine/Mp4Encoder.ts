@@ -730,8 +730,6 @@ export async function exportDvrVideoTrackToMp4(
     videoTrack.scaleFactor && videoTrack.scaleFactor >= 1 ? Math.round(videoTrack.scaleFactor) : 1;
   const audioBitrate = options.audioBitrate ?? 128_000;
 
-  const hasExplicitStart =
-    typeof options.startIndex === 'number' && Number.isFinite(options.startIndex);
   const baseMaxSec =
     typeof options.maxDurationSec === 'number' && options.maxDurationSec > 0
       ? options.maxDurationSec
@@ -741,7 +739,7 @@ export async function exportDvrVideoTrackToMp4(
     : baseMaxSec;
 
   const sliced = sliceDvrVideoTrackForWindow(videoTrack, endIndex, effectiveMaxSec, {
-    startIndex: hasExplicitStart ? options.startIndex : undefined,
+    startIndex: options.startIndex,
     maxFrames: isInspection ? INSPECTION_MAX_FRAMES : undefined,
   });
 

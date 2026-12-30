@@ -533,11 +533,17 @@ export class PlaytestStudioUI {
 
     this.runner = new WasmRunner(this.runnerMountEl, {
       onFrameRecorded: () => {
-        const total = this.getDvrTotalFrames();
-        this.activeDvrIndex = Math.max(0, total - 1);
-        this.resetDvrTrimToFullRange();
+        if (!this.runner.isPaused()) {
+          const total = this.getDvrTotalFrames();
+          this.activeDvrIndex = Math.max(0, total - 1);
+          this.resetDvrTrimToFullRange();
+        }
         this.updateDvrScrubberUI();
-        if (this.runner.isPaused() && this.annotator.getShapes().length === 0) {
+        if (
+          this.runner.isPaused() &&
+          !this.annotator.hasFrozenFrame() &&
+          this.annotator.getShapes().length === 0
+        ) {
           const liveCanvas = this.runner.getFrozenCanvas();
           if (liveCanvas && liveCanvas.width > 0 && liveCanvas.height > 0) {
             this.annotator.loadBaseFromCanvas(liveCanvas);
@@ -647,7 +653,6 @@ export class PlaytestStudioUI {
     const clipChip = this.bugBarEl.querySelector('#chip-clip') as HTMLButtonElement | null;
     const trimChip = this.bugBarEl.querySelector('#chip-clip-trim') as HTMLButtonElement | null;
     const inspectionChip = this.bugBarEl.querySelector('#chip-clip-inspection') as HTMLButtonElement | null;
-    const dvrInspectBtn = this.dvrDockEl?.querySelector('#btn-dvr-inspection') as HTMLButtonElement | null;
     const logsChip = this.bugBarEl.querySelector('#chip-logs') as HTMLButtonElement | null;
     const downloadBtn = this.bugBarEl.querySelector('#btn-dock-download') as HTMLButtonElement | null;
 
@@ -701,11 +706,6 @@ export class PlaytestStudioUI {
       inspectionChip.classList.toggle('hidden', isSprites || this.captureMode !== 'clip');
       inspectionChip.setAttribute('aria-pressed', String(canCaptureGame && isInspection));
       inspectionChip.disabled = !canCaptureGame || this.isDockBusy;
-    }
-    if (dvrInspectBtn) {
-      dvrInspectBtn.setAttribute('aria-pressed', String(isInspection));
-      dvrInspectBtn.classList.toggle('btn-tonal', isInspection);
-      dvrInspectBtn.classList.toggle('btn-outline', !isInspection);
     }
 
     if (logsChip) {
@@ -1050,6 +1050,8 @@ export class PlaytestStudioUI {
     this.isDockBusy = false;
     this.pauseSyncPromise = null;
     this.activeDvrIndex = 0;
+    this.dvrTrimStartIndex = 0;
+    this.dvrTrimEndIndex = 0;
     this.attachedSummary = null;
     this.h264Scrubber.cancel();
     clearCaptureUploadConfig();
@@ -2031,29 +2033,16 @@ export class PlaytestStudioUI {
               >Reset</button>
             </div>
 
-            <div class="dvr-dock-right-actions">
-              <button
-                type="button"
-                id="btn-dvr-inspection"
-                class="btn btn-xs btn-outline"
-                aria-pressed="false"
-                data-kit-tooltip="60 Hz Frame-by-Frame Inspection (24 FPS, 2.5x slow motion, up to 10s / 600 frames)"
-                data-kit-tooltip-placement="top"
-              >
-                <span>Frame Inspect</span>
-              </button>
-
-              <button
-                type="button"
-                id="btn-dvr-resume"
-                class="btn btn-xs btn-tonal"
-                data-kit-tooltip="Resume live play"
-                data-kit-tooltip-kbd="F8"
-                data-kit-tooltip-placement="top"
-              >
-                ${ICONS.play}<span>Resume</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              id="btn-dvr-resume"
+              class="btn btn-xs btn-tonal"
+              data-kit-tooltip="Resume live play"
+              data-kit-tooltip-kbd="F8"
+              data-kit-tooltip-placement="top"
+            >
+              ${ICONS.play}<span>Resume</span>
+            </button>
           </div>
         </div>
       </div>
@@ -2478,10 +2467,6 @@ export class PlaytestStudioUI {
         this.updateDvrScrubberUI();
         this.syncDockUI();
       }
-    });
-
-    this.dvrDockEl.querySelector('#btn-dvr-inspection')?.addEventListener('click', () => {
-      this.setDvrExportMode(this.dvrExportMode === 'inspection' ? 'realtime' : 'inspection');
     });
 
     // Zone 4: Attached banner Clear button
@@ -3865,7 +3850,7 @@ export class PlaytestStudioUI {
     const consoleLogs = this.includeLogs ? this.runner.getConsoleLogs() : [];
 
     const smartExport = this.annotator.exportSmartComposite();
-    const relSec = this.getDvrRelativeSec(this.dvrTrimEndIndex);
+    const relSec = this.getDvrRelativeSec(this.activeDvrIndex);
     const frameOffset =
       relSec !== null
         ? relSec === 0

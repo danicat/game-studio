@@ -97,7 +97,6 @@ export interface RunnerParentMessage {
   type:
     | 'SET_PAUSED'
     | 'SET_MUTED'
-    | 'SET_DVR_CONFIG'
     | 'CAPTURE_NOW'
     | 'REQUEST_DVR_SYNC'
     | 'DISPATCH_KEY'
@@ -105,7 +104,6 @@ export interface RunnerParentMessage {
     | 'TEARDOWN';
   paused?: boolean;
   muted?: boolean;
-  maxDurationSec?: number;
   requestId?: number;
   code?: string;
   key?: string;

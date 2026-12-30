@@ -1772,8 +1772,7 @@ body {
   cursor: not-allowed;
 }
 
-.dvr-trim-actions,
-.dvr-dock-right-actions {
+.dvr-trim-actions {
   display: inline-flex;
   align-items: center;
   gap: 5px;

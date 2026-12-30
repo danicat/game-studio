@@ -18,6 +18,7 @@ import { detectActiveViewportBounds, type ViewportCropBounds } from '../engine/V
 import { getH264CodecCandidates, LIVE_H264_PROFILES } from '../engine/H264Profiles.ts';
 import {
   computeIntegerScaleFactor,
+  MAX_DVR_CAPTURE_SEC,
   toEvenDimension,
   type DvrInputEvent,
 } from '../engine/Mp4Encoder.ts';
@@ -86,7 +87,6 @@ const TARGET_FPS = 60;
 const MIN_FRAME_INTERVAL_MS = 15.0; // Minimum frame interval cap (~60Hz) for DVR capture pacing
 const NOMINAL_FRAME_US = Math.round(1_000_000 / TARGET_FPS);
 const KEYFRAME_INTERVAL = 30; // 0.5s GOPs for fast scrubbing and tight ring-buffer eviction
-const MAX_DVR_CAPTURE_SEC = 120;
 const MAX_AUDIO_SECONDS = MAX_DVR_CAPTURE_SEC + 2;
 
 function toEvenClamped(val: number, maxVal: number): number {
@@ -579,7 +579,10 @@ function bootRunner(): void {
   const CROP_PROBE_INTERVAL = 5;
   const CROP_PROBE_MAX_FRAMES = 120;
 
-  function ensureActiveCrop(canvas: HTMLCanvasElement): { crop: ViewportCropBounds; locked: boolean } {
+  function ensureActiveCrop(
+    canvas: HTMLCanvasElement,
+    forceProbe = false
+  ): { crop: ViewportCropBounds; locked: boolean } {
     if (canvas.width !== lastCanvasW || canvas.height !== lastCanvasH) {
       lastCanvasW = canvas.width;
       lastCanvasH = canvas.height;
@@ -592,7 +595,12 @@ function bootRunner(): void {
     }
     // Probe every 5 frames (up to 120 frames / ~2s boot grace window) until the first
     // non-blank game frame locks the true active viewport without stalling every boot frame.
-    if (!activeCrop || cropProbeFrames % CROP_PROBE_INTERVAL === 0 || cropProbeFrames >= CROP_PROBE_MAX_FRAMES) {
+    if (
+      forceProbe ||
+      !activeCrop ||
+      cropProbeFrames % CROP_PROBE_INTERVAL === 0 ||
+      cropProbeFrames >= CROP_PROBE_MAX_FRAMES
+    ) {
       const probe = detectActiveCrop(canvas);
       activeCrop = probe.crop;
       if (probe.found || cropProbeFrames >= CROP_PROBE_MAX_FRAMES) {
@@ -820,8 +828,8 @@ function bootRunner(): void {
       return;
     }
 
-    const { crop, locked } = ensureActiveCrop(canvas);
-    if (!locked && !force) {
+    const { crop, locked } = ensureActiveCrop(canvas, force);
+    if (!locked) {
       return;
     }
     ensureLiveEncoder(crop.width, crop.height);
@@ -1007,6 +1015,7 @@ function bootRunner(): void {
       }
     }
 
+    trimInputEvents(captureClockUs / 1000);
     const dvrAudio = buildDvrAudioTransfer(transfer);
 
     postToParent(
@@ -1016,7 +1025,7 @@ function bootRunner(): void {
         liveFrame,
         videoTrack,
         audio: dvrAudio,
-        inputEvents: inputEvents.length > 0 ? inputEvents.slice() : undefined,
+        inputEvents: inputEvents.slice(),
         encoderError: encoderErrorMsg || undefined,
       },
       transfer
@@ -1114,13 +1123,6 @@ function bootRunner(): void {
       if (e.code === 'F8' || e.code === 'Backquote') {
         e.preventDefault();
         e.stopPropagation();
-        if (!window.__PLAYTEST_PAUSED__) {
-          releaseHeldInputs();
-          captureLiveVideoFrame(performance.now(), true);
-          lastCapturedRafMs = -1;
-          forceNextKeyFrame = true;
-          void sendDvrSyncToParent(0);
-        }
         postToParent({ type: 'TOGGLE_PAUSE' });
         return;
       }
@@ -1228,11 +1230,6 @@ function bootRunner(): void {
       case 'SET_MUTED': {
         isMuted = Boolean(msg.muted);
         syncAudioState();
-        return;
-      }
-
-      case 'SET_DVR_CONFIG': {
-        // Capture buffer remains pinned at MAX_DVR_CAPTURE_SEC (120s); export slices on demand.
         return;
       }
 
