@@ -275,7 +275,15 @@ function applyThemeToDocument(
         }
       }
     }
-    applyHostContext({ theme, styles });
+    applyHostContext({
+      theme,
+      styles: styles
+        ? {
+            variables: styles.variables,
+            css: styles.css ? { ...styles.css } : undefined,
+          }
+        : undefined,
+    });
   } else {
     stripHostInlineThemeVariables(document.documentElement);
     applyTheme(theme);
@@ -542,6 +550,55 @@ export async function sendPlaytestMessage(
   }
 }
 
+export const ANTIGRAVITY_UI_META_KEY = 'com.google.antigravity/ui';
+
+export interface AttachContextParams {
+  content: Array<{ type: 'text'; text: string } | ResourceLink>;
+  _meta?: {
+    [ANTIGRAVITY_UI_META_KEY]: {
+      label?: string;
+      group?: boolean;
+    };
+  };
+}
+
+/**
+ * Builds canonical `ui/update-model-context` params.
+ * Whenever a text note is paired with a `resource_link` (for example, plugin-owned scratch state),
+ * sets `_meta["com.google.antigravity/ui"].group = true` so both blocks collapse into one composer pill.
+ */
+export function buildAttachContextParams(
+  text: string,
+  options?: {
+    resourceLink?: ResourceLink;
+    label?: string;
+    canResourceLink?: boolean;
+  }
+): AttachContextParams {
+  const content: Array<{ type: 'text'; text: string } | ResourceLink> = [{ type: 'text', text }];
+  const includeResourceLink = Boolean(
+    options?.resourceLink && (options.canResourceLink ?? true)
+  );
+  if (includeResourceLink && options?.resourceLink) {
+    content.push(options.resourceLink);
+  }
+  const trimmedLabel = (options?.label || '').trim();
+  const uiMeta: { label?: string; group?: boolean } = {};
+  if (trimmedLabel) {
+    uiMeta.label = trimmedLabel;
+  }
+  if (includeResourceLink) {
+    uiMeta.group = true;
+  }
+  const params: AttachContextParams = { content };
+  if (Object.keys(uiMeta).length > 0) {
+    params._meta = {
+      [ANTIGRAVITY_UI_META_KEY]: uiMeta,
+    };
+  }
+  return params;
+}
+
 export async function attachPlaytestContext(
   text: string,
   resourceLink?: ResourceLink,
@@ -557,17 +614,11 @@ export async function attachPlaytestContext(
       'Attaching context is unavailable in this view. Use Send or copy the details into chat manually.'
     );
   }
-  const content: Array<{ type: 'text'; text: string } | ResourceLink> = [{ type: 'text', text }];
-  if (resourceLink && currentCapabilities.canUpdateModelContextResourceLink) {
-    content.push(resourceLink);
-  }
-  const trimmedLabel = (label || '').trim();
-  const params: Record<string, unknown> = { content };
-  if (trimmedLabel) {
-    params._meta = {
-      'com.google.antigravity/ui': { label: trimmedLabel },
-    };
-  }
+  const params = buildAttachContextParams(text, {
+    resourceLink,
+    label,
+    canResourceLink: currentCapabilities.canUpdateModelContextResourceLink,
+  });
   await activeApp.updateModelContext(params as Parameters<App['updateModelContext']>[0]);
 }
 
