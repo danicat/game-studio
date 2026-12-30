@@ -11,7 +11,8 @@
   "repository": "https://github.com/danicat/game-studio",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Design and build an Ebitengine 2D game in Go, then use open_playtest to run it in WebAssembly and capture a DVR MP4 video bug report",
-    "Generate a Character Reference and Gemini Omni 1.2 motion sprites in Sprite Studio, then pack a Master Atlas for Go"
+    "Build a playable 2D platformer in Go and launch it so I can playtest it",
+    "Create a character sprite sheet with walk and jump animations for my game",
+    "Playtest my 2D game and record a short video clip of any bugs we find"
   ]
 }
