@@ -74,8 +74,6 @@ import {
   sendBuildErrorToChat,
   attachBuildErrorToChat,
   sendStudioErrorToChat,
-  buildSpriteAttachPayload,
-  formatSpriteContextMessage,
   sendSpriteContextToChat,
   awaitWorkspaceBind,
   fetchTwoTierSettings,
@@ -2582,18 +2580,11 @@ export class PlaytestStudioUI {
 
     this.setDockBusy(true, mode);
     try {
+      await sendSpriteContextToChat(spriteParams, mode);
       if (mode === 'attach') {
-        const attachPayload = buildSpriteAttachPayload(spriteParams);
-        await sendSpriteContextToChat(
-          formatSpriteContextMessage(spriteParams),
-          'attach',
-          attachPayload.label,
-          attachPayload.resourceLink
-        );
         this.attachedSummary = `Sprite (${ctx.characterName})`;
         StudioNotifier.success(`Attached Sprite Studio context for ${ctx.characterName}.`);
       } else {
-        await sendSpriteContextToChat(formatSpriteContextMessage(spriteParams), 'send');
         StudioNotifier.success(`Sent Sprite Studio context for ${ctx.characterName} to chat.`);
       }
       this.clearComposer();

@@ -637,23 +637,23 @@ export function scratchPathToResourceUri(filePath?: string): string | undefined 
   if (!sessionId || !relPath) {
     return undefined;
   }
-  return `${GAME_STUDIO_SCRATCH_SCHEME}://scratch/${sessionId}/${relPath}`;
-}
-
-function inferAssetMimeType(pathOrUri: string): string {
-  const lower = pathOrUri.toLowerCase();
-  if (lower.endsWith('.mp4')) return 'video/mp4';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.json')) return 'application/json';
-  return 'image/png';
+  const segments = relPath.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
+    return undefined;
+  }
+  const encodedPath = segments.map((seg) => encodeURIComponent(seg)).join('/');
+  return `${GAME_STUDIO_SCRATCH_SCHEME}://scratch/${encodeURIComponent(sessionId)}/${encodedPath}`;
 }
 
 function basenameOfPathOrUri(pathOrUri: string): string {
   const clean = pathOrUri.replace(/\\/g, '/').replace(/\/+$/, '');
   const parts = clean.split('/');
-  return parts[parts.length - 1] || clean;
+  const last = parts[parts.length - 1] || clean;
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last;
+  }
 }
 
 /**
@@ -913,49 +913,41 @@ export async function sendBugToChat(params: SendBugToChatParams): Promise<SendTo
   };
 }
 
-export interface AttachHandoffPayload {
-  text: string;
-  resourceLink?: ResourceLink;
-  label: string;
-}
-
 /**
- * Builds the canonical Attach payload for a staged Playtest capture (PNG or MP4).
- * Staged local captures use a single primary `File:` pointer with no `resource_link`.
- * Falls back to a grouped `resource_link` only when no local `filePath` is available.
+ * Returns a fallback `resource_link` for a Playtest capture only when no local `filePath` is
+ * available. Staged local PNG and MP4 captures use a single primary `File:` pointer only.
  */
-export function buildCaptureAttachPayload(
+export function buildCaptureResourceLink(
   saved: SaveCaptureResult,
-  params: SendBugToChatParams
-): AttachHandoffPayload {
-  const summary = formatCaptureMessage(saved, params, 'attach');
-  const chipLabel = `Game Studio · ${saved.filename}`;
-  const hasLocalFile = Boolean(normalizeLocalFilePath(saved.filePath));
-  let resourceLink: ResourceLink | undefined;
-  if (!hasLocalFile && saved.resourceUri?.trim()) {
-    const defaultDesc =
-      saved.mimeType === 'video/mp4'
-        ? 'Playtest DVR MP4 attached from Game Studio'
-        : 'Playtest screenshot attached from Game Studio';
-    resourceLink = {
-      type: 'resource_link',
-      uri: saved.resourceUri.trim(),
-      name: saved.filename,
-      mimeType: saved.mimeType,
-      description: params.note?.trim() || defaultDesc,
-    };
+  note?: string
+): ResourceLink | undefined {
+  if (normalizeLocalFilePath(saved.filePath)) {
+    return undefined;
   }
+  const uri = (saved.resourceUri || '').trim();
+  if (!uri) {
+    return undefined;
+  }
+  const defaultDesc =
+    saved.mimeType === 'video/mp4'
+      ? 'Playtest DVR MP4 attached from Game Studio'
+      : 'Playtest screenshot attached from Game Studio';
   return {
-    text: summary,
-    resourceLink,
-    label: chipLabel,
+    type: 'resource_link',
+    uri,
+    name: saved.filename,
+    mimeType: saved.mimeType,
+    description: note?.trim() || defaultDesc,
   };
 }
 
 export async function attachBugToChat(params: SendBugToChatParams): Promise<SendToChatResponse> {
   const saved = await saveCapture(params);
-  const payload = buildCaptureAttachPayload(saved, params);
-  await attachPlaytestContext(payload.text, payload.resourceLink, payload.label);
+  await attachPlaytestContext(
+    formatCaptureMessage(saved, params, 'attach'),
+    buildCaptureResourceLink(saved, params.note),
+    `Game Studio · ${saved.filename}`
+  );
   return {
     success: true,
     mode: 'screenshot',
@@ -1373,7 +1365,6 @@ export interface SpriteContextMessageParams {
   atlasJsonPath?: string;
   activeAction?: string;
   activePngPath?: string;
-  resourceUri?: string;
   tags?: string[];
   note?: string;
   workspace?: string;
@@ -1386,16 +1377,9 @@ function resolveSpritePrimaryPointer(params: SpriteContextMessageParams): {
   resourceUri?: string;
   isScratch: boolean;
 } {
-  const explicitResourceUri = (params.resourceUri || '').trim();
-  if (explicitResourceUri) {
-    return {
-      kind: 'resource',
-      resourceUri: explicitResourceUri,
-      isScratch: true,
-    };
-  }
-  const primaryRaw = params.atlasPngPath || params.activePngPath || params.refPath || '';
-  const primaryClean = normalizeLocalFilePath(primaryRaw);
+  const primaryClean = normalizeLocalFilePath(
+    params.atlasPngPath || params.activePngPath || params.refPath || ''
+  );
   if (!primaryClean) {
     return { kind: 'none', isScratch: false };
   }
@@ -1455,49 +1439,40 @@ export function formatSpriteContextMessage(params: SpriteContextMessageParams): 
 }
 
 /**
- * Builds the canonical Attach payload for Sprite Studio context:
- * - User-owned files on disk: single `File:` pointer only, no `resource_link`.
- * - Plugin-owned scratch state: single `Resource:` pointer paired with a `resource_link`
- *   (collapsed into one composer pill via `_meta["com.google.antigravity/ui"].group`).
+ * Returns a `resource_link` for plugin-owned Sprite Studio scratch assets, or `undefined` for
+ * user-owned files on disk (which emit a single `File:` pointer only).
  */
-export function buildSpriteAttachPayload(
-  params: SpriteContextMessageParams,
-  label?: string
-): AttachHandoffPayload {
-  const text = wrapMessageForBindState(formatSpriteContextMessage(params), {
-    contextType: 'Sprite Studio',
-  });
+export function buildSpriteResourceLink(
+  params: SpriteContextMessageParams
+): ResourceLink | undefined {
   const pointer = resolveSpritePrimaryPointer(params);
-  let resourceLink: ResourceLink | undefined;
-  if (pointer.kind === 'resource' && pointer.resourceUri) {
-    const filename = basenameOfPathOrUri(pointer.resourceUri);
-    resourceLink = {
-      type: 'resource_link',
-      uri: pointer.resourceUri,
-      name: filename,
-      mimeType: inferAssetMimeType(pointer.resourceUri),
-      description:
-        params.note?.trim() ||
-        `Sprite Studio scratch asset for ${params.characterName || 'hero'}`,
-    };
+  if (pointer.kind !== 'resource' || !pointer.resourceUri) {
+    return undefined;
   }
   return {
-    text,
-    resourceLink,
-    label: (label || '').trim() || `Game Studio · ${params.characterName || 'Sprite Studio'}`,
+    type: 'resource_link',
+    uri: pointer.resourceUri,
+    name: basenameOfPathOrUri(pointer.resourceUri),
+    mimeType: 'image/png',
+    description:
+      params.note?.trim() ||
+      `Sprite Studio scratch asset for ${params.characterName || 'hero'}`,
   };
 }
 
 export async function sendSpriteContextToChat(
-  message: string,
-  mode: 'send' | 'attach',
-  label?: string,
-  resourceLink?: ResourceLink
+  params: SpriteContextMessageParams,
+  mode: 'send' | 'attach'
 ): Promise<void> {
+  const payload = formatSpriteContextMessage(params);
   if (mode === 'attach') {
-    await attachPlaytestContext(message, resourceLink, label || 'Game Studio · Sprite Studio');
+    await attachPlaytestContext(
+      payload,
+      buildSpriteResourceLink(params),
+      `Game Studio · ${params.characterName || 'Sprite Studio'}`
+    );
   } else {
-    await sendPlaytestMessage(message);
+    await sendPlaytestMessage(payload);
   }
 }
 
