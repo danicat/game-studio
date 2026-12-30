@@ -68,6 +68,33 @@ async function initGameStudio(): Promise<void> {
       bugBarEl,
     });
 
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('headless') === '1') {
+      const token = (params.get('token') || '').trim();
+      const clientId = (params.get('clientId') || '').trim();
+      const buildId = (params.get('buildId') || '').trim();
+      const demo = params.get('demo') === '1' || params.get('demo') === 'true';
+      const pacingMode = params.get('pacingMode') === 'copilot' ? 'copilot' : 'headless';
+      const rawPace = Number.parseFloat(params.get('pace') || '1');
+      const pace = Number.isFinite(rawPace) && rawPace >= 0.1 && rawPace <= 4.0 ? rawPace : 1.0;
+      const initialPaused = params.get('paused') === '1' || params.get('paused') === 'true';
+      const workspace = (params.get('workspace') || '').trim();
+      const pkg = (params.get('pkg') || '').trim();
+      await ui.startHeadlessHost({
+        origin: window.location.origin,
+        token,
+        clientId,
+        buildId,
+        demo,
+        pacingMode,
+        pace,
+        initialPaused,
+        workspace,
+        pkg,
+      });
+      return;
+    }
+
     const handlers: ConnectMcpAppHandlers = {
       onToolInput: (args) => {
         if (typeof args.workspace === 'string' && args.workspace.trim()) {

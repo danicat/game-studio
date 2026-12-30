@@ -44,8 +44,13 @@ const (
 func (s *Service) httpHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/playtest/runner", s.handleRunnerHTML)
+	mux.HandleFunc("/playtest/headless", s.handleHeadlessHostHTML)
 	mux.HandleFunc("/playtest/wasm", s.handleWasmBinary)
 	mux.HandleFunc("/playtest/captures", s.handleCaptureUpload)
+	mux.HandleFunc("/playtest/session/register", s.handleSessionRegister)
+	mux.HandleFunc("/playtest/session/unregister", s.handleSessionUnregister)
+	mux.HandleFunc("/playtest/session/poll", s.handleSessionPoll)
+	mux.HandleFunc("/playtest/session/reply", s.handleSessionReply)
 	mux.HandleFunc("/playtest/sprite-image", s.handleSpriteImage)
 	mux.HandleFunc("/playtest/sprite-import", s.handleSpriteImport)
 	mux.HandleFunc("/playtest/ref-template", s.handleRefTemplate)
@@ -540,6 +545,21 @@ func (s *Service) handleRunnerHTML(w http.ResponseWriter, r *http.Request) {
 	mutedParam := strings.TrimSpace(strings.ToLower(q.Get("muted")))
 	initialMuted := mutedParam == "1" || mutedParam == "true"
 
+	pausedParam := strings.TrimSpace(strings.ToLower(q.Get("paused")))
+	initialPaused := pausedParam == "1" || pausedParam == "true"
+
+	pacingMode := strings.TrimSpace(strings.ToLower(q.Get("pacingMode")))
+	if pacingMode != "headless" && pacingMode != "copilot" {
+		pacingMode = "copilot"
+	}
+
+	pace := 1.0
+	if rawPace := strings.TrimSpace(q.Get("pace")); rawPace != "" {
+		if parsedPace, parseErr := strconv.ParseFloat(rawPace, 64); parseErr == nil && parsedPace >= 0.1 && parsedPace <= 4.0 {
+			pace = parsedPace
+		}
+	}
+
 	captureIntervalMs, err := strconv.Atoi(strings.TrimSpace(q.Get("captureIntervalMs")))
 	if err != nil || captureIntervalMs < 1 {
 		captureIntervalMs = 16
@@ -584,6 +604,9 @@ func (s *Service) handleRunnerHTML(w http.ResponseWriter, r *http.Request) {
 		runnerID:          runnerID,
 		demoMode:          demoMode,
 		initialMuted:      initialMuted,
+		initialPaused:     initialPaused,
+		pacingMode:        pacingMode,
+		pace:              pace,
 		captureIntervalMs: captureIntervalMs,
 		dvrDurationSec:    dvrDurationSec,
 		wasmBinaryURL:     wasmBinaryURL,
@@ -625,6 +648,9 @@ type runnerHTMLParams struct {
 	runnerID          int
 	demoMode          bool
 	initialMuted      bool
+	initialPaused     bool
+	pacingMode        string
+	pace              float64
 	captureIntervalMs int
 	dvrDurationSec    int
 	wasmBinaryURL     string
@@ -641,14 +667,26 @@ func buildRunnerHTML(p runnerHTMLParams) (string, error) {
 		return "", fmt.Errorf("embedded runner.html is missing required bootstrap placeholders")
 	}
 
+	pacingMode := p.pacingMode
+	if pacingMode != "headless" && pacingMode != "copilot" {
+		pacingMode = "copilot"
+	}
+	pace := p.pace
+	if pace < 0.1 || pace > 4.0 {
+		pace = 1.0
+	}
+
 	cfgJSON, err := json.Marshal(struct {
-		RunnerID          int    `json:"runnerId"`
-		DemoMode          bool   `json:"demoMode"`
-		WasmBinaryURL     string `json:"wasmBinaryUrl"`
-		WasmToken         string `json:"wasmToken,omitempty"`
-		CaptureIntervalMs int    `json:"captureIntervalMs"`
-		DvrDurationSec    int    `json:"dvrDurationSec"`
-		InitialMuted      bool   `json:"initialMuted"`
+		RunnerID          int     `json:"runnerId"`
+		DemoMode          bool    `json:"demoMode"`
+		WasmBinaryURL     string  `json:"wasmBinaryUrl"`
+		WasmToken         string  `json:"wasmToken,omitempty"`
+		CaptureIntervalMs int     `json:"captureIntervalMs"`
+		DvrDurationSec    int     `json:"dvrDurationSec"`
+		InitialMuted      bool    `json:"initialMuted"`
+		InitialPaused     bool    `json:"initialPaused,omitempty"`
+		PacingMode        string  `json:"pacingMode,omitempty"`
+		Pace              float64 `json:"pace,omitempty"`
 	}{
 		RunnerID:          p.runnerID,
 		DemoMode:          p.demoMode,
@@ -657,6 +695,9 @@ func buildRunnerHTML(p runnerHTMLParams) (string, error) {
 		CaptureIntervalMs: p.captureIntervalMs,
 		DvrDurationSec:    ClampDvrDurationSec(p.dvrDurationSec),
 		InitialMuted:      p.initialMuted,
+		InitialPaused:     p.initialPaused,
+		PacingMode:        pacingMode,
+		Pace:              pace,
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal runner config: %w", err)

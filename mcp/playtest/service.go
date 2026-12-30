@@ -90,6 +90,7 @@ type Service struct {
 	settingsStore  *settings.Store
 	scratchStore   *scratch.Store
 	binds          *bind.Store[BindResult]
+	sessionBridge  *SessionBridge
 
 	toolchainMu sync.Mutex
 	goToolchain string
@@ -197,7 +198,8 @@ func NewService(cfg Config) (*Service, error) {
 				return r.Workspace
 			}),
 		),
-		builds: make(map[string]wasmBuildRecord),
+		builds:        make(map[string]wasmBuildRecord),
+		sessionBridge: NewSessionBridge(),
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -598,8 +600,11 @@ func normalizeSettingsPatch(patch map[string]any) map[string]any {
 	return out
 }
 
-// Close shuts down the ephemeral HTTP bridge cleanly.
+// Close shuts down the ephemeral HTTP bridge and any managed headless browser cleanly.
 func (s *Service) Close() error {
+	if s.sessionBridge != nil {
+		s.sessionBridge.StopHeadless()
+	}
 	if s.httpSrv == nil {
 		return nil
 	}

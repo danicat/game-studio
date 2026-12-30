@@ -16,6 +16,99 @@
 
 import type { DvrInputEvent } from '../engine/Mp4Encoder.ts';
 
+export type PlaytestPacingMode = 'headless' | 'copilot';
+
+export interface PlaytestInputAction {
+  kind: 'key' | 'mouse' | 'gamepad' | 'clear';
+  action?: string;
+  frame?: number;
+  durationFrames?: number;
+  // Keyboard fields
+  code?: string;
+  key?: string;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  // Mouse / Pointer fields
+  x?: number;
+  y?: number;
+  normalized?: boolean;
+  button?: number | 'left' | 'middle' | 'right';
+  deltaX?: number;
+  deltaY?: number;
+  // Gamepad fields
+  buttons?: Record<string, boolean | number>;
+  axes?:
+    | number[]
+    | {
+        leftX?: number;
+        leftY?: number;
+        rightX?: number;
+        rightY?: number;
+      };
+}
+
+export interface PlaytestActiveInputs {
+  keys: string[];
+  mouse: {
+    x: number;
+    y: number;
+    buttons: number;
+  };
+  gamepad: {
+    connected: boolean;
+    buttons: Record<string, number>;
+    axes: number[];
+  };
+}
+
+export interface PlaytestViewportMeta {
+  width: number;
+  height: number;
+  nativeWidth: number;
+  nativeHeight: number;
+  scaleFactor: number;
+}
+
+export interface PlaytestSnapshotSummary {
+  id: string;
+  name: string;
+  frameIndex: number;
+  simTimeMs: number;
+  createdAt: string;
+  notes?: string;
+  viewport: {
+    width: number;
+    height: number;
+  };
+  thumbnailDataUrl?: string;
+  hasStateHook: boolean;
+}
+
+export interface PlaytestDvrStatus {
+  recording: boolean;
+  startFrame: number;
+  endFrame: number;
+  totalFrames: number;
+  durationSec: number;
+  startChunkIndex: number;
+  endChunkIndex: number;
+}
+
+export interface PlaytestTelemetry {
+  running: boolean;
+  paused: boolean;
+  frameIndex: number;
+  simTimeMs: number;
+  pacingMode: PlaytestPacingMode;
+  pace: number;
+  activeInputs: PlaytestActiveInputs;
+  snapshots: PlaytestSnapshotSummary[];
+  dvr: PlaytestDvrStatus;
+  viewport: PlaytestViewportMeta;
+}
+
 export interface RunnerBootstrapConfig {
   runnerId: number;
   demoMode: boolean;
@@ -24,6 +117,9 @@ export interface RunnerBootstrapConfig {
   captureIntervalMs: number;
   dvrDurationSec: number;
   initialMuted: boolean;
+  initialPaused?: boolean;
+  pacingMode?: PlaytestPacingMode;
+  pace?: number;
 }
 
 export interface RunnerTransferredFrame {
@@ -78,8 +174,17 @@ export interface RunnerChildMessage {
     | 'LOG'
     | 'PANIC'
     | 'TOGGLE_PAUSE'
-    | 'FOCUS_CHANGE';
+    | 'FOCUS_CHANGE'
+    | 'COMMAND_RESULT'
+    | 'TELEMETRY';
   requestId?: number;
+  ok?: boolean;
+  error?: string;
+  telemetry?: PlaytestTelemetry;
+  snapshot?: PlaytestSnapshotSummary;
+  snapshots?: PlaytestSnapshotSummary[];
+  screenshotDataUrl?: string;
+  dvr?: PlaytestDvrStatus;
   liveFrame?: RunnerTransferredFrame | null;
   videoTrack?: RunnerTransferredVideoTrack | null;
   audio?: RunnerTransferredAudioTrack | null;
@@ -101,13 +206,35 @@ export interface RunnerParentMessage {
     | 'REQUEST_DVR_SYNC'
     | 'DISPATCH_KEY'
     | 'FOCUS_GAME'
-    | 'TEARDOWN';
+    | 'TEARDOWN'
+    | 'STEP_FRAMES'
+    | 'REWIND_FRAMES'
+    | 'INJECT_INPUT'
+    | 'SET_PACING'
+    | 'SNAPSHOT_SAVE'
+    | 'SNAPSHOT_LIST'
+    | 'SNAPSHOT_RESTORE'
+    | 'SNAPSHOT_DELETE'
+    | 'DVR_START'
+    | 'DVR_STOP'
+    | 'GET_TELEMETRY'
+    | 'CAPTURE_SCREENSHOT';
   paused?: boolean;
   muted?: boolean;
   requestId?: number;
   code?: string;
   key?: string;
   keyEventType?: 'keydown' | 'keyup';
+  frames?: number;
+  targetFrame?: number;
+  inputs?: PlaytestInputAction[];
+  events?: PlaytestInputAction[];
+  stepFrames?: number;
+  pacingMode?: PlaytestPacingMode;
+  pace?: number;
+  name?: string;
+  nameOrId?: string;
+  notes?: string;
 }
 
 export function parseRunnerBootstrapConfig(rawJson: string): RunnerBootstrapConfig {
@@ -128,6 +255,11 @@ export function parseRunnerBootstrapConfig(rawJson: string): RunnerBootstrapConf
     }
   }
 
+  const pacingMode: PlaytestPacingMode =
+    parsed.pacingMode === 'headless' ? 'headless' : 'copilot';
+  const rawPace = typeof parsed.pace === 'number' && Number.isFinite(parsed.pace) ? parsed.pace : 1;
+  const pace = Math.max(0.1, Math.min(4.0, rawPace));
+
   return {
     runnerId: typeof parsed.runnerId === 'number' && parsed.runnerId >= 1 ? parsed.runnerId : 1,
     demoMode,
@@ -142,6 +274,9 @@ export function parseRunnerBootstrapConfig(rawJson: string): RunnerBootstrapConf
         ? Math.min(120, Math.round(parsed.dvrDurationSec))
         : 120,
     initialMuted: Boolean(parsed.initialMuted),
+    initialPaused: Boolean(parsed.initialPaused),
+    pacingMode,
+    pace,
   };
 }
 

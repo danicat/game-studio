@@ -222,6 +222,12 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"open_playtest",
 		"playtest_workspace",
 		"game_studio_settings",
+		"playtest_session",
+		"playtest_input",
+		"playtest_step",
+		"playtest_snapshot",
+		"playtest_capture",
+		"playtest_dvr",
 	}
 	appOnlyTools := []string{
 		"playtest_get_state",

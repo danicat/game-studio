@@ -587,6 +587,8 @@ func NewServer(playtestSvc *playtest.Service) *mcp.Server {
 		Meta:        modelAndAppMeta,
 	}, makeGameStudioSettingsHandler(playtestSvc))
 
+	registerPlaytestPilotTools(server, playtestSvc, modelAndAppMeta)
+
 	mcpui.AddAppTool(server, &mcp.Tool{
 		Name:        "playtest_get_state",
 		Description: "App-only: return current Playtest session state and loopback capture upload credentials",

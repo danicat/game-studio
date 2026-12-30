@@ -15,15 +15,40 @@
  */
 
 import type { CapturedAudioTrack, DvrInputEvent, DvrVideoTrack, RawMuxVideoChunk } from './Mp4Encoder.ts';
-import type { RunnerChildMessage, RunnerParentMessage } from '../runner/types.ts';
+import type {
+  PlaytestDvrStatus,
+  PlaytestInputAction,
+  PlaytestPacingMode,
+  PlaytestSnapshotSummary,
+  PlaytestTelemetry,
+  RunnerChildMessage,
+  RunnerParentMessage,
+} from '../runner/types.ts';
 
 export interface WasmRunnerCallbacks {
   onFrameRecorded?: () => void;
   onPauseChange?: (paused: boolean) => void;
   onFocusChange?: (focused: boolean) => void;
+  onTelemetry?: (telemetry: PlaytestTelemetry) => void;
   onLog?: (level: 'log' | 'warn' | 'error', line: string, allLogs: string[]) => void;
   onPanic?: (message: string, allLogs: string[]) => void;
   onStateChange?: (state: 'idle' | 'loading' | 'running' | 'paused' | 'error') => void;
+}
+
+export interface WasmRunnerCommandResult {
+  ok: boolean;
+  error?: string;
+  telemetry?: PlaytestTelemetry;
+  snapshot?: PlaytestSnapshotSummary;
+  snapshots?: PlaytestSnapshotSummary[];
+  screenshotDataUrl?: string;
+  dvr?: PlaytestDvrStatus;
+}
+
+export interface WasmRunnerLaunchOptions {
+  initialPaused?: boolean;
+  pacingMode?: PlaytestPacingMode;
+  pace?: number;
 }
 
 type ChildMessage = RunnerChildMessage;
@@ -31,6 +56,7 @@ type ChildMessage = RunnerChildMessage;
 const MAX_LOG_LINES = 200;
 const BOOT_TIMEOUT_MS = 15_000;
 const DVR_SYNC_TIMEOUT_MS = 5_000;
+const COMMAND_TIMEOUT_MS = 60_000;
 
 export function normalizeRunnerOrigin(rawOriginOrUrl: string): string {
   const trimmed = rawOriginOrUrl.trim();
@@ -75,7 +101,9 @@ export class WasmRunner {
   private dvrInputEvents: DvrInputEvent[] = [];
   private dvrSyncSeq = 0;
   private pendingSyncResolvers = new Map<number, () => void>();
+  private pendingCommandResolvers = new Map<number, (res: WasmRunnerCommandResult) => void>();
   private inFlightPauseSync: Promise<void> | null = null;
+  private latestTelemetry: PlaytestTelemetry | null = null;
 
   private paused = false;
   private muted = false;
@@ -140,12 +168,20 @@ export class WasmRunner {
     return this.dvrInputEvents;
   }
 
+  public getTelemetryCache(): PlaytestTelemetry | null {
+    return this.latestTelemetry;
+  }
+
   /**
    * Mounts the loopback-hosted `/playtest/runner?...` endpoint inside a child `<iframe>`.
    * Frames and H.264 DVR slabs cross origin boundaries via zero-copy `postMessage` Transferables,
    * strictly validated against `runnerOrigin`.
    */
-  public async launchBuild(buildId: string, runnerUrl: string): Promise<void> {
+  public async launchBuild(
+    buildId: string,
+    runnerUrl: string,
+    options: WasmRunnerLaunchOptions = {}
+  ): Promise<void> {
     if (!buildId || typeof buildId !== 'string') {
       throw new Error('[WasmRunner] launchBuild requires a non-empty buildId.');
     }
@@ -158,11 +194,12 @@ export class WasmRunner {
     this.dvrEncoderError = '';
     this.dvrAudio = null;
     this.dvrInputEvents = [];
+    this.latestTelemetry = null;
     this.clearConsoleLogs();
-    this.paused = false;
+    this.paused = Boolean(options.initialPaused);
     this.callbacks.onStateChange?.('loading');
 
-    await this.mountRunnerIframe({ buildId, runnerUrl });
+    await this.mountRunnerIframe({ buildId, runnerUrl, options });
   }
 
   private postToChild(payload: Omit<RunnerParentMessage, 'source' | 'runnerId'>): void {
@@ -287,7 +324,11 @@ export class WasmRunner {
     }
   }
 
-  private mountRunnerIframe(options: { buildId: string; runnerUrl: string }): Promise<void> {
+  private mountRunnerIframe(options: {
+    buildId: string;
+    runnerUrl: string;
+    options?: WasmRunnerLaunchOptions;
+  }): Promise<void> {
     return new Promise((resolve, reject) => {
       const runnerId = ++this.currentRunnerId;
       let settled = false;
@@ -308,6 +349,15 @@ export class WasmRunner {
       targetUrl.searchParams.set('muted', this.muted ? '1' : '0');
       targetUrl.searchParams.set('captureIntervalMs', '16');
       targetUrl.searchParams.set('dvrDurationSec', '120');
+      if (options.options?.initialPaused) {
+        targetUrl.searchParams.set('paused', '1');
+      }
+      if (options.options?.pacingMode) {
+        targetUrl.searchParams.set('pacingMode', options.options.pacingMode);
+      }
+      if (typeof options.options?.pace === 'number' && Number.isFinite(options.options.pace)) {
+        targetUrl.searchParams.set('pace', String(options.options.pace));
+      }
 
       const iframe = document.createElement('iframe');
       iframe.className = 'wasm-runner-iframe';
@@ -340,7 +390,12 @@ export class WasmRunner {
         switch (data.type) {
           case 'READY': {
             this.running = true;
-            this.callbacks.onStateChange?.('running');
+            if (data.telemetry) {
+              this.latestTelemetry = data.telemetry;
+              this.paused = Boolean(data.telemetry.paused);
+              this.callbacks.onTelemetry?.(data.telemetry);
+            }
+            this.callbacks.onStateChange?.(this.paused ? 'paused' : 'running');
             if (!settled) {
               settled = true;
               window.clearTimeout(bootTimer);
@@ -351,6 +406,47 @@ export class WasmRunner {
 
           case 'DVR_SYNC': {
             this.handleDvrSyncMessage(data);
+            break;
+          }
+
+          case 'TELEMETRY': {
+            if (data.telemetry) {
+              this.latestTelemetry = data.telemetry;
+              if (this.paused !== Boolean(data.telemetry.paused)) {
+                this.paused = Boolean(data.telemetry.paused);
+                this.callbacks.onPauseChange?.(this.paused);
+                this.callbacks.onStateChange?.(this.paused ? 'paused' : 'running');
+              }
+              this.callbacks.onTelemetry?.(data.telemetry);
+            }
+            break;
+          }
+
+          case 'COMMAND_RESULT': {
+            if (data.telemetry) {
+              this.latestTelemetry = data.telemetry;
+              if (this.paused !== Boolean(data.telemetry.paused)) {
+                this.paused = Boolean(data.telemetry.paused);
+                this.callbacks.onPauseChange?.(this.paused);
+                this.callbacks.onStateChange?.(this.paused ? 'paused' : 'running');
+              }
+              this.callbacks.onTelemetry?.(data.telemetry);
+            }
+            if (typeof data.requestId === 'number' && data.requestId > 0) {
+              const resolver = this.pendingCommandResolvers.get(data.requestId);
+              if (resolver) {
+                this.pendingCommandResolvers.delete(data.requestId);
+                resolver({
+                  ok: Boolean(data.ok),
+                  error: data.error,
+                  telemetry: data.telemetry,
+                  snapshot: data.snapshot,
+                  snapshots: data.snapshots,
+                  screenshotDataUrl: data.screenshotDataUrl,
+                  dvr: data.dvr,
+                });
+              }
+            }
             break;
           }
 
@@ -491,6 +587,122 @@ export class WasmRunner {
     });
   }
 
+  private sendCommand(
+    payload: Omit<RunnerParentMessage, 'source' | 'runnerId' | 'requestId'>,
+    timeoutMs = COMMAND_TIMEOUT_MS
+  ): Promise<WasmRunnerCommandResult> {
+    if (!this.running || !this.iframe?.contentWindow) {
+      return Promise.resolve({ ok: false, error: 'No active Playtest session is running.' });
+    }
+    const requestId = ++this.dvrSyncSeq;
+    return new Promise<WasmRunnerCommandResult>((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.pendingCommandResolvers.delete(requestId);
+        resolve({
+          ok: false,
+          error: `Playtest command ${payload.type} timed out after ${timeoutMs}ms.`,
+        });
+      }, timeoutMs);
+
+      this.pendingCommandResolvers.set(requestId, (res) => {
+        window.clearTimeout(timer);
+        resolve(res);
+      });
+
+      this.postToChild({ ...payload, requestId });
+    });
+  }
+
+  public async getTelemetry(): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({ type: 'GET_TELEMETRY' });
+  }
+
+  public async stepFrames(params: {
+    frames?: number;
+    inputs?: PlaytestInputAction[];
+    pacingMode?: PlaytestPacingMode;
+    pace?: number;
+  }): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({
+      type: 'STEP_FRAMES',
+      frames: params.frames ?? 1,
+      inputs: params.inputs,
+      pacingMode: params.pacingMode,
+      pace: params.pace,
+    });
+  }
+
+  public async rewindFrames(params: {
+    targetFrame?: number;
+    frames?: number;
+  }): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({
+      type: 'REWIND_FRAMES',
+      targetFrame: params.targetFrame,
+      frames: params.frames,
+    });
+  }
+
+  public async injectInput(
+    events: PlaytestInputAction[],
+    stepFrames = 0
+  ): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({
+      type: 'INJECT_INPUT',
+      events,
+      stepFrames,
+    });
+  }
+
+  public async setPacing(params: {
+    pacingMode?: PlaytestPacingMode;
+    pace?: number;
+  }): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({
+      type: 'SET_PACING',
+      pacingMode: params.pacingMode,
+      pace: params.pace,
+    });
+  }
+
+  public async saveSnapshot(name: string, notes?: string): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({
+      type: 'SNAPSHOT_SAVE',
+      name,
+      notes,
+    });
+  }
+
+  public async listSnapshots(): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({ type: 'SNAPSHOT_LIST' });
+  }
+
+  public async restoreSnapshot(nameOrId: string): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({
+      type: 'SNAPSHOT_RESTORE',
+      nameOrId,
+    });
+  }
+
+  public async deleteSnapshot(nameOrId: string): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({
+      type: 'SNAPSHOT_DELETE',
+      nameOrId,
+    });
+  }
+
+  public async startDvr(): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({ type: 'DVR_START' });
+  }
+
+  public async stopDvr(): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({ type: 'DVR_STOP' });
+  }
+
+  public async captureScreenshotDataUrl(): Promise<WasmRunnerCommandResult> {
+    return await this.sendCommand({ type: 'CAPTURE_SCREENSHOT' });
+  }
+
   public destroy(): void {
     if (this.iframe?.contentWindow && this.activeRunnerOrigin) {
       try {
@@ -507,6 +719,10 @@ export class WasmRunner {
       resolver();
     }
     this.pendingSyncResolvers.clear();
+    for (const resolver of this.pendingCommandResolvers.values()) {
+      resolver({ ok: false, error: 'Playtest runner was destroyed.' });
+    }
+    this.pendingCommandResolvers.clear();
     this.inFlightPauseSync = null;
     this.running = false;
     this.paused = false;
@@ -517,6 +733,7 @@ export class WasmRunner {
     this.dvrEncoderError = '';
     this.dvrAudio = null;
     this.dvrInputEvents = [];
+    this.latestTelemetry = null;
     if (this.iframe) {
       this.iframe.src = 'about:blank';
       this.iframe.remove();

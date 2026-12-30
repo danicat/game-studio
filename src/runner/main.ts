@@ -23,9 +23,27 @@ import {
   type DvrInputEvent,
 } from '../engine/Mp4Encoder.ts';
 import {
+  applyGamepadAction,
+  buildInputSchedule,
+  createVirtualGamepadState,
+  FrameHistoryBuffer,
+  mouseButtonBitmask,
+  NOMINAL_FRAME_MS,
+  normalizeMouseButton,
+  resolveKeyboardDescriptor,
+  snapshotGamepadButtons,
+  SnapshotStore,
+  type TimelineEntry,
+} from './simulation.ts';
+import {
   buildWasmFetchInit,
   computeBlitDestRect,
   parseRunnerBootstrapConfig,
+  type PlaytestActiveInputs,
+  type PlaytestDvrStatus,
+  type PlaytestInputAction,
+  type PlaytestPacingMode,
+  type PlaytestTelemetry,
   type RunnerBootstrapConfig,
   type RunnerChildMessage,
   type RunnerDecoderConfigRecord,
@@ -41,6 +59,9 @@ declare global {
     __ACTIVE_GAME_CANVAS__?: HTMLCanvasElement;
     __PLAYTEST_PAUSED__?: boolean;
     __PLAYTEST_GET_DVR_FRAMES__?: () => EncodedChunkRecord[];
+    __PLAYTEST_SAVE_STATE__?: () => unknown;
+    __PLAYTEST_LOAD_STATE__?: (state: unknown) => void;
+    __PLAYTEST_RENDER_FRAME__?: () => void;
     webkitAudioContext?: typeof AudioContext;
     Go?: new () => {
       importObject: WebAssembly.Imports;
@@ -845,7 +866,7 @@ function bootRunner(): void {
   };
 
   function captureLiveVideoFrame(timestampMs: number, force: boolean): void {
-    if (tornDown) return;
+    if (tornDown || !dvrRecording) return;
     if (!force && lastCapturedRafMs >= 0 && timestampMs - lastCapturedRafMs < MIN_FRAME_INTERVAL_MS) {
       return;
     }
@@ -1064,24 +1085,622 @@ function bootRunner(): void {
     audioContexts.length = 0;
   }
 
-  // 4. requestAnimationFrame Pause & Live Hardware DVR Hook
-  window.__PLAYTEST_PAUSED__ = false;
-  const pausedCallbacks: FrameRequestCallback[] = [];
+  // 4. Deterministic Simulation Clock, Virtual Gamepad, Snapshots, & requestAnimationFrame Hook
+  let simFrameIndex = 0;
+  let simTimeMs = 0;
+  let pacingMode: PlaytestPacingMode = cfg.pacingMode === 'headless' ? 'headless' : 'copilot';
+  let pace = typeof cfg.pace === 'number' && Number.isFinite(cfg.pace)
+    ? Math.max(0.1, Math.min(4.0, cfg.pace))
+    : 1.0;
+  let dvrRecording = true;
+  let dvrStartFrame = 0;
+  let dvrEndFrame = 0;
+  let dvrStartChunkIndex = 0;
+  let dvrEndChunkIndex = -1;
+  let isStepping = false;
+  let lastLiveStepWallMs = 0;
+  let cachedWasmModule: WebAssembly.Module | null = null;
+
+  const virtualGamepad = createVirtualGamepadState();
+  const mouseState = { x: 0, y: 0, buttons: 0 };
+  let inputTimeline: TimelineEntry[] = [];
+  const snapshotStore = new SnapshotStore();
+  const frameHistory = new FrameHistoryBuffer(600);
+
+  // Install virtual Gamepad shim on navigator.getGamepads so Ebitengine & games see injected gamepad state.
+  const origGetGamepads =
+    typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+      ? navigator.getGamepads.bind(navigator)
+      : null;
+  if (typeof navigator !== 'undefined') {
+    const buildVirtualGamepadObj = (): Gamepad => ({
+      axes: [...virtualGamepad.axes],
+      buttons: virtualGamepad.buttons.map((val) => ({
+        pressed: val >= 0.5,
+        touched: val > 0,
+        value: val,
+      })),
+      connected: virtualGamepad.connected,
+      id: 'Game Studio Virtual Gamepad (STANDARD GAMEPAD)',
+      index: 0,
+      mapping: 'standard',
+      timestamp: virtualGamepad.timestamp,
+      vibrationActuator: null as unknown as GamepadHapticActuator,
+    });
+    try {
+      Object.defineProperty(navigator, 'getGamepads', {
+        configurable: true,
+        value: () => {
+          const native = origGetGamepads ? Array.from(origGetGamepads()) : [];
+          if (!virtualGamepad.connected) {
+            return native;
+          }
+          const out: Array<Gamepad | null> = native.slice();
+          if (out.length === 0) {
+            out.push(buildVirtualGamepadObj());
+          } else {
+            out[0] = buildVirtualGamepadObj();
+          }
+          return out;
+        },
+      });
+    } catch {
+      // Ignore if environment marks navigator.getGamepads non-configurable
+    }
+  }
+
+  function countDvrChunks(): number {
+    let total = 0;
+    for (const gop of dvrGops) {
+      total += gop.chunks.length;
+    }
+    return total;
+  }
+
+  function getActiveInputsSnapshot(): PlaytestActiveInputs {
+    return {
+      keys: Array.from(heldKeys).sort(),
+      mouse: {
+        x: Math.round(mouseState.x),
+        y: Math.round(mouseState.y),
+        buttons: mouseState.buttons,
+      },
+      gamepad: {
+        connected: virtualGamepad.connected,
+        buttons: snapshotGamepadButtons(virtualGamepad),
+        axes: [...virtualGamepad.axes],
+      },
+    };
+  }
+
+  function getDvrStatus(): PlaytestDvrStatus {
+    const totalChunks = countDvrChunks();
+    const endIdx = dvrEndChunkIndex >= 0 ? Math.min(dvrEndChunkIndex, Math.max(0, totalChunks - 1)) : Math.max(0, totalChunks - 1);
+    const startIdx = Math.min(dvrStartChunkIndex, endIdx);
+    const recordedFrames = totalChunks > 0 ? Math.max(0, endIdx - startIdx + 1) : 0;
+    return {
+      recording: dvrRecording,
+      startFrame: dvrStartFrame,
+      endFrame: dvrRecording ? simFrameIndex : dvrEndFrame,
+      totalFrames: recordedFrames,
+      durationSec: Number((recordedFrames / TARGET_FPS).toFixed(2)),
+      startChunkIndex: startIdx,
+      endChunkIndex: endIdx,
+    };
+  }
+
+  function getViewportMeta() {
+    const canvas = window.__ACTIVE_GAME_CANVAS__ || document.querySelector('canvas');
+    const width = activeEncWidth > 0 ? activeEncWidth : canvas?.width || 0;
+    const height = activeEncHeight > 0 ? activeEncHeight : canvas?.height || 0;
+    return {
+      width,
+      height,
+      nativeWidth: activeNativeWidth > 0 ? activeNativeWidth : canvas?.width || 0,
+      nativeHeight: activeNativeHeight > 0 ? activeNativeHeight : canvas?.height || 0,
+      scaleFactor: activeScaleFactor || 1,
+    };
+  }
+
+  function buildTelemetry(includeThumbnails = false): PlaytestTelemetry {
+    return {
+      running: !tornDown,
+      paused: Boolean(window.__PLAYTEST_PAUSED__),
+      frameIndex: simFrameIndex,
+      simTimeMs: Number(simTimeMs.toFixed(3)),
+      pacingMode,
+      pace,
+      activeInputs: getActiveInputsSnapshot(),
+      snapshots: snapshotStore.list(includeThumbnails),
+      dvr: getDvrStatus(),
+      viewport: getViewportMeta(),
+    };
+  }
+
+  function captureCanvasDataUrl(maxWidth = 0): string | undefined {
+    const canvas = window.__ACTIVE_GAME_CANVAS__ || document.querySelector('canvas');
+    if (!canvas || canvas.width < 1 || canvas.height < 1) {
+      return undefined;
+    }
+    try {
+      const { crop } = ensureActiveCrop(canvas, true);
+      const srcW = crop.width > 0 ? crop.width : canvas.width;
+      const srcH = crop.height > 0 ? crop.height : canvas.height;
+      let dstW = srcW;
+      let dstH = srcH;
+      if (maxWidth > 0 && srcW > maxWidth) {
+        const scale = maxWidth / srcW;
+        dstW = Math.max(16, Math.round(srcW * scale));
+        dstH = Math.max(16, Math.round(srcH * scale));
+      }
+      const out = document.createElement('canvas');
+      out.width = dstW;
+      out.height = dstH;
+      const ctx = out.getContext('2d');
+      if (!ctx) return undefined;
+      ctx.imageSmoothingEnabled = maxWidth > 0;
+      ctx.drawImage(canvas, crop.x, crop.y, srcW, srcH, 0, 0, dstW, dstH);
+      return out.toDataURL('image/png');
+    } catch {
+      return undefined;
+    }
+  }
+
+  function dispatchInputAction(action: PlaytestInputAction, recordToTimeline = true): void {
+    if (!action || typeof action !== 'object') return;
+    if (recordToTimeline) {
+      inputTimeline.push({
+        frameIndex: simFrameIndex,
+        action: JSON.parse(JSON.stringify(action)) as PlaytestInputAction,
+      });
+    }
+
+    const canvas = window.__ACTIVE_GAME_CANVAS__ || document.querySelector('canvas');
+    const target: EventTarget = canvas || window;
+
+    if (action.kind === 'clear') {
+      releaseHeldInputs();
+      mouseState.buttons = 0;
+      virtualGamepad.buttons.fill(0);
+      virtualGamepad.axes = [0, 0, 0, 0];
+      return;
+    }
+
+    if (action.kind === 'key') {
+      const desc = resolveKeyboardDescriptor(action.code, action.key);
+      const act = (action.action || 'press').toLowerCase();
+      const sendKey = (evType: 'keydown' | 'keyup') => {
+        if (evType === 'keydown') {
+          heldKeys.add(desc.code);
+          recordInputEvent('down', desc.code);
+        } else {
+          heldKeys.delete(desc.code);
+          recordInputEvent('up', desc.code);
+        }
+        const ev = new KeyboardEvent(evType, {
+          code: desc.code,
+          key: desc.key,
+          keyCode: desc.keyCode,
+          which: desc.keyCode,
+          shiftKey: Boolean(action.shiftKey),
+          ctrlKey: Boolean(action.ctrlKey),
+          altKey: Boolean(action.altKey),
+          metaKey: Boolean(action.metaKey),
+          bubbles: true,
+          cancelable: true,
+        });
+        if (canvas && typeof canvas.focus === 'function') {
+          canvas.focus();
+        }
+        target.dispatchEvent(ev);
+      };
+
+      if (act === 'release' || act === 'keyup') {
+        sendKey('keyup');
+      } else if (act === 'hold' || act === 'keydown') {
+        sendKey('keydown');
+      } else {
+        sendKey('keydown');
+        sendKey('keyup');
+      }
+      return;
+    }
+
+    if (action.kind === 'mouse') {
+      const act = (action.action || 'move').toLowerCase();
+      const rect = canvas
+        ? canvas.getBoundingClientRect()
+        : { left: 0, top: 0, width: window.innerWidth || 640, height: window.innerHeight || 360 };
+      const canvasW = canvas?.width || rect.width || 640;
+      const canvasH = canvas?.height || rect.height || 360;
+
+      if (typeof action.x === 'number' && Number.isFinite(action.x)) {
+        mouseState.x = action.normalized ? action.x * canvasW : action.x;
+      }
+      if (typeof action.y === 'number' && Number.isFinite(action.y)) {
+        mouseState.y = action.normalized ? action.y * canvasH : action.y;
+      }
+
+      const normX = canvasW > 0 ? mouseState.x / canvasW : 0;
+      const normY = canvasH > 0 ? mouseState.y / canvasH : 0;
+      const clientX = rect.left + normX * (rect.width || canvasW);
+      const clientY = rect.top + normY * (rect.height || canvasH);
+      const btn = normalizeMouseButton(action.button);
+      const mask = mouseButtonBitmask(btn);
+
+      const emitPointerAndMouse = (pType: string, mType: string) => {
+        const common = {
+          clientX,
+          clientY,
+          button: btn,
+          buttons: mouseState.buttons,
+          bubbles: true,
+          cancelable: true,
+        };
+        if (typeof PointerEvent === 'function') {
+          target.dispatchEvent(new PointerEvent(pType, { ...common, pointerId: 1, pointerType: 'mouse' }));
+        }
+        target.dispatchEvent(new MouseEvent(mType, common));
+      };
+
+      if (act === 'move') {
+        emitPointerAndMouse('pointermove', 'mousemove');
+      } else if (act === 'down') {
+        mouseState.buttons |= mask;
+        emitPointerAndMouse('pointerdown', 'mousedown');
+        recordInputEvent('down', `Mouse${btn}`);
+      } else if (act === 'up') {
+        mouseState.buttons &= ~mask;
+        emitPointerAndMouse('pointerup', 'mouseup');
+        recordInputEvent('up', `Mouse${btn}`);
+      } else if (act === 'click') {
+        mouseState.buttons |= mask;
+        emitPointerAndMouse('pointerdown', 'mousedown');
+        mouseState.buttons &= ~mask;
+        emitPointerAndMouse('pointerup', 'mouseup');
+        target.dispatchEvent(
+          new MouseEvent('click', {
+            clientX,
+            clientY,
+            button: btn,
+            buttons: mouseState.buttons,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        recordInputEvent('down', `Mouse${btn}`);
+        recordInputEvent('up', `Mouse${btn}`);
+      } else if (act === 'wheel') {
+        target.dispatchEvent(
+          new WheelEvent('wheel', {
+            clientX,
+            clientY,
+            deltaX: typeof action.deltaX === 'number' ? action.deltaX : 0,
+            deltaY: typeof action.deltaY === 'number' ? action.deltaY : 0,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      }
+      return;
+    }
+
+    if (action.kind === 'gamepad') {
+      const newlyConnected = applyGamepadAction(virtualGamepad, action, simTimeMs);
+      if (newlyConnected && typeof window !== 'undefined') {
+        try {
+          const gpList = navigator.getGamepads?.();
+          const gp = gpList && gpList[0] ? gpList[0] : null;
+          if (gp && typeof GamepadEvent === 'function') {
+            window.dispatchEvent(new GamepadEvent('gamepadconnected', { gamepad: gp }));
+          }
+        } catch {
+          // Ignore if GamepadEvent constructor is unavailable
+        }
+      }
+      pollGamepadInputs();
+    }
+  }
+
+  function recordFrameHistoryIfSupported(): void {
+    if (typeof window.__PLAYTEST_SAVE_STATE__ !== 'function') return;
+    try {
+      const stateData = window.__PLAYTEST_SAVE_STATE__();
+      frameHistory.push({
+        frameIndex: simFrameIndex,
+        simTimeMs,
+        stateData,
+        activeInputs: getActiveInputsSnapshot(),
+        inputHistoryLen: inputTimeline.length,
+      });
+    } catch {
+      // Ignore transient state save errors
+    }
+  }
+
+  function restoreActiveInputsState(targetInputs: PlaytestActiveInputs): void {
+    releaseHeldInputs();
+    mouseState.x = targetInputs.mouse.x;
+    mouseState.y = targetInputs.mouse.y;
+    mouseState.buttons = targetInputs.mouse.buttons;
+    virtualGamepad.connected = targetInputs.gamepad.connected;
+    virtualGamepad.buttons.fill(0);
+    for (const [k, v] of Object.entries(targetInputs.gamepad.buttons)) {
+      const idx = Number.parseInt(k, 10);
+      if (idx >= 0 && idx < virtualGamepad.buttons.length) {
+        virtualGamepad.buttons[idx] = v;
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      virtualGamepad.axes[i] = targetInputs.gamepad.axes[i] ?? 0;
+    }
+    for (const code of targetInputs.keys) {
+      dispatchInputAction({ kind: 'key', action: 'hold', code }, false);
+    }
+  }
+
+  window.__PLAYTEST_PAUSED__ = Boolean(cfg.initialPaused);
+  let nextRafId = 1;
+  const pendingRafCallbacks: Array<{ id: number; cb: FrameRequestCallback }> = [];
   const origRAF = window.requestAnimationFrame.bind(window);
+  const origCancelRAF = window.cancelAnimationFrame.bind(window);
+
+  function executePendingRafBatch(frameTimestampMs: number): void {
+    if (tornDown) return;
+    if (pendingRafCallbacks.length === 0) return;
+    const batch = pendingRafCallbacks.splice(0, pendingRafCallbacks.length);
+    for (const item of batch) {
+      item.cb(frameTimestampMs);
+    }
+    simFrameIndex++;
+    simTimeMs = frameTimestampMs;
+    recordFrameHistoryIfSupported();
+    if (dvrRecording) {
+      captureLiveVideoFrame(simTimeMs, isStepping);
+    }
+  }
+
+  let liveLoopScheduled = false;
+  function scheduleLiveLoop(): void {
+    if (liveLoopScheduled || tornDown || window.__PLAYTEST_PAUSED__ || isStepping) {
+      return;
+    }
+    liveLoopScheduled = true;
+    origRAF((wallMs) => {
+      liveLoopScheduled = false;
+      if (tornDown || window.__PLAYTEST_PAUSED__ || isStepping) {
+        return;
+      }
+      const targetIntervalMs = pacingMode === 'copilot' ? NOMINAL_FRAME_MS / Math.max(0.1, pace) : 0;
+      if (
+        targetIntervalMs > NOMINAL_FRAME_MS + 1 &&
+        lastLiveStepWallMs > 0 &&
+        wallMs - lastLiveStepWallMs < targetIntervalMs - 1
+      ) {
+        if (pendingRafCallbacks.length > 0) {
+          scheduleLiveLoop();
+        }
+        return;
+      }
+      lastLiveStepWallMs = wallMs;
+      executePendingRafBatch(simTimeMs + NOMINAL_FRAME_MS);
+      if (pendingRafCallbacks.length > 0 && !window.__PLAYTEST_PAUSED__ && !isStepping) {
+        scheduleLiveLoop();
+      }
+    });
+  }
 
   window.requestAnimationFrame = (callback: FrameRequestCallback): number => {
-    return origRAF((timestamp) => {
-      if (tornDown) {
-        return;
-      }
-      if (window.__PLAYTEST_PAUSED__) {
-        pausedCallbacks.push(callback);
-        return;
-      }
-      callback(timestamp);
-      captureLiveVideoFrame(timestamp, false);
-    });
+    const id = nextRafId++;
+    pendingRafCallbacks.push({ id, cb: callback });
+    if (!window.__PLAYTEST_PAUSED__ && !isStepping && !tornDown) {
+      scheduleLiveLoop();
+    }
+    return id;
   };
+
+  window.cancelAnimationFrame = (id: number): void => {
+    const idx = pendingRafCallbacks.findIndex((item) => item.id === id);
+    if (idx >= 0) {
+      pendingRafCallbacks.splice(idx, 1);
+      return;
+    }
+    origCancelRAF(id);
+  };
+
+  async function sleepMs(ms: number): Promise<void> {
+    if (ms <= 0) return;
+    await new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+  }
+
+  async function stepSimulationFrames(
+    count: number,
+    inputs?: PlaytestInputAction[],
+    overridePacingMode?: PlaytestPacingMode,
+    overridePace?: number
+  ): Promise<void> {
+    const totalFrames = Math.max(1, Math.min(6000, Math.floor(count || 1)));
+    const effectiveMode = overridePacingMode || pacingMode;
+    const effectivePace =
+      typeof overridePace === 'number' && Number.isFinite(overridePace)
+        ? Math.max(0.1, Math.min(4.0, overridePace))
+        : pace;
+    const schedule = buildInputSchedule(inputs, totalFrames);
+
+    window.__PLAYTEST_PAUSED__ = true;
+    syncAudioState();
+    isStepping = true;
+    try {
+      if (dvrRecording) {
+        const activeCanvas = window.__ACTIVE_GAME_CANVAS__ || document.querySelector('canvas');
+        if (activeCanvas && activeCanvas.width >= 16 && activeCanvas.height >= 16) {
+          const { crop } = ensureActiveCrop(activeCanvas, true);
+          ensureLiveEncoder(crop.width, crop.height);
+          if (encoderInitPromise) {
+            try {
+              await encoderInitPromise;
+            } catch {
+              // Ignore encoder init failure; fallback still renders frames
+            }
+          }
+        }
+      }
+      const frameDelayMs = effectiveMode === 'copilot' ? NOMINAL_FRAME_MS / effectivePace : 0;
+      for (let i = 0; i < totalFrames; i++) {
+        if (tornDown) break;
+        const scheduled = schedule.get(i);
+        if (scheduled) {
+          for (const act of scheduled) {
+            dispatchInputAction(act, true);
+          }
+        }
+        const t0 = performance.now();
+        executePendingRafBatch(simTimeMs + NOMINAL_FRAME_MS);
+        if (frameDelayMs > 0) {
+          const elapsed = performance.now() - t0;
+          const remaining = frameDelayMs - elapsed;
+          if (remaining > 1) {
+            await sleepMs(remaining);
+          }
+        } else if ((i + 1) % 8 === 0) {
+          // Yield briefly so WebGL / VideoEncoder / Go WASM scheduler stays responsive in fast mode.
+          await sleepMs(0);
+        }
+      }
+      // Dispatch any trailing release actions scheduled at offset === totalFrames
+      const trailing = schedule.get(totalFrames);
+      if (trailing) {
+        for (const act of trailing) {
+          dispatchInputAction(act, true);
+        }
+      }
+      if (dvrRecording) {
+        await flushLiveEncoder();
+      }
+    } finally {
+      isStepping = false;
+    }
+  }
+
+  async function restartWasmForDeterministicReplay(): Promise<void> {
+    if (!cachedWasmModule || typeof window.Go !== 'function') {
+      throw new Error('Cannot replay WASM: cached WebAssembly module is unavailable.');
+    }
+    pendingRafCallbacks.length = 0;
+    const go = new window.Go();
+    const instance = await WebAssembly.instantiate(cachedWasmModule, go.importObject);
+    void go.run(instance).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      postToParent({ type: 'PANIC', message: 'WASM replay error: ' + msg });
+    });
+    // Wait briefly for Go WASM main() to register its first requestAnimationFrame callback.
+    for (let attempt = 0; attempt < 50 && pendingRafCallbacks.length === 0; attempt++) {
+      await sleepMs(5);
+    }
+  }
+
+  async function replayTimelineToFrame(
+    targetFrame: number,
+    timelinePrefix: TimelineEntry[]
+  ): Promise<void> {
+    const cleanTarget = Math.max(0, Math.floor(targetFrame));
+    window.__PLAYTEST_PAUSED__ = true;
+    syncAudioState();
+    releaseHeldInputs();
+    mouseState.buttons = 0;
+    virtualGamepad.buttons.fill(0);
+    virtualGamepad.axes = [0, 0, 0, 0];
+
+    await restartWasmForDeterministicReplay();
+    simFrameIndex = 0;
+    simTimeMs = 0;
+    inputTimeline = [];
+
+    const byFrame = new Map<number, PlaytestInputAction[]>();
+    for (const entry of timelinePrefix) {
+      if (entry.frameIndex > cleanTarget) continue;
+      let list = byFrame.get(entry.frameIndex);
+      if (!list) {
+        list = [];
+        byFrame.set(entry.frameIndex, list);
+      }
+      list.push(entry.action);
+    }
+
+    isStepping = true;
+    try {
+      for (let f = 0; f < cleanTarget; f++) {
+        const acts = byFrame.get(f);
+        if (acts) {
+          for (const act of acts) {
+            dispatchInputAction(act, true);
+          }
+        }
+        executePendingRafBatch(simTimeMs + NOMINAL_FRAME_MS);
+        if ((f + 1) % 16 === 0) {
+          await sleepMs(0);
+        }
+      }
+    } finally {
+      isStepping = false;
+    }
+  }
+
+  async function rewindToFrame(targetFrame: number): Promise<void> {
+    const clampedTarget = Math.max(0, Math.min(simFrameIndex, Math.floor(targetFrame)));
+    window.__PLAYTEST_PAUSED__ = true;
+    syncAudioState();
+
+    // Fast path: native state hook + frame history buffer
+    if (typeof window.__PLAYTEST_LOAD_STATE__ === 'function') {
+      const rec = frameHistory.findClosestAtOrBefore(clampedTarget);
+      if (rec) {
+        window.__PLAYTEST_LOAD_STATE__(rec.stateData);
+        simFrameIndex = rec.frameIndex;
+        simTimeMs = rec.simTimeMs;
+        inputTimeline = inputTimeline.slice(0, rec.inputHistoryLen);
+        frameHistory.truncateAfter(rec.frameIndex);
+        restoreActiveInputsState(rec.activeInputs);
+        if (typeof window.__PLAYTEST_RENDER_FRAME__ === 'function') {
+          window.__PLAYTEST_RENDER_FRAME__();
+        }
+        // If rec was slightly before clampedTarget, step the delta frames deterministically
+        if (rec.frameIndex < clampedTarget) {
+          await stepSimulationFrames(clampedTarget - rec.frameIndex, undefined, 'headless');
+        }
+        return;
+      }
+    }
+
+    // Fallback path: deterministic WASM re-instantiation + fast-forward replay
+    const prefix = inputTimeline.filter((e) => e.frameIndex <= clampedTarget);
+    await replayTimelineToFrame(clampedTarget, prefix);
+  }
+
+  async function restoreSnapshotByNameOrId(nameOrId: string): Promise<void> {
+    const snap = snapshotStore.find(nameOrId);
+    if (!snap) {
+      throw new Error(`Snapshot "${nameOrId}" not found.`);
+    }
+    window.__PLAYTEST_PAUSED__ = true;
+    syncAudioState();
+
+    if (snap.summary.hasStateHook && typeof window.__PLAYTEST_LOAD_STATE__ === 'function') {
+      window.__PLAYTEST_LOAD_STATE__(JSON.parse(JSON.stringify(snap.stateData)));
+      simFrameIndex = snap.summary.frameIndex;
+      simTimeMs = snap.summary.simTimeMs;
+      inputTimeline = JSON.parse(JSON.stringify(snap.inputHistory)) as TimelineEntry[];
+      frameHistory.truncateAfter(simFrameIndex);
+      restoreActiveInputsState(snap.activeInputs);
+      if (typeof window.__PLAYTEST_RENDER_FRAME__ === 'function') {
+        window.__PLAYTEST_RENDER_FRAME__();
+      }
+      recordFrameHistoryIfSupported();
+      return;
+    }
+
+    await replayTimelineToFrame(snap.summary.frameIndex, snap.inputHistory);
+  }
 
   // 5. Console & Go Panic Ring Buffer Hook
   const origLog = console.log.bind(console);
@@ -1202,6 +1821,18 @@ function bootRunner(): void {
       return;
     }
 
+    const replyCommand = (
+      requestId: number | undefined,
+      payload: Omit<RunnerChildMessage, 'source' | 'runnerId' | 'type' | 'requestId'>
+    ) => {
+      if (!requestId) return;
+      postToParent({
+        type: 'COMMAND_RESULT',
+        requestId,
+        ...payload,
+      });
+    };
+
     switch (msg.type) {
       case 'TEARDOWN': {
         performTeardown();
@@ -1215,8 +1846,8 @@ function bootRunner(): void {
         syncAudioState();
         if (nextPaused && !wasPaused) {
           releaseHeldInputs();
-          if (lastCapturedRafMs >= 0) {
-            captureLiveVideoFrame(performance.now(), true);
+          if (lastCapturedRafMs >= 0 && dvrRecording) {
+            captureLiveVideoFrame(simTimeMs || performance.now(), true);
           }
           lastCapturedRafMs = -1;
           forceNextKeyFrame = true;
@@ -1225,16 +1856,12 @@ function bootRunner(): void {
         if (wasPaused && !nextPaused) {
           lastCapturedRafMs = -1;
           forceNextKeyFrame = true;
-          if (pausedCallbacks.length > 0) {
-            const pending = pausedCallbacks.splice(0, pausedCallbacks.length);
-            origRAF((ts) => {
-              for (const cb of pending) {
-                cb(ts);
-              }
-              captureLiveVideoFrame(ts, false);
-            });
+          lastLiveStepWallMs = 0;
+          if (pendingRafCallbacks.length > 0) {
+            scheduleLiveLoop();
           }
         }
+        postToParent({ type: 'TELEMETRY', telemetry: buildTelemetry(false) });
         return;
       }
 
@@ -1246,8 +1873,8 @@ function bootRunner(): void {
 
       case 'CAPTURE_NOW':
       case 'REQUEST_DVR_SYNC': {
-        if (!window.__PLAYTEST_PAUSED__) {
-          captureLiveVideoFrame(performance.now(), true);
+        if (!window.__PLAYTEST_PAUSED__ && dvrRecording) {
+          captureLiveVideoFrame(simTimeMs || performance.now(), true);
         }
         void sendDvrSyncToParent(msg.requestId || 0);
         return;
@@ -1256,37 +1883,16 @@ function bootRunner(): void {
       case 'DISPATCH_KEY': {
         const code = msg.code || 'Space';
         const key = msg.key || ' ';
-        const type = msg.keyEventType || 'keydown';
-        const keyCodeMap: Record<string, number> = {
-          ArrowUp: 38,
-          ArrowDown: 40,
-          ArrowLeft: 37,
-          ArrowRight: 39,
-          Space: 32,
-          KeyW: 87,
-          KeyA: 65,
-          KeyS: 83,
-          KeyD: 68,
-          KeyZ: 90,
-          KeyX: 88,
-          Enter: 13,
-        };
-        const keyCode = keyCodeMap[code] || key.toUpperCase().charCodeAt(0) || 0;
-        const ev = new KeyboardEvent(type, {
-          code,
-          key,
-          keyCode,
-          which: keyCode,
-          bubbles: true,
-          cancelable: true,
-        });
-        const canvas = window.__ACTIVE_GAME_CANVAS__ || document.querySelector('canvas');
-        if (canvas) {
-          canvas.focus();
-          canvas.dispatchEvent(ev);
-        } else {
-          window.dispatchEvent(ev);
-        }
+        const evType = msg.keyEventType || 'keydown';
+        dispatchInputAction(
+          {
+            kind: 'key',
+            action: evType === 'keyup' ? 'release' : 'hold',
+            code,
+            key,
+          },
+          true
+        );
         return;
       }
 
@@ -1299,6 +1905,229 @@ function bootRunner(): void {
         }
         postToParent({ type: 'FOCUS_CHANGE', focused: true });
         syncAudioState();
+        return;
+      }
+
+      case 'GET_TELEMETRY': {
+        replyCommand(msg.requestId, {
+          ok: true,
+          telemetry: buildTelemetry(true),
+        });
+        return;
+      }
+
+      case 'SET_PACING': {
+        if (msg.pacingMode === 'headless' || msg.pacingMode === 'copilot') {
+          pacingMode = msg.pacingMode;
+        }
+        if (typeof msg.pace === 'number' && Number.isFinite(msg.pace)) {
+          pace = Math.max(0.1, Math.min(4.0, msg.pace));
+        }
+        const tel = buildTelemetry(false);
+        postToParent({ type: 'TELEMETRY', telemetry: tel });
+        replyCommand(msg.requestId, { ok: true, telemetry: tel });
+        return;
+      }
+
+      case 'STEP_FRAMES': {
+        const reqId = msg.requestId;
+        void (async () => {
+          try {
+            await stepSimulationFrames(msg.frames ?? 1, msg.inputs, msg.pacingMode, msg.pace);
+            const tel = buildTelemetry(false);
+            postToParent({ type: 'TELEMETRY', telemetry: tel });
+            replyCommand(reqId, { ok: true, telemetry: tel });
+          } catch (err) {
+            replyCommand(reqId, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+        return;
+      }
+
+      case 'REWIND_FRAMES': {
+        const reqId = msg.requestId;
+        void (async () => {
+          try {
+            const target =
+              typeof msg.targetFrame === 'number' && Number.isFinite(msg.targetFrame)
+                ? msg.targetFrame
+                : simFrameIndex - Math.max(1, Math.floor(msg.frames ?? 1));
+            await rewindToFrame(target);
+            const tel = buildTelemetry(false);
+            postToParent({ type: 'TELEMETRY', telemetry: tel });
+            replyCommand(reqId, { ok: true, telemetry: tel });
+          } catch (err) {
+            replyCommand(reqId, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+        return;
+      }
+
+      case 'INJECT_INPUT': {
+        const reqId = msg.requestId;
+        void (async () => {
+          try {
+            const events = Array.isArray(msg.events) ? msg.events : [];
+            const stepCount =
+              typeof msg.stepFrames === 'number' && msg.stepFrames > 0
+                ? Math.floor(msg.stepFrames)
+                : 0;
+            if (stepCount > 0) {
+              await stepSimulationFrames(stepCount, events);
+            } else {
+              for (const ev of events) {
+                dispatchInputAction(ev, true);
+              }
+            }
+            const tel = buildTelemetry(false);
+            postToParent({ type: 'TELEMETRY', telemetry: tel });
+            replyCommand(reqId, { ok: true, telemetry: tel });
+          } catch (err) {
+            replyCommand(reqId, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+        return;
+      }
+
+      case 'SNAPSHOT_SAVE': {
+        const reqId = msg.requestId;
+        try {
+          const hasStateHook = typeof window.__PLAYTEST_SAVE_STATE__ === 'function';
+          const stateData = hasStateHook ? window.__PLAYTEST_SAVE_STATE__!() : null;
+          const vp = getViewportMeta();
+          const stored = snapshotStore.save({
+            name: msg.name || `snapshot-${simFrameIndex}`,
+            notes: msg.notes,
+            frameIndex: simFrameIndex,
+            simTimeMs,
+            viewport: { width: vp.width || 640, height: vp.height || 360 },
+            thumbnailDataUrl: captureCanvasDataUrl(240),
+            stateData,
+            hasStateHook,
+            inputHistory: inputTimeline,
+            activeInputs: getActiveInputsSnapshot(),
+          });
+          const tel = buildTelemetry(true);
+          postToParent({ type: 'TELEMETRY', telemetry: tel });
+          replyCommand(reqId, {
+            ok: true,
+            snapshot: stored.summary,
+            snapshots: tel.snapshots,
+            telemetry: tel,
+          });
+        } catch (err) {
+          replyCommand(reqId, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      case 'SNAPSHOT_LIST': {
+        const tel = buildTelemetry(true);
+        replyCommand(msg.requestId, {
+          ok: true,
+          snapshots: tel.snapshots,
+          telemetry: tel,
+        });
+        return;
+      }
+
+      case 'SNAPSHOT_RESTORE': {
+        const reqId = msg.requestId;
+        void (async () => {
+          try {
+            await restoreSnapshotByNameOrId(msg.nameOrId || msg.name || '');
+            const tel = buildTelemetry(true);
+            postToParent({ type: 'TELEMETRY', telemetry: tel });
+            replyCommand(reqId, { ok: true, telemetry: tel });
+          } catch (err) {
+            replyCommand(reqId, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+        return;
+      }
+
+      case 'SNAPSHOT_DELETE': {
+        const reqId = msg.requestId;
+        const deleted = snapshotStore.delete(msg.nameOrId || msg.name || '');
+        if (!deleted) {
+          replyCommand(reqId, {
+            ok: false,
+            error: `Snapshot "${msg.nameOrId || msg.name || ''}" not found.`,
+          });
+          return;
+        }
+        const tel = buildTelemetry(true);
+        postToParent({ type: 'TELEMETRY', telemetry: tel });
+        replyCommand(reqId, {
+          ok: true,
+          snapshots: tel.snapshots,
+          telemetry: tel,
+        });
+        return;
+      }
+
+      case 'DVR_START': {
+        dvrRecording = true;
+        dvrStartFrame = simFrameIndex;
+        dvrEndFrame = simFrameIndex;
+        dvrStartChunkIndex = countDvrChunks();
+        dvrEndChunkIndex = -1;
+        forceNextKeyFrame = true;
+        captureLiveVideoFrame(simTimeMs || performance.now(), true);
+        const tel = buildTelemetry(false);
+        postToParent({ type: 'TELEMETRY', telemetry: tel });
+        replyCommand(msg.requestId, { ok: true, dvr: tel.dvr, telemetry: tel });
+        return;
+      }
+
+      case 'DVR_STOP': {
+        const reqId = msg.requestId;
+        void (async () => {
+          if (dvrRecording) {
+            captureLiveVideoFrame(simTimeMs || performance.now(), true);
+            await flushLiveEncoder();
+          }
+          dvrRecording = false;
+          dvrEndFrame = simFrameIndex;
+          dvrEndChunkIndex = Math.max(0, countDvrChunks() - 1);
+          const tel = buildTelemetry(false);
+          postToParent({ type: 'TELEMETRY', telemetry: tel });
+          replyCommand(reqId, { ok: true, dvr: tel.dvr, telemetry: tel });
+        })();
+        return;
+      }
+
+      case 'CAPTURE_SCREENSHOT': {
+        const dataUrl = captureCanvasDataUrl(0);
+        const tel = buildTelemetry(false);
+        if (!dataUrl) {
+          replyCommand(msg.requestId, {
+            ok: false,
+            error: 'No active game canvas available to capture screenshot.',
+            telemetry: tel,
+          });
+          return;
+        }
+        replyCommand(msg.requestId, {
+          ok: true,
+          screenshotDataUrl: dataUrl,
+          telemetry: tel,
+        });
         return;
       }
     }
@@ -1327,24 +2156,85 @@ function bootRunner(): void {
       let playerX = 140;
       let playerY = 230;
       let velY = 0;
+      let lastClickX = -1;
+      let lastClickY = -1;
+      canvas.addEventListener('mousedown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const sx = rect.width > 0 ? canvas.width / rect.width : 1;
+        const sy = rect.height > 0 ? canvas.height / rect.height : 1;
+        lastClickX = Math.round((e.clientX - rect.left) * sx);
+        lastClickY = Math.round((e.clientY - rect.top) * sy);
+      });
+
+      const renderScene = () => {
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, 640, 360);
+        ctx.fillStyle = '#1E293B';
+        ctx.fillRect(0, 262, 640, 98);
+        if (lastClickX >= 0 && lastClickY >= 0) {
+          ctx.fillStyle = '#38BDF8';
+          ctx.beginPath();
+          ctx.arc(lastClickX, lastClickY, 8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#22C55E';
+        ctx.fillRect(Math.round(playerX - 16), Math.round(playerY - 32), 32, 32);
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = '12px monospace';
+        ctx.fillText(`F:${simFrameIndex} X:${Math.round(playerX)} Y:${Math.round(playerY)}`, 12, 22);
+      };
+
+      window.__PLAYTEST_SAVE_STATE__ = () => ({
+        playerX,
+        playerY,
+        velY,
+        lastClickX,
+        lastClickY,
+        keys: { ...keys },
+      });
+      window.__PLAYTEST_LOAD_STATE__ = (raw: unknown) => {
+        const s = raw as {
+          playerX?: number;
+          playerY?: number;
+          velY?: number;
+          lastClickX?: number;
+          lastClickY?: number;
+          keys?: Record<string, boolean>;
+        } | null;
+        if (!s || typeof s !== 'object') return;
+        playerX = typeof s.playerX === 'number' ? s.playerX : 140;
+        playerY = typeof s.playerY === 'number' ? s.playerY : 230;
+        velY = typeof s.velY === 'number' ? s.velY : 0;
+        lastClickX = typeof s.lastClickX === 'number' ? s.lastClickX : -1;
+        lastClickY = typeof s.lastClickY === 'number' ? s.lastClickY : -1;
+        for (const k of Object.keys(keys)) delete keys[k];
+        if (s.keys) {
+          Object.assign(keys, s.keys);
+        }
+      };
+      window.__PLAYTEST_RENDER_FRAME__ = renderScene;
+
+      renderScene();
+      recordFrameHistoryIfSupported();
       console.log('[Playtest Calibration Scene] Ready (640x360).');
-      postToParent({ type: 'READY' });
+      postToParent({ type: 'READY', telemetry: buildTelemetry(false) });
+
       const step = () => {
-        if (keys.ArrowLeft || keys.KeyA) playerX = Math.max(24, playerX - 3.5);
-        if (keys.ArrowRight || keys.KeyD) playerX = Math.min(616, playerX + 3.5);
-        if ((keys.Space || keys.ArrowUp || keys.KeyW) && playerY >= 230) velY = -9.5;
+        const gp = navigator.getGamepads?.()?.[0];
+        const gpLeft = Boolean(gp && ((gp.axes[0] ?? 0) < -0.3 || gp.buttons[14]?.pressed));
+        const gpRight = Boolean(gp && ((gp.axes[0] ?? 0) > 0.3 || gp.buttons[15]?.pressed));
+        const gpJump = Boolean(gp && gp.buttons[0]?.pressed);
+
+        if (keys.ArrowLeft || keys.KeyA || gpLeft) playerX = Math.max(24, playerX - 3.5);
+        if (keys.ArrowRight || keys.KeyD || gpRight) playerX = Math.min(616, playerX + 3.5);
+        if ((keys.Space || keys.ArrowUp || keys.KeyW || gpJump) && playerY >= 230) velY = -9.5;
         playerY += velY;
         if (playerY < 230) velY += 0.48;
         else {
           playerY = 230;
           velY = 0;
         }
-        ctx.fillStyle = '#0F172A';
-        ctx.fillRect(0, 0, 640, 360);
-        ctx.fillStyle = '#1E293B';
-        ctx.fillRect(0, 262, 640, 98);
-        ctx.fillStyle = '#22C55E';
-        ctx.fillRect(playerX - 16, playerY - 32, 32, 32);
+        renderScene();
         window.requestAnimationFrame(step);
       };
       window.requestAnimationFrame(step);
@@ -1362,22 +2252,15 @@ function bootRunner(): void {
     try {
       const go = new window.Go();
       const wasmFetchOpts = buildWasmFetchInit(cfg);
-      let result: WebAssembly.WebAssemblyInstantiatedSource;
-      if (typeof WebAssembly.instantiateStreaming === 'function') {
-        result = await WebAssembly.instantiateStreaming(
-          fetch(cfg.wasmBinaryUrl, wasmFetchOpts),
-          go.importObject
-        );
-      } else {
-        const res = await fetch(cfg.wasmBinaryUrl, wasmFetchOpts);
-        if (!res.ok) {
-          throw new Error(`Failed to fetch WASM binary (HTTP ${res.status})`);
-        }
-        const wasmBytes = await res.arrayBuffer();
-        result = await WebAssembly.instantiate(wasmBytes, go.importObject);
+      const res = await fetch(cfg.wasmBinaryUrl, wasmFetchOpts);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch WASM binary (HTTP ${res.status})`);
       }
-      postToParent({ type: 'READY' });
-      await go.run(result.instance);
+      const wasmBytes = await res.arrayBuffer();
+      cachedWasmModule = await WebAssembly.compile(wasmBytes);
+      const instance = await WebAssembly.instantiate(cachedWasmModule, go.importObject);
+      postToParent({ type: 'READY', telemetry: buildTelemetry(false) });
+      await go.run(instance);
     } catch (err) {
       const errMsg = err instanceof Error ? err.stack || err.message : String(err);
       postToParent({

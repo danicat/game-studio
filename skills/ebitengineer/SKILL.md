@@ -102,11 +102,22 @@ go test -race ./...
 GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/game
 ```
 
-Once both commands pass cleanly, call `open_playtest` to launch the WebAssembly Playtest Side Pane.
+Once both commands pass cleanly, call `open_playtest` to launch the WebAssembly Playtest Side Pane, or drive automated verification directly via the Playtest pilot tools.
 
 ---
 
-## 7. Engine reference modules
+## 7. Agent-Driven Playtest and Branching Snapshots
+
+Both human players in the Playtest Studio UI and AI pilots via MCP tools share full parity over simulation controls:
+
+- **Headless fast playtesting**: Call `playtest_session` (`action: "start"`, `mode: "headless"`, `workspace`, `pkg`) to boot the compiled WebAssembly game in an unthrottled headless browser. Drive deterministic keyboard, mouse/pointer, and gamepad inputs with `playtest_input` and `playtest_step` (`frames`, scripted `inputs`, and `action: "rewind"`).
+- **Human-copilot live playback**: When the user asks to watch live, call `open_playtest` to open the side panel, then run `playtest_session` (`mode: "copilot"`, `pacingMode: "copilot"`, `pace: 1.0` or `0.5`) so every agent move renders at a watchable pace while keeping the UI toolbar and Snapshots drawer synced in real time.
+- **Branching snapshots**: Use `playtest_snapshot` (`save`, `list`, `restore`, `delete`) to bookmark a gameplay moment, test Branch A, restore the exact snapshot, and test Branch B without replaying from boot. Games can optionally expose `window.__PLAYTEST_SAVE_STATE__` / `window.__PLAYTEST_LOAD_STATE__` for instant state restore; otherwise the runner replays the deterministic input timeline from boot.
+- **Captures and DVR MP4 export**: Call `playtest_capture` for on-demand PNG screenshots and `playtest_dvr` (`start`, `stop`, `export` in `realtime` 60 FPS or `inspection` 24 FPS slow-motion) to stage captures via canonical `playtest://captures/...` pointers.
+
+---
+
+## 8. Engine reference modules
 
 | Module | Reference File | Key Topics |
 | :--- | :--- | :--- |

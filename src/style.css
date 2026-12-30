@@ -3281,3 +3281,139 @@ body {
     border: 2px solid CanvasText;
   }
 }
+
+/* Playtest Simulation Parity Controls & Named Snapshots Drawer */
+.playtest-frame-readout {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background-color: var(--ui-surface-highest);
+  border: 1px solid var(--ui-outline-subtle);
+  color: var(--ui-fg-secondary);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.playtest-pace-select {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-outline);
+  background-color: var(--ui-surface-highest);
+  color: var(--ui-fg-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.playtest-pace-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.snapshots-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--ui-outline-subtle);
+  background-color: var(--ui-surface-container);
+  max-height: 240px;
+  overflow: hidden;
+}
+
+.snapshots-drawer.hidden {
+  display: none;
+}
+
+.snapshots-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-fg-primary);
+}
+
+.snapshots-create-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.snapshots-name-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-outline);
+  background-color: var(--ui-surface-highest);
+  color: var(--ui-fg-primary);
+  font-size: 12px;
+}
+
+.snapshots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  max-height: 150px;
+}
+
+.snapshots-empty {
+  font-size: 11.5px;
+  color: var(--ui-fg-secondary);
+  padding: 4px 0;
+}
+
+.snapshot-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ui-outline-subtle);
+  background-color: var(--ui-surface-highest);
+}
+
+.snapshot-thumb {
+  width: 48px;
+  height: 27px;
+  object-fit: cover;
+  border-radius: 4px;
+  background-color: var(--ui-artboard-bg);
+  flex-shrink: 0;
+}
+
+.snapshot-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.snapshot-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.snapshot-frame {
+  font-size: 10.5px;
+  color: var(--ui-fg-secondary);
+}
+
+.snapshot-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}

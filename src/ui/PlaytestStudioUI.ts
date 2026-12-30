@@ -110,6 +110,13 @@ import {
   type AnnotationTool,
 } from '../engine/BugAnnotator.ts';
 import { WasmRunner } from '../engine/WasmRunner.ts';
+import { PlaytestSessionBridgeClient } from '../engine/SessionBridgeClient.ts';
+import type {
+  PlaytestInputAction,
+  PlaytestPacingMode,
+  PlaytestSnapshotSummary,
+  PlaytestTelemetry,
+} from '../runner/types.ts';
 import { detectActiveViewportBounds } from '../engine/ViewportBounds.ts';
 import {
   encodeMp4Video,
@@ -418,6 +425,9 @@ export class PlaytestStudioUI {
   private pauseSyncPromise: Promise<void> | null = null;
   private keypadVisible = false;
   private logsDrawerVisible = false;
+  private snapshotsDrawerVisible = false;
+  private latestSnapshots: PlaytestSnapshotSummary[] = [];
+  private sessionBridgeClient: PlaytestSessionBridgeClient | null = null;
   private isBuilding = false;
   private isDockBusy = false;
   private lastBuildFailure: BuildWasmFailure | null = null;
@@ -451,6 +461,7 @@ export class PlaytestStudioUI {
   private focusPillEl!: HTMLElement;
   private keypadOverlayEl!: HTMLElement;
   private logsDrawerEl!: HTMLElement;
+  private snapshotsDrawerEl!: HTMLElement;
 
   constructor(containers: {
     appRootEl: HTMLElement;
@@ -585,6 +596,9 @@ export class PlaytestStudioUI {
       },
       onFocusChange: (focused) => {
         this.updateFocusPillUI(focused);
+      },
+      onTelemetry: (telemetry) => {
+        this.syncTelemetryUI(telemetry);
       },
       onLog: (_level, _line, allLogs) => {
         this.updateLogsUI(allLogs);
@@ -966,6 +980,9 @@ export class PlaytestStudioUI {
     }
     if (typeof state.runnerOrigin === 'string' && state.runnerOrigin.trim()) {
       this.runner.setTrustedRunnerOrigin(state.runnerOrigin);
+      if (typeof state.uploadToken === 'string' && state.uploadToken.trim()) {
+        this.startLiveSessionBridge(state.runnerOrigin.trim(), state.uploadToken.trim());
+      }
     }
     if (state.settings) {
       this.applyAppSettings(state.settings);
@@ -1097,6 +1114,8 @@ export class PlaytestStudioUI {
   }
 
   public teardown(): void {
+    this.sessionBridgeClient?.stop();
+    this.sessionBridgeClient = null;
     this.cancelPendingBind();
     this.bindControl?.destroy();
     this.authSetupDialog?.destroy();
@@ -1634,6 +1653,71 @@ export class PlaytestStudioUI {
 
           <button
             type="button"
+            id="btn-rewind-frame"
+            class="icon-btn"
+            disabled
+            data-kit-tooltip="Rewind 1 frame (Shift: 10 frames)"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Rewind frame"
+          >
+            ${ICONS.stepBack}
+          </button>
+
+          <button
+            type="button"
+            id="btn-step-frame"
+            class="icon-btn"
+            disabled
+            data-kit-tooltip="Step 1 frame (Shift: 10 frames)"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Step frame"
+          >
+            ${ICONS.stepFwd}
+          </button>
+
+          <span id="playtest-frame-readout" class="playtest-frame-readout mono" aria-live="off">F 0</span>
+
+          <select
+            id="playtest-pace-select"
+            class="playtest-pace-select"
+            disabled
+            aria-label="Playback pace"
+            data-kit-tooltip="Playback pace"
+            data-kit-tooltip-placement="bottom"
+          >
+            <option value="copilot:0.5">0.5x</option>
+            <option value="copilot:1" selected>1.0x</option>
+            <option value="copilot:2">2.0x</option>
+            <option value="headless:1">Fast</option>
+          </select>
+
+          <button
+            type="button"
+            id="btn-dvr-record-toggle"
+            class="icon-btn"
+            disabled
+            aria-pressed="true"
+            data-kit-tooltip="DVR Recording"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Toggle DVR Recording"
+          >
+            ${ICONS.record}
+          </button>
+
+          <button
+            type="button"
+            id="btn-screenshot-now"
+            class="icon-btn"
+            disabled
+            data-kit-tooltip="Capture Screenshot"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Capture Screenshot"
+          >
+            ${ICONS.camera}
+          </button>
+
+          <button
+            type="button"
             id="btn-mute-toggle"
             class="icon-btn"
             aria-pressed="false"
@@ -1648,6 +1732,19 @@ export class PlaytestStudioUI {
 
       <div class="zone2-row-right">
         <div class="palette-group" role="group" aria-label="Viewport tools">
+          <button
+            type="button"
+            id="btn-snapshots-toggle"
+            class="icon-btn icon-btn-badge"
+            aria-pressed="false"
+            data-kit-tooltip="Snapshots"
+            data-kit-tooltip-placement="bottom"
+            aria-label="Toggle Snapshots"
+          >
+            ${ICONS.gitBranch}
+            <span id="snapshots-count-badge" class="badge-count hidden"></span>
+          </button>
+
           <button
             type="button"
             id="btn-logs-toggle"
@@ -2093,6 +2190,27 @@ export class PlaytestStudioUI {
         <pre id="logs-drawer-content" class="logs-drawer-pre">No console output yet.</pre>
       </div>
 
+      <!-- 5b. Collapsible Named Snapshots Drawer for Branch Testing -->
+      <div id="snapshots-drawer" class="snapshots-drawer hidden" role="region" aria-label="Named snapshots">
+        <div class="snapshots-drawer-header">
+          <span>Snapshots</span>
+          <button type="button" id="btn-close-snapshots" class="icon-btn" aria-label="Close snapshots">${ICONS.close}</button>
+        </div>
+        <div class="snapshots-create-row">
+          <input
+            type="text"
+            id="snapshot-name-input"
+            class="snapshots-name-input"
+            placeholder="Snapshot name"
+            aria-label="Snapshot name"
+          />
+          <button type="button" id="btn-snapshot-save" class="btn btn-xs btn-primary" disabled>Save</button>
+        </div>
+        <div id="snapshot-list" class="snapshots-list">
+          <div class="snapshots-empty">No snapshots saved yet.</div>
+        </div>
+      </div>
+
       <!-- 6. Interactive Sprite & Animation Editor Stage -->
       <div id="viewport-sprite-editor" class="sprite-editor-stage hidden"></div>
     `;
@@ -2109,6 +2227,7 @@ export class PlaytestStudioUI {
     this.focusPillEl = this.viewportEl.querySelector('#focus-status-pill') as HTMLElement;
     this.keypadOverlayEl = this.viewportEl.querySelector('#virtual-keypad-overlay') as HTMLElement;
     this.logsDrawerEl = this.viewportEl.querySelector('#logs-drawer') as HTMLElement;
+    this.snapshotsDrawerEl = this.viewportEl.querySelector('#snapshots-drawer') as HTMLElement;
   }
 
   private renderAgentDock(): void {
@@ -2310,6 +2429,103 @@ export class PlaytestStudioUI {
     // Pause toggle button (Zone 2)
     this.annotationBarEl.querySelector('#btn-pause-toggle')?.addEventListener('click', () => {
       this.runner.togglePause();
+    });
+
+    // Frame rewind button (Zone 2)
+    this.annotationBarEl.querySelector('#btn-rewind-frame')?.addEventListener('click', (e) => {
+      const mouseEv = e as MouseEvent;
+      const frames = mouseEv.shiftKey ? 10 : 1;
+      void this.runner.rewindFrames({ frames }).then((res) => {
+        if (!res.ok && res.error) {
+          StudioNotifier.error('Rewind failed', res.error);
+        }
+      });
+    });
+
+    // Frame step button (Zone 2)
+    this.annotationBarEl.querySelector('#btn-step-frame')?.addEventListener('click', (e) => {
+      const mouseEv = e as MouseEvent;
+      const frames = mouseEv.shiftKey ? 10 : 1;
+      void this.runner.stepFrames({ frames }).then((res) => {
+        if (!res.ok && res.error) {
+          StudioNotifier.error('Step failed', res.error);
+        }
+      });
+    });
+
+    // Pacing selector (Zone 2)
+    this.annotationBarEl.querySelector('#playtest-pace-select')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value;
+      const [modeRaw, paceRaw] = val.split(':');
+      const pacingMode: PlaytestPacingMode = modeRaw === 'headless' ? 'headless' : 'copilot';
+      const pace = Number.parseFloat(paceRaw || '1') || 1;
+      void this.runner.setPacing({ pacingMode, pace });
+    });
+
+    // DVR record toggle (Zone 2)
+    this.annotationBarEl.querySelector('#btn-dvr-record-toggle')?.addEventListener('click', () => {
+      const btn = this.annotationBarEl.querySelector('#btn-dvr-record-toggle');
+      const isRec = btn?.getAttribute('aria-pressed') === 'true';
+      void (isRec ? this.runner.stopDvr() : this.runner.startDvr()).then((res) => {
+        if (!res.ok && res.error) {
+          StudioNotifier.error('DVR toggle failed', res.error);
+        }
+      });
+    });
+
+    // On-demand screenshot button (Zone 2)
+    this.annotationBarEl.querySelector('#btn-screenshot-now')?.addEventListener('click', () => {
+      void this.handleCaptureScreenshotNow();
+    });
+
+    // Snapshots drawer toggle (Zone 2)
+    this.annotationBarEl.querySelector('#btn-snapshots-toggle')?.addEventListener('click', () => {
+      this.snapshotsDrawerVisible = !this.snapshotsDrawerVisible;
+      this.snapshotsDrawerEl.classList.toggle('hidden', !this.snapshotsDrawerVisible);
+      this.annotationBarEl
+        .querySelector('#btn-snapshots-toggle')
+        ?.setAttribute('aria-pressed', String(this.snapshotsDrawerVisible));
+      if (this.snapshotsDrawerVisible && this.runner.isRunning()) {
+        void this.runner.listSnapshots();
+      }
+    });
+    this.viewportEl.querySelector('#btn-close-snapshots')?.addEventListener('click', () => {
+      this.snapshotsDrawerVisible = false;
+      this.snapshotsDrawerEl.classList.add('hidden');
+      this.annotationBarEl
+        .querySelector('#btn-snapshots-toggle')
+        ?.setAttribute('aria-pressed', 'false');
+    });
+    this.viewportEl.querySelector('#btn-snapshot-save')?.addEventListener('click', () => {
+      void this.handleSaveSnapshotFromUI();
+    });
+    this.viewportEl.querySelector('#snapshot-name-input')?.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Enter') {
+        e.preventDefault();
+        void this.handleSaveSnapshotFromUI();
+      }
+    });
+    this.viewportEl.querySelector('#snapshot-list')?.addEventListener('click', (e) => {
+      const target = (e.target as HTMLElement | null)?.closest('button[data-snap-action]') as HTMLButtonElement | null;
+      if (!target) return;
+      const action = target.dataset.snapAction;
+      const snapId = target.dataset.snapId || '';
+      if (!snapId) return;
+      if (action === 'restore') {
+        void this.runner.restoreSnapshot(snapId).then((res) => {
+          if (res.ok) {
+            StudioNotifier.success('Snapshot restored', 2000);
+          } else if (res.error) {
+            StudioNotifier.error('Restore snapshot failed', res.error);
+          }
+        });
+      } else if (action === 'delete') {
+        void this.runner.deleteSnapshot(snapId).then((res) => {
+          if (!res.ok && res.error) {
+            StudioNotifier.error('Delete snapshot failed', res.error);
+          }
+        });
+      }
     });
 
     // Home button (return to Ready Card)
@@ -2822,6 +3038,7 @@ export class PlaytestStudioUI {
       if (pauseBtn) {
         pauseBtn.disabled = false;
       }
+      this.setSimulationControlsEnabled(true);
       this.updateFocusPillUI(this.runner.isFocused());
       StudioNotifier.success('Playtest Demo running');
       this.runner.focus();
@@ -2908,6 +3125,7 @@ export class PlaytestStudioUI {
       if (pauseBtn) {
         pauseBtn.disabled = false;
       }
+      this.setSimulationControlsEnabled(true);
       this.updateFocusPillUI(this.runner.isFocused());
 
       StudioNotifier.success(`Game running (${result.pkg})`);
@@ -4092,6 +4310,445 @@ export class PlaytestStudioUI {
           ? ` · ${this.activeGitMeta.branch}`
           : '';
       boundName.textContent = `${repo}${pkgSuffix}${branchSuffix}`;
+    }
+  }
+
+  private setSimulationControlsEnabled(enabled: boolean): void {
+    const ids = [
+      '#btn-rewind-frame',
+      '#btn-step-frame',
+      '#playtest-pace-select',
+      '#btn-dvr-record-toggle',
+      '#btn-screenshot-now',
+    ];
+    for (const sel of ids) {
+      const el = this.annotationBarEl.querySelector(sel) as HTMLButtonElement | HTMLSelectElement | null;
+      if (el) {
+        el.disabled = !enabled;
+      }
+    }
+    const saveSnapBtn = this.viewportEl.querySelector('#btn-snapshot-save') as HTMLButtonElement | null;
+    if (saveSnapBtn) {
+      saveSnapBtn.disabled = !enabled;
+    }
+  }
+
+  private syncTelemetryUI(telemetry: PlaytestTelemetry): void {
+    this.setSimulationControlsEnabled(telemetry.running);
+
+    const frameEl = this.annotationBarEl.querySelector('#playtest-frame-readout') as HTMLElement | null;
+    if (frameEl) {
+      frameEl.textContent = `F ${telemetry.frameIndex}`;
+    }
+
+    const paceSelect = this.annotationBarEl.querySelector('#playtest-pace-select') as HTMLSelectElement | null;
+    if (paceSelect) {
+      const desiredVal =
+        telemetry.pacingMode === 'headless'
+          ? 'headless:1'
+          : `copilot:${telemetry.pace <= 0.65 ? '0.5' : telemetry.pace >= 1.5 ? '2' : '1'}`;
+      if (paceSelect.value !== desiredVal) {
+        paceSelect.value = desiredVal;
+      }
+    }
+
+    const dvrRecBtn = this.annotationBarEl.querySelector('#btn-dvr-record-toggle') as HTMLButtonElement | null;
+    if (dvrRecBtn && telemetry.dvr) {
+      dvrRecBtn.setAttribute('aria-pressed', String(Boolean(telemetry.dvr.recording)));
+    }
+
+    if (Array.isArray(telemetry.snapshots)) {
+      this.latestSnapshots = telemetry.snapshots;
+      this.renderSnapshotList(telemetry.snapshots);
+    }
+  }
+
+  private renderSnapshotList(snapshots: PlaytestSnapshotSummary[]): void {
+    const badge = this.annotationBarEl.querySelector('#snapshots-count-badge') as HTMLElement | null;
+    if (badge) {
+      if (snapshots.length > 0) {
+        badge.textContent = String(snapshots.length);
+        badge.classList.remove('hidden');
+      } else {
+        badge.textContent = '';
+        badge.classList.add('hidden');
+      }
+    }
+
+    const listEl = this.viewportEl.querySelector('#snapshot-list') as HTMLElement | null;
+    if (!listEl) return;
+    if (snapshots.length === 0) {
+      listEl.innerHTML = '<div class="snapshots-empty">No snapshots saved yet.</div>';
+      return;
+    }
+
+    listEl.innerHTML = snapshots
+      .map((snap) => {
+        const thumbHtml = snap.thumbnailDataUrl
+          ? `<img class="snapshot-thumb" src="${this.escapeAttr(snap.thumbnailDataUrl)}" alt="${this.escapeAttr(snap.name)}" />`
+          : `<div class="snapshot-thumb"></div>`;
+        return `
+          <div class="snapshot-row" data-snap-id="${this.escapeAttr(snap.id)}">
+            ${thumbHtml}
+            <div class="snapshot-meta">
+              <span class="snapshot-name">${this.escapeHtml(snap.name)}</span>
+              <span class="snapshot-frame mono">Frame ${snap.frameIndex}</span>
+            </div>
+            <div class="snapshot-actions">
+              <button type="button" class="btn btn-xs btn-tonal" data-snap-action="restore" data-snap-id="${this.escapeAttr(snap.id)}">Restore</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-snap-action="delete" data-snap-id="${this.escapeAttr(snap.id)}" aria-label="Delete ${this.escapeAttr(snap.name)}">${ICONS.clear}</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  private async handleSaveSnapshotFromUI(): Promise<void> {
+    if (!this.runner.isRunning()) return;
+    const inputEl = this.viewportEl.querySelector('#snapshot-name-input') as HTMLInputElement | null;
+    const rawName = (inputEl?.value || '').trim();
+    const frameIdx = this.runner.getTelemetryCache()?.frameIndex ?? 0;
+    const name = rawName || `snapshot-${frameIdx}`;
+    const res = await this.runner.saveSnapshot(name);
+    if (!res.ok) {
+      StudioNotifier.error('Save snapshot failed', res.error || 'Unknown error');
+      return;
+    }
+    if (inputEl) {
+      inputEl.value = '';
+    }
+    if (res.snapshots) {
+      this.latestSnapshots = res.snapshots;
+      this.renderSnapshotList(res.snapshots);
+    }
+    StudioNotifier.success(`Saved snapshot "${name}"`, 2000);
+  }
+
+  private async handleCaptureScreenshotNow(): Promise<void> {
+    if (!this.runner.isRunning()) return;
+    const res = await this.runner.captureScreenshotDataUrl();
+    if (!res.ok || !res.screenshotDataUrl) {
+      StudioNotifier.error('Screenshot failed', res.error || 'No frame available');
+      return;
+    }
+    try {
+      const frameIdx = res.telemetry?.frameIndex ?? this.runner.getTelemetryCache()?.frameIndex ?? 0;
+      const saved = await saveCapture({
+        filename: `playtest_frame_${frameIdx}.png`,
+        imageDataUrl: res.screenshotDataUrl,
+        mimeType: 'image/png',
+      });
+      StudioNotifier.success(`Saved ${saved.filename}`, 2200);
+    } catch (err: any) {
+      StudioNotifier.error('Screenshot save failed', err?.message || String(err));
+    }
+  }
+
+  public startLiveSessionBridge(origin: string, token: string): void {
+    const cleanOrigin = origin.trim();
+    const cleanToken = token.trim();
+    if (!cleanOrigin || !cleanToken) return;
+    if (
+      this.sessionBridgeClient &&
+      this.sessionBridgeClient.getOrigin() === cleanOrigin &&
+      this.sessionBridgeClient.getToken() === cleanToken
+    ) {
+      return;
+    }
+    this.sessionBridgeClient?.stop();
+    this.sessionBridgeClient = new PlaytestSessionBridgeClient({
+      origin: cleanOrigin,
+      token: cleanToken,
+      clientKind: 'ui',
+      mode: 'copilot',
+      workspace: this.getEffectivePlaytestWorkspace(),
+      pkg: this.activePkg,
+      onCommand: (action, params) => this.handleBridgeCommand(action, params),
+    });
+    void this.sessionBridgeClient.start().catch((err) => {
+      console.warn('[PlaytestStudioUI] Failed to start live session bridge:', err);
+    });
+  }
+
+  public async startHeadlessHost(opts: {
+    origin: string;
+    token: string;
+    clientId: string;
+    buildId?: string;
+    demo?: boolean;
+    pacingMode?: PlaytestPacingMode;
+    pace?: number;
+    initialPaused?: boolean;
+    workspace?: string;
+    pkg?: string;
+  }): Promise<void> {
+    const cleanOrigin = opts.origin.trim();
+    const cleanToken = opts.token.trim();
+    setCaptureUploadConfig(`${cleanOrigin}/playtest/captures`, cleanToken);
+    this.runner.setTrustedRunnerOrigin(cleanOrigin);
+    this.showActiveGameStage();
+
+    const runnerUrl = opts.demo
+      ? `${cleanOrigin}/playtest/runner?demo=1&token=${encodeURIComponent(cleanToken)}`
+      : `${cleanOrigin}/playtest/runner?buildId=${encodeURIComponent(opts.buildId || '')}&token=${encodeURIComponent(cleanToken)}`;
+
+    this.isDemoRunning = Boolean(opts.demo);
+    await this.runner.launchBuild(opts.demo ? 'demo' : opts.buildId || 'headless', runnerUrl, {
+      initialPaused: opts.initialPaused ?? true,
+      pacingMode: opts.pacingMode ?? 'headless',
+      pace: opts.pace ?? 1.0,
+    });
+    this.setSimulationControlsEnabled(true);
+    this.syncContextualStripUI();
+
+    this.sessionBridgeClient?.stop();
+    this.sessionBridgeClient = new PlaytestSessionBridgeClient({
+      origin: cleanOrigin,
+      token: cleanToken,
+      clientId: opts.clientId,
+      clientKind: 'headless',
+      mode: opts.pacingMode ?? 'headless',
+      workspace: opts.workspace || '',
+      pkg: opts.pkg || '',
+      buildId: opts.buildId || '',
+      demo: Boolean(opts.demo),
+      onCommand: (action, params) => this.handleBridgeCommand(action, params),
+    });
+    await this.sessionBridgeClient.start();
+  }
+
+  private async handleBridgeCommand(
+    action: string,
+    params: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    switch (action) {
+      case 'launch_session': {
+        const demo = Boolean(params.demo);
+        const buildId = typeof params.buildId === 'string' ? params.buildId : '';
+        const pacingMode: PlaytestPacingMode =
+          params.pacingMode === 'headless' ? 'headless' : 'copilot';
+        const pace =
+          typeof params.pace === 'number' && Number.isFinite(params.pace) ? params.pace : 1.0;
+        const initialPaused = Boolean(params.initialPaused);
+
+        let runnerUrl = typeof params.runnerUrl === 'string' ? params.runnerUrl : '';
+        if (demo && !runnerUrl) {
+          const demoInfo = await buildDemoRunnerUrl(MAX_DVR_CAPTURE_SEC, this.runner.isMuted());
+          this.runner.setTrustedRunnerOrigin(demoInfo.runnerOrigin);
+          runnerUrl = demoInfo.runnerUrl;
+        }
+        if (!runnerUrl) {
+          throw new Error('launch_session requires either demo=true or runnerUrl.');
+        }
+
+        this.isDemoRunning = demo;
+        this.showActiveGameStage();
+        this.h264Scrubber.cancel();
+        this.annotator.resetHistory();
+        await this.runner.launchBuild(demo ? 'demo' : buildId || 'build', runnerUrl, {
+          initialPaused,
+          pacingMode,
+          pace,
+        });
+        const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
+        if (pauseBtn) {
+          pauseBtn.disabled = false;
+        }
+        this.setSimulationControlsEnabled(true);
+        this.syncContextualStripUI();
+        const telRes = await this.runner.getTelemetry();
+        return { telemetry: telRes.telemetry ?? this.runner.getTelemetryCache() };
+      }
+
+      case 'get_telemetry': {
+        const res = await this.runner.getTelemetry();
+        if (!res.ok) throw new Error(res.error || 'Failed to get telemetry.');
+        return { telemetry: res.telemetry };
+      }
+
+      case 'set_paused': {
+        const paused = Boolean(params.paused);
+        this.runner.setPaused(paused);
+        const res = await this.runner.getTelemetry();
+        return { telemetry: res.telemetry ?? this.runner.getTelemetryCache() };
+      }
+
+      case 'set_pacing': {
+        const pacingMode =
+          params.pacingMode === 'headless' || params.pacingMode === 'copilot'
+            ? (params.pacingMode as PlaytestPacingMode)
+            : undefined;
+        const pace =
+          typeof params.pace === 'number' && Number.isFinite(params.pace) ? params.pace : undefined;
+        const res = await this.runner.setPacing({ pacingMode, pace });
+        if (!res.ok) throw new Error(res.error || 'Failed to update pacing.');
+        return { telemetry: res.telemetry };
+      }
+
+      case 'inject_input': {
+        const events = Array.isArray(params.events) ? (params.events as PlaytestInputAction[]) : [];
+        const stepFrames =
+          typeof params.stepFrames === 'number' && params.stepFrames > 0 ? params.stepFrames : 0;
+        const res = await this.runner.injectInput(events, stepFrames);
+        if (!res.ok) throw new Error(res.error || 'Failed to inject inputs.');
+        return { telemetry: res.telemetry };
+      }
+
+      case 'step_frames': {
+        const frames = typeof params.frames === 'number' ? params.frames : 1;
+        const inputs = Array.isArray(params.inputs)
+          ? (params.inputs as PlaytestInputAction[])
+          : undefined;
+        const pacingMode =
+          params.pacingMode === 'headless' || params.pacingMode === 'copilot'
+            ? (params.pacingMode as PlaytestPacingMode)
+            : undefined;
+        const pace =
+          typeof params.pace === 'number' && Number.isFinite(params.pace) ? params.pace : undefined;
+        const res = await this.runner.stepFrames({ frames, inputs, pacingMode, pace });
+        if (!res.ok) throw new Error(res.error || 'Failed to step frames.');
+        return { telemetry: res.telemetry };
+      }
+
+      case 'rewind_frames': {
+        const targetFrame =
+          typeof params.targetFrame === 'number' ? params.targetFrame : undefined;
+        const frames = typeof params.frames === 'number' ? params.frames : undefined;
+        const res = await this.runner.rewindFrames({ targetFrame, frames });
+        if (!res.ok) throw new Error(res.error || 'Failed to rewind frames.');
+        return { telemetry: res.telemetry };
+      }
+
+      case 'snapshot_save': {
+        const name = typeof params.name === 'string' ? params.name : '';
+        const notes = typeof params.notes === 'string' ? params.notes : undefined;
+        const res = await this.runner.saveSnapshot(name, notes);
+        if (!res.ok) throw new Error(res.error || 'Failed to save snapshot.');
+        return {
+          snapshot: res.snapshot,
+          snapshots: res.snapshots,
+          telemetry: res.telemetry,
+        };
+      }
+
+      case 'snapshot_list': {
+        const res = await this.runner.listSnapshots();
+        if (!res.ok) throw new Error(res.error || 'Failed to list snapshots.');
+        return {
+          snapshots: res.snapshots,
+          telemetry: res.telemetry,
+        };
+      }
+
+      case 'snapshot_restore': {
+        const nameOrId = typeof params.nameOrId === 'string' ? params.nameOrId : '';
+        const res = await this.runner.restoreSnapshot(nameOrId);
+        if (!res.ok) throw new Error(res.error || 'Failed to restore snapshot.');
+        return { telemetry: res.telemetry };
+      }
+
+      case 'snapshot_delete': {
+        const nameOrId = typeof params.nameOrId === 'string' ? params.nameOrId : '';
+        const res = await this.runner.deleteSnapshot(nameOrId);
+        if (!res.ok) throw new Error(res.error || 'Failed to delete snapshot.');
+        return {
+          snapshots: res.snapshots,
+          telemetry: res.telemetry,
+        };
+      }
+
+      case 'capture_screenshot': {
+        const res = await this.runner.captureScreenshotDataUrl();
+        if (!res.ok || !res.screenshotDataUrl) {
+          throw new Error(res.error || 'Failed to capture screenshot.');
+        }
+        return {
+          screenshotDataUrl: res.screenshotDataUrl,
+          telemetry: res.telemetry,
+        };
+      }
+
+      case 'dvr_start': {
+        const res = await this.runner.startDvr();
+        if (!res.ok) throw new Error(res.error || 'Failed to start DVR recording.');
+        return { dvr: res.dvr, telemetry: res.telemetry };
+      }
+
+      case 'dvr_stop': {
+        const res = await this.runner.stopDvr();
+        if (!res.ok) throw new Error(res.error || 'Failed to stop DVR recording.');
+        return { dvr: res.dvr, telemetry: res.telemetry };
+      }
+
+      case 'dvr_export': {
+        const exportMode: DvrExportMode =
+          params.exportMode === 'inspection' ? 'inspection' : 'realtime';
+        const filename =
+          typeof params.filename === 'string' && params.filename.trim()
+            ? params.filename.trim()
+            : `playtest_dvr_${exportMode}.mp4`;
+
+        await this.runner.syncDvrFromChild();
+        const telRes = await this.runner.getTelemetry();
+        const videoTrack = this.runner.getDvrVideoTrack();
+        if (!videoTrack || videoTrack.chunks.length === 0) {
+          const encErr = this.runner.getDvrEncoderError();
+          throw new Error(
+            encErr || 'No DVR video frames recorded yet. Step or run the game before exporting.'
+          );
+        }
+
+        const total = videoTrack.chunks.length;
+        const dvrStatus = telRes.telemetry?.dvr;
+        const defaultStart =
+          typeof dvrStatus?.startChunkIndex === 'number' && dvrStatus.startChunkIndex >= 0
+            ? Math.min(dvrStatus.startChunkIndex, total - 1)
+            : 0;
+        const defaultEnd =
+          typeof dvrStatus?.endChunkIndex === 'number' && dvrStatus.endChunkIndex >= defaultStart
+            ? Math.min(dvrStatus.endChunkIndex, total - 1)
+            : total - 1;
+
+        const startIndex =
+          typeof params.startFrame === 'number'
+            ? Math.max(0, Math.min(total - 1, Math.floor(params.startFrame)))
+            : defaultStart;
+        const endIndex =
+          typeof params.endFrame === 'number'
+            ? Math.max(startIndex, Math.min(total - 1, Math.floor(params.endFrame)))
+            : defaultEnd;
+
+        const mp4 = await exportDvrVideoTrackToMp4({
+          videoTrack,
+          startIndex,
+          endIndex,
+          maxDurationSec: MAX_DVR_CAPTURE_SEC,
+          exportMode,
+          audio: this.runner.getDvrAudio(),
+          holdDurationMs: 0,
+        });
+
+        const saved = await saveCapture({
+          filename,
+          captureBytes: mp4.bytes,
+          mimeType: 'video/mp4',
+        });
+
+        return {
+          capture: saved,
+          exportMode,
+          durationSec: mp4.durationSec,
+          realtimeDurationSec: mp4.realtimeDurationSec,
+          frameCount: mp4.frameCount,
+          width: mp4.width,
+          height: mp4.height,
+          telemetry: telRes.telemetry ?? this.runner.getTelemetryCache(),
+        };
+      }
+
+      default:
+        throw new Error(`Unsupported playtest bridge action: ${action}`);
     }
   }
 
