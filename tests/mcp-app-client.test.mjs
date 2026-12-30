@@ -455,6 +455,37 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
   assert.ok(mp4Msg.includes('Context:\n[00:01.000] [LOG] Level 1 started'));
   assert.doesNotMatch(mp4Msg, /^###|\*\*|```|`/m, 'Plain-text capture message must not contain raw Markdown syntax');
 
+  const inspectMsg = formatCaptureMessage(
+    {
+      captureId: '0123456789abcdef0123456789abcdef',
+      filename: 'playtest-inspect-999.mp4',
+      mimeType: 'video/mp4',
+      resourceUri: 'playtest://captures/0123456789abcdef0123456789abcdef/playtest-inspect-999.mp4',
+      filePath: '/tmp/playtest-inspect-999.mp4',
+      bytesWritten: 2048,
+    },
+    {
+      workspace: '/tmp/mygame',
+      pkg: './cmd/game',
+      resolution: '960x672',
+      nativeResolution: '320x224',
+      scaleFactor: 3,
+      clipDurationSec: 25,
+      realtimeDurationSec: 10,
+      exportMode: 'inspection',
+      frameOffset: '600f @ 24fps (25s 2.5x slow-mo 60Hz inspection -> live (0.0s))',
+      inputTimeline: ['0.00s (f0): ArrowRight held', '0.42s (f25): Space down'],
+    }
+  );
+  assert.ok(inspectMsg.includes('Native: 320x224 (3x nearest-neighbor -> 960x672)'));
+  assert.ok(
+    inspectMsg.includes(
+      'Clip: 25.00s @ 24fps (2.5x slow-motion inspection of 10.00s @ 60Hz, zero dropped frames)'
+    )
+  );
+  assert.ok(inspectMsg.includes('Input Timeline:\n0.00s (f0): ArrowRight held\n0.42s (f25): Space down'));
+  assert.doesNotMatch(inspectMsg, /^###|\*\*|```|`/m);
+
   const frameMsg = formatCaptureMessage(
     {
       captureId: 'abcdef0123456789abcdef0123456789',

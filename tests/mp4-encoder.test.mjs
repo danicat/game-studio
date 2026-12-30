@@ -20,10 +20,16 @@ import {
   toEvenDimension,
   sliceAudioForWindow,
   sliceDvrVideoTrackForWindow,
+  retimeChunksForInspection,
+  sliceInputTimelineForWindow,
+  exportDvrVideoTrackToMp4,
   muxEncodedSamplesToMp4,
   getH264CodecCandidates,
   computeVideoBitrate,
+  computeIntegerScaleFactor,
   computeVideoExportLayout,
+  INSPECTION_EXPORT_FPS,
+  INSPECTION_MAX_FRAMES,
 } from '../src/engine/Mp4Encoder.ts';
 
 test('toEvenDimension rounds dimensions up to even yuv420p sizes', () => {
@@ -190,8 +196,19 @@ test('computeVideoBitrate scales with resolution and framerate and clamps to [1.
   assert.equal(computeVideoBitrate(3840, 2160, 60), 16_000_000);
 });
 
-test('computeVideoExportLayout preserves native resolution, crops letterbox, and rounds odd dims (zero scratch area)', () => {
-  // 1. Preserves 1280x720 native resolution with no 640px cap
+test('computeIntegerScaleFactor picks clean integer nearest-neighbor scale for retro viewports without overscaling HD', () => {
+  assert.equal(computeIntegerScaleFactor(320, 224), 3); // 320x224 -> 960x672
+  assert.equal(computeIntegerScaleFactor(320, 240), 3); // 320x240 -> 960x720
+  assert.equal(computeIntegerScaleFactor(256, 224), 3); // 256x224 -> 768x672
+  assert.equal(computeIntegerScaleFactor(480, 270), 2); // 480x270 -> 960x540
+  assert.equal(computeIntegerScaleFactor(160, 144), 4); // 160x144 -> 640x576 (capped at 4x)
+  assert.equal(computeIntegerScaleFactor(640, 360), 1);
+  assert.equal(computeIntegerScaleFactor(1280, 720), 1);
+  assert.equal(computeIntegerScaleFactor(1920, 1080), 1);
+});
+
+test('computeVideoExportLayout crops letterbox, applies clean integer scaling to retro games, and preserves HD resolution', () => {
+  // 1. Preserves 1280x720 native resolution at 1x
   const hd = computeVideoExportLayout({
     srcWidth: 1280,
     srcHeight: 720,
@@ -199,11 +216,14 @@ test('computeVideoExportLayout preserves native resolution, crops letterbox, and
   });
   assert.deepEqual(hd, {
     crop: { x: 0, y: 0, width: 1280, height: 720 },
+    nativeWidth: 1280,
+    nativeHeight: 720,
+    scaleFactor: 1,
     targetWidth: 1280,
     targetHeight: 720,
   });
 
-  // 2. Preserves 1920x1080 and crops out letterbox bars cleanly
+  // 2. Preserves 1920x1080 and crops out letterbox bars cleanly at 1x
   const fhdLetterboxed = computeVideoExportLayout({
     srcWidth: 1920,
     srcHeight: 1200,
@@ -211,11 +231,29 @@ test('computeVideoExportLayout preserves native resolution, crops letterbox, and
   });
   assert.deepEqual(fhdLetterboxed, {
     crop: { x: 0, y: 60, width: 1920, height: 1080 },
+    nativeWidth: 1920,
+    nativeHeight: 1080,
+    scaleFactor: 1,
     targetWidth: 1920,
     targetHeight: 1080,
   });
 
-  // 3. Rounds odd dimensions cleanly up to even without stretching crop
+  // 3. Crops retro 320x224 viewport out of a padded 1610x1894 side-pane canvas and scales 3x -> 960x672
+  const retro = computeVideoExportLayout({
+    srcWidth: 1610,
+    srcHeight: 1894,
+    gameBounds: { x: 645, y: 835, width: 320, height: 224 },
+  });
+  assert.deepEqual(retro, {
+    crop: { x: 645, y: 835, width: 320, height: 224 },
+    nativeWidth: 320,
+    nativeHeight: 224,
+    scaleFactor: 3,
+    targetWidth: 960,
+    targetHeight: 672,
+  });
+
+  // 4. Rounds odd dimensions cleanly up to even without stretching crop
   const odd = computeVideoExportLayout({
     srcWidth: 853,
     srcHeight: 481,
@@ -223,6 +261,9 @@ test('computeVideoExportLayout preserves native resolution, crops letterbox, and
   });
   assert.deepEqual(odd, {
     crop: { x: 0, y: 0, width: 853, height: 481 },
+    nativeWidth: 853,
+    nativeHeight: 481,
+    scaleFactor: 1,
     targetWidth: 854,
     targetHeight: 482,
   });
@@ -297,4 +338,111 @@ test('sliceDvrVideoTrackForWindow trims 60 FPS H.264 GOPs to leading keyframe, r
   assert.ok(s10.durationSec >= 9.9 && s10.durationSec <= 10.6, `Expected ~10s clip, got ${s10.durationSec}s`);
   assert.ok(s60.durationSec >= 59.9 && s60.durationSec <= 60.6, `Expected ~60s clip, got ${s60.durationSec}s`);
   assert.ok(s120.durationSec >= 119.5 && s120.durationSec <= 120.5, `Expected ~120s clip, got ${s120.durationSec}s`);
+});
+
+test('exportDvrVideoTrackToMp4 exports real-time 60 FPS and 2.5x slow-motion 24 FPS inspection clips with zero dropped frames', async () => {
+  const avcDescription = new Uint8Array([
+    1, 0x42, 0xe0, 0x2a, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xe0, 0x2a, 0x01, 0x00, 0x02, 0x68, 0xce,
+  ]);
+  const cfg = {
+    codec: 'avc1.42e02a',
+    codedWidth: 960,
+    codedHeight: 672,
+    description: avcDescription,
+  };
+
+  // Build 15 seconds (900 frames @ 60 FPS) across 30 GOPs (keyframe every 30 frames / 0.5s)
+  const frameUs = 16_667;
+  const chunks = [];
+  for (let i = 0; i < 900; i++) {
+    const isKey = i % 30 === 0;
+    chunks.push({
+      data: new Uint8Array([0x00, 0x00, 0x00, 0x04, isKey ? 0x65 : 0x41, i & 0xff, (i >> 8) & 0xff, 0x22]),
+      type: isKey ? 'key' : 'delta',
+      timestampUs: i * frameUs,
+      durationUs: frameUs,
+      decoderConfig: isKey ? cfg : undefined,
+    });
+  }
+
+  const videoTrack = {
+    width: 960,
+    height: 672,
+    nativeWidth: 320,
+    nativeHeight: 224,
+    scaleFactor: 3,
+    codec: 'avc1.42e02a',
+    framerate: 60,
+    chunks,
+  };
+
+  // 1. Real-time 60 FPS export
+  const realtime = await exportDvrVideoTrackToMp4({
+    videoTrack,
+    endIndex: 899,
+    maxDurationSec: 5,
+    exportMode: 'realtime',
+  });
+  assert.equal(realtime.exportMode, 'realtime');
+  assert.equal(realtime.width, 960);
+  assert.equal(realtime.height, 672);
+  assert.equal(realtime.nativeWidth, 320);
+  assert.equal(realtime.nativeHeight, 224);
+  assert.equal(realtime.scaleFactor, 3);
+  assert.equal(realtime.fps, 60);
+  assert.ok(realtime.durationSec >= 4.9 && realtime.durationSec <= 5.6);
+  const rtLatin1 = Buffer.from(realtime.bytes).toString('latin1');
+  assert.ok(rtLatin1.includes('ftyp') && rtLatin1.includes('moov') && rtLatin1.includes('avc1'));
+
+  // 2. 60 Hz Frame-by-Frame Inspection export (caps to <= 600 raw frames, re-times to 24 FPS = 2.5x slow-mo)
+  const inspection = await exportDvrVideoTrackToMp4({
+    videoTrack,
+    endIndex: 899,
+    maxDurationSec: 30, // even if caller passes 30s, inspection caps at 10s / 600 raw frames
+    exportMode: 'inspection',
+  });
+  assert.equal(inspection.exportMode, 'inspection');
+  assert.equal(inspection.fps, INSPECTION_EXPORT_FPS);
+  assert.equal(inspection.sourceFps, 60);
+  assert.equal(inspection.hasAudio, false);
+  assert.ok(
+    inspection.frameCount > 570 && inspection.frameCount <= INSPECTION_MAX_FRAMES,
+    `Expected 571..600 GOP-aligned raw frames, got ${inspection.frameCount}`
+  );
+  assert.ok(
+    Math.abs(inspection.durationSec - inspection.frameCount / 24) < 0.05,
+    `Expected 24 FPS playback duration ~${(inspection.frameCount / 24).toFixed(2)}s, got ${inspection.durationSec}s`
+  );
+  assert.ok(
+    inspection.realtimeDurationSec >= 9.5 && inspection.realtimeDurationSec <= 10.1,
+    `Expected ~10s real-time span, got ${inspection.realtimeDurationSec}s`
+  );
+  const inspLatin1 = Buffer.from(inspection.bytes).toString('latin1');
+  assert.ok(inspLatin1.includes('ftyp') && inspLatin1.includes('moov') && inspLatin1.includes('avc1'));
+
+  // 3. Direct retimeChunksForInspection preserves every single frame in exact monotonic 24 FPS order
+  const retimed = retimeChunksForInspection(chunks.slice(0, 60), 24);
+  assert.equal(retimed.chunks.length, 60);
+  assert.equal(retimed.fps, 24);
+  assert.equal(retimed.durationSec, 2.5);
+  assert.equal(retimed.chunks[0].timestampUs, 0);
+  assert.equal(retimed.chunks[24].timestampUs, 1_000_000);
+});
+
+test('sliceInputTimelineForWindow formats held controls and in-window transitions with 60 Hz frame indices', () => {
+  const events = [
+    { timestampMs: 500, type: 'down', control: 'ArrowRight' },
+    { timestampMs: 800, type: 'down', control: 'KeyZ' },
+    { timestampMs: 900, type: 'up', control: 'KeyZ' },
+    { timestampMs: 1250, type: 'down', control: 'Space' },
+    { timestampMs: 1500, type: 'up', control: 'Space' },
+    { timestampMs: 2500, type: 'up', control: 'ArrowRight' }, // outside 1.0s window [1000..2000]
+  ];
+
+  const lines = sliceInputTimelineForWindow(events, 1000, 1.0, 60);
+  assert.deepEqual(lines, [
+    '0.00s (f0): ArrowRight held',
+    '0.25s (f15): Space down',
+    '0.50s (f30): Space up',
+  ]);
 });

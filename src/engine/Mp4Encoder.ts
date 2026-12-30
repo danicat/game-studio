@@ -57,20 +57,43 @@ export interface EncodeMp4Options {
   onProgress?: (encodedFrames: number, totalFrames: number) => void;
 }
 
+export const INSPECTION_EXPORT_FPS = 24;
+export const INSPECTION_MAX_FRAMES = 600;
+export const INSPECTION_MAX_REALTIME_SEC = 10;
+
+export type DvrExportMode = 'realtime' | 'inspection';
+
+export interface DvrInputEvent {
+  timestampMs: number;
+  type: 'down' | 'up';
+  control: string;
+}
+
 export interface EncodeMp4Result {
   bytes: Uint8Array;
   width: number;
   height: number;
+  nativeWidth: number;
+  nativeHeight: number;
+  scaleFactor: number;
   frameCount: number;
   durationSec: number;
+  realtimeDurationSec: number;
   fps: number;
+  sourceFps: number;
+  exportMode: DvrExportMode;
   hasAudio: boolean;
   codec: string;
+  windowStartMs: number;
+  windowEndMs: number;
 }
 
 export interface DvrVideoTrack {
   width: number;
   height: number;
+  nativeWidth?: number;
+  nativeHeight?: number;
+  scaleFactor?: number;
   codec: string;
   framerate: number;
   chunks: RawMuxVideoChunk[];
@@ -79,6 +102,7 @@ export interface DvrVideoTrack {
 export interface SlicedDvrVideoTrack {
   chunks: RawMuxVideoChunk[];
   startTimestampMs: number;
+  endTimestampMs: number;
   durationSec: number;
   effectiveFps: number;
 }
@@ -87,6 +111,7 @@ export interface ExportDvrTrackOptions {
   videoTrack: DvrVideoTrack;
   endIndex: number;
   maxDurationSec: number;
+  exportMode?: DvrExportMode;
   audio?: CapturedAudioTrack | null;
   audioBitrate?: number;
   holdDurationMs?: number;
@@ -130,14 +155,40 @@ export function computeVideoBitrate(width: number, height: number, framerate: nu
 }
 
 /**
- * Computes the MP4 crop rectangle and even target dimensions at native resolution
- * tightly around the active game viewport (zero scratch area).
+ * Computes a clean integer nearest-neighbor scale factor for pixel-art / retro viewports
+ * so H.264 yuv420p chroma subsampling preserves crisp 1px edges without overscaling HD games.
+ * Examples: 320x224 -> 3x (960x672), 480x270 -> 2x (960x540), 1280x720 -> 1x (1280x720).
+ */
+export function computeIntegerScaleFactor(
+  nativeWidth: number,
+  nativeHeight: number,
+  options?: { maxWidth?: number; maxHeight?: number; maxScale?: number }
+): number {
+  const w = Math.max(1, Math.round(nativeWidth));
+  const h = Math.max(1, Math.round(nativeHeight));
+  const maxWidth = options?.maxWidth ?? 960;
+  const maxHeight = options?.maxHeight ?? 720;
+  const maxScale = options?.maxScale ?? 4;
+  const fitScale = Math.min(Math.floor(maxWidth / w), Math.floor(maxHeight / h));
+  return Math.max(1, Math.min(maxScale, fitScale));
+}
+
+/**
+ * Computes the MP4 crop rectangle, integer nearest-neighbor scale factor, and even target dimensions
+ * tightly around the active game viewport (zero black padding or scratch area).
  */
 export function computeVideoExportLayout(params: {
   srcWidth: number;
   srcHeight: number;
   gameBounds: Mp4CropRect;
-}): { crop: Mp4CropRect; targetWidth: number; targetHeight: number } {
+}): {
+  crop: Mp4CropRect;
+  nativeWidth: number;
+  nativeHeight: number;
+  scaleFactor: number;
+  targetWidth: number;
+  targetHeight: number;
+} {
   const crop: Mp4CropRect = {
     x: Math.max(0, Math.min(params.srcWidth, params.gameBounds.x)),
     y: Math.max(0, Math.min(params.srcHeight, params.gameBounds.y)),
@@ -145,10 +196,15 @@ export function computeVideoExportLayout(params: {
     height: Math.max(1, Math.min(params.srcHeight - Math.max(0, params.gameBounds.y), params.gameBounds.height)),
   };
 
+  const scaleFactor = computeIntegerScaleFactor(crop.width, crop.height);
+
   return {
     crop,
-    targetWidth: toEvenDimension(crop.width, 16),
-    targetHeight: toEvenDimension(crop.height, 16),
+    nativeWidth: crop.width,
+    nativeHeight: crop.height,
+    scaleFactor,
+    targetWidth: toEvenDimension(crop.width * scaleFactor, 16),
+    targetHeight: toEvenDimension(crop.height * scaleFactor, 16),
   };
 }
 
@@ -450,13 +506,15 @@ async function encodeAudioTrackToAac(
 
 /**
  * Slices a live-encoded H.264 DVR ring buffer up to `endIndex`, walking back up to
- * `maxDurationSec` and aligning cleanly to the nearest leading IDR keyframe with a valid
- * `decoderConfig`. Normalizes output timestamps to start at `0` with monotonic positive durations.
+ * `maxDurationSec` (and optional `maxFrames` cap) and aligning cleanly to the nearest
+ * leading IDR keyframe with a valid `decoderConfig`. Normalizes output timestamps to
+ * start at `0` with monotonic positive durations.
  */
 export function sliceDvrVideoTrackForWindow(
   track: DvrVideoTrack,
   endIndex: number,
-  maxDurationSec: number
+  maxDurationSec: number,
+  options?: { maxFrames?: number }
 ): SlicedDvrVideoTrack {
   if (!track || !Array.isArray(track.chunks) || track.chunks.length === 0) {
     throw new Error('[Mp4Encoder] DvrVideoTrack contains no encoded H.264 chunks.');
@@ -468,7 +526,7 @@ export function sliceDvrVideoTrackForWindow(
     Math.round(1_000_000 / Math.max(1, track.framerate || 60))
   );
   const endTsUs = track.chunks[clampedEnd].timestampUs;
-  const maxSpanUs = Math.max(1, maxDurationSec) * 1_000_000;
+  const maxSpanUs = Math.max(0.1, maxDurationSec) * 1_000_000;
   const targetStartUs = endTsUs - maxSpanUs;
 
   // Locate the first chunk >= targetStartUs
@@ -480,17 +538,33 @@ export function sliceDvrVideoTrackForWindow(
     }
   }
 
-  // Walk backward to the nearest leading keyframe with decoderConfig
+  const maxFrames =
+    options?.maxFrames && options.maxFrames > 0 ? Math.floor(options.maxFrames) : 0;
+  const minAllowedStartIdx = maxFrames > 0 ? Math.max(0, clampedEnd - maxFrames + 1) : 0;
+  if (windowStartIdx < minAllowedStartIdx) {
+    windowStartIdx = minAllowedStartIdx;
+  }
+
+  // Walk backward to the nearest leading keyframe with decoderConfig (respecting minAllowedStartIdx)
   let keyStartIdx = -1;
-  for (let i = windowStartIdx; i >= 0; i--) {
+  for (let i = windowStartIdx; i >= minAllowedStartIdx; i--) {
     if (track.chunks[i].type === 'key' && track.chunks[i].decoderConfig) {
       keyStartIdx = i;
       break;
     }
   }
   if (keyStartIdx < 0) {
-    // Search forward inside the selected range for the first valid keyframe
+    // Search forward inside the allowed range for the first valid keyframe
     for (let i = windowStartIdx; i <= clampedEnd; i++) {
+      if (track.chunks[i].type === 'key' && track.chunks[i].decoderConfig) {
+        keyStartIdx = i;
+        break;
+      }
+    }
+  }
+  if (keyStartIdx < 0 && minAllowedStartIdx > 0) {
+    // Fallback if no keyframe exists within the capped window: find nearest earlier keyframe
+    for (let i = minAllowedStartIdx - 1; i >= 0; i--) {
       if (track.chunks[i].type === 'key' && track.chunks[i].decoderConfig) {
         keyStartIdx = i;
         break;
@@ -543,35 +617,144 @@ export function sliceDvrVideoTrackForWindow(
 
   const durationSec = Number(Math.max(0.016, runningTsUs / 1_000_000).toFixed(2));
   const effectiveFps = Math.max(1, Math.round(outChunks.length / Math.max(0.016, runningTsUs / 1_000_000)));
+  const startTimestampMs = baseTsUs / 1000;
 
   return {
     chunks: outChunks,
-    startTimestampMs: baseTsUs / 1000,
+    startTimestampMs,
+    endTimestampMs: startTimestampMs + runningTsUs / 1000,
     durationSec,
     effectiveFps,
   };
 }
 
 /**
- * Exports a live-recorded H.264 DVR track to a fast-start MP4 with synchronized AAC audio.
+ * Re-times native 60 Hz H.264 chunks to 24 FPS (2.5x slow motion, zero dropped frames)
+ * so a 24 FPS AI video reader observes every single 60 Hz gameplay frame in order.
+ */
+export function retimeChunksForInspection(
+  chunks: RawMuxVideoChunk[],
+  targetFps = INSPECTION_EXPORT_FPS
+): { chunks: RawMuxVideoChunk[]; durationSec: number; fps: number } {
+  const safeFps = Math.max(1, Math.round(targetFps));
+  if (chunks.length === 0) {
+    return { chunks: [], durationSec: 0, fps: safeFps };
+  }
+
+  const out: RawMuxVideoChunk[] = new Array(chunks.length);
+  for (let i = 0; i < chunks.length; i++) {
+    const startUs = Math.round((i * 1_000_000) / safeFps);
+    const endUs = Math.round(((i + 1) * 1_000_000) / safeFps);
+    out[i] = {
+      ...chunks[i],
+      timestampUs: startUs,
+      durationUs: Math.max(1_000, endUs - startUs),
+    };
+  }
+  const totalUs = Math.round((chunks.length * 1_000_000) / safeFps);
+  return {
+    chunks: out,
+    durationSec: Number(Math.max(0.04, totalUs / 1_000_000).toFixed(2)),
+    fps: safeFps,
+  };
+}
+
+/**
+ * Formats recorded controller/keyboard transitions overlapping `[windowStartMs .. windowStartMs + windowDurationSec * 1000]`
+ * as compact plain-text lines with clip-relative timestamps and 60 Hz frame indices.
+ */
+export function sliceInputTimelineForWindow(
+  events: readonly DvrInputEvent[] | null | undefined,
+  windowStartMs: number,
+  windowDurationSec: number,
+  sourceFps = 60,
+  maxEvents = 120
+): string[] {
+  if (!Array.isArray(events) || events.length === 0 || windowDurationSec <= 0) {
+    return [];
+  }
+  const windowEndMs = windowStartMs + windowDurationSec * 1000;
+  const heldBefore = new Set<string>();
+  const inWindow: DvrInputEvent[] = [];
+
+  for (const ev of events) {
+    if (!ev || !ev.control || !Number.isFinite(ev.timestampMs)) continue;
+    if (ev.timestampMs < windowStartMs) {
+      if (ev.type === 'down') {
+        heldBefore.add(ev.control);
+      } else {
+        heldBefore.delete(ev.control);
+      }
+    } else if (ev.timestampMs <= windowEndMs) {
+      inWindow.push(ev);
+    }
+  }
+
+  const lines: string[] = [];
+  if (heldBefore.size > 0) {
+    for (const control of Array.from(heldBefore).sort()) {
+      lines.push(`0.00s (f0): ${control} held`);
+    }
+  }
+
+  const fps = Math.max(1, Math.round(sourceFps));
+  for (const ev of inWindow) {
+    const relSec = Math.max(0, (ev.timestampMs - windowStartMs) / 1000);
+    const frameIdx = Math.max(0, Math.round(relSec * fps));
+    lines.push(`${relSec.toFixed(2)}s (f${frameIdx}): ${ev.control} ${ev.type}`);
+  }
+
+  if (lines.length > maxEvents) {
+    return lines.slice(lines.length - maxEvents);
+  }
+  return lines;
+}
+
+/**
+ * Exports a live-recorded H.264 DVR track to a fast-start MP4.
+ * - Real-time mode (`realtime`): native 60 FPS H.264 + synchronized AAC audio.
+ * - Inspection mode (`inspection`): re-times up to 10s / 600 raw 60 Hz frames to 24 FPS
+ *   (2.5x slow motion, zero dropped frames) for frame-exact 24 FPS AI vision review.
  * - Unannotated clips remux the hardware-encoded H.264 chunks directly (zero re-encoding, instant).
  * - Inline-annotated clips stream through hardware VideoDecoder -> inline annotation overlay -> VideoEncoder.
  */
 export async function exportDvrVideoTrackToMp4(
   options: ExportDvrTrackOptions
 ): Promise<EncodeMp4Result> {
-  const { videoTrack, endIndex, maxDurationSec } = options;
+  const { videoTrack, endIndex } = options;
+  const exportMode: DvrExportMode = options.exportMode === 'inspection' ? 'inspection' : 'realtime';
+  const isInspection = exportMode === 'inspection';
   const targetWidth = toEvenDimension(videoTrack.width);
   const targetHeight = toEvenDimension(videoTrack.height);
-  const framerate = Math.max(1, Math.round(videoTrack.framerate || 60));
+  const sourceFps = Math.max(1, Math.round(videoTrack.framerate || 60));
+  const nativeWidth = videoTrack.nativeWidth && videoTrack.nativeWidth > 0 ? videoTrack.nativeWidth : targetWidth;
+  const nativeHeight = videoTrack.nativeHeight && videoTrack.nativeHeight > 0 ? videoTrack.nativeHeight : targetHeight;
+  const scaleFactor =
+    videoTrack.scaleFactor && videoTrack.scaleFactor >= 1 ? Math.round(videoTrack.scaleFactor) : 1;
   const audioBitrate = options.audioBitrate ?? 128_000;
 
-  const sliced = sliceDvrVideoTrackForWindow(videoTrack, endIndex, maxDurationSec);
-  const slicedAudio = sliceAudioForWindow(
-    options.audio,
-    sliced.startTimestampMs,
-    sliced.durationSec
+  const effectiveMaxSec = isInspection
+    ? Math.min(options.maxDurationSec, INSPECTION_MAX_REALTIME_SEC)
+    : options.maxDurationSec;
+
+  const sliced = sliceDvrVideoTrackForWindow(
+    videoTrack,
+    endIndex,
+    effectiveMaxSec,
+    isInspection ? { maxFrames: INSPECTION_MAX_FRAMES } : undefined
   );
+
+  const retimed = isInspection
+    ? retimeChunksForInspection(sliced.chunks, INSPECTION_EXPORT_FPS)
+    : null;
+  const outputChunks = retimed ? retimed.chunks : sliced.chunks;
+  const outputFramerate = retimed ? retimed.fps : sourceFps;
+  const outputDurationSec = retimed ? retimed.durationSec : sliced.durationSec;
+
+  // Omit real-time 1x audio in 2.5x slow-motion inspection mode to avoid desynced tracks
+  const slicedAudio = isInspection
+    ? null
+    : sliceAudioForWindow(options.audio, sliced.startTimestampMs, sliced.durationSec);
 
   // Fast path: unannotated gameplay clip -> direct zero-reencode MP4 remux!
   if (!options.onDrawFinalFrame) {
@@ -579,20 +762,28 @@ export async function exportDvrVideoTrackToMp4(
     const bytes = muxEncodedSamplesToMp4({
       width: targetWidth,
       height: targetHeight,
-      framerate,
-      videoChunks: sliced.chunks,
+      framerate: outputFramerate,
+      videoChunks: outputChunks,
       audio: encodedAudio,
     });
-    options.onProgress?.(sliced.chunks.length, sliced.chunks.length);
+    options.onProgress?.(outputChunks.length, outputChunks.length);
     return {
       bytes,
       width: targetWidth,
       height: targetHeight,
-      frameCount: sliced.chunks.length,
-      durationSec: sliced.durationSec,
-      fps: sliced.effectiveFps,
+      nativeWidth,
+      nativeHeight,
+      scaleFactor,
+      frameCount: outputChunks.length,
+      durationSec: outputDurationSec,
+      realtimeDurationSec: sliced.durationSec,
+      fps: isInspection ? INSPECTION_EXPORT_FPS : sliced.effectiveFps,
+      sourceFps: sliced.effectiveFps,
+      exportMode,
       hasAudio: Boolean(encodedAudio),
-      codec: videoTrack.codec || sliced.chunks[0].decoderConfig?.codec || 'avc1',
+      codec: videoTrack.codec || outputChunks[0].decoderConfig?.codec || 'avc1',
+      windowStartMs: sliced.startTimestampMs,
+      windowEndMs: sliced.endTimestampMs,
     };
   }
 
@@ -609,16 +800,19 @@ export async function exportDvrVideoTrackToMp4(
   }
 
   const holdDurationMs = options.holdDurationMs ?? 1500;
-  const nominalFrameUs = Math.round(1_000_000 / framerate);
-  const holdFrameCount = Math.max(1, Math.round(holdDurationMs / (1000 / framerate)));
-  const totalExpectedFrames = sliced.chunks.length + holdFrameCount;
+  const nominalFrameUs = Math.round(1_000_000 / outputFramerate);
+  const rawHoldFrameCount = Math.max(1, Math.round(holdDurationMs / (1000 / outputFramerate)));
+  const holdFrameCount = isInspection
+    ? Math.max(0, Math.min(rawHoldFrameCount, INSPECTION_MAX_FRAMES - outputChunks.length))
+    : rawHoldFrameCount;
+  const totalExpectedFrames = outputChunks.length + holdFrameCount;
 
-  const videoBitrate = computeVideoBitrate(targetWidth, targetHeight, framerate);
+  const videoBitrate = computeVideoBitrate(targetWidth, targetHeight, outputFramerate);
   const videoConfig = await selectSupportedH264Codec(
     targetWidth,
     targetHeight,
     videoBitrate,
-    framerate
+    outputFramerate
   );
 
   const encodedAudio = await encodeAudioTrackToAac(slicedAudio, audioBitrate);
@@ -632,7 +826,7 @@ export async function exportDvrVideoTrackToMp4(
       codec: 'avc',
       width: targetWidth,
       height: targetHeight,
-      frameRate: framerate,
+      frameRate: outputFramerate,
     },
     audio: encodedAudio
       ? {
@@ -679,7 +873,7 @@ export async function exportDvrVideoTrackToMp4(
         ctx.fillRect(0, 0, targetWidth, targetHeight);
         ctx.drawImage(vf, 0, 0, targetWidth, targetHeight);
 
-        const srcChunk = sliced.chunks[Math.min(encodedCount, sliced.chunks.length - 1)];
+        const srcChunk = outputChunks[Math.min(encodedCount, outputChunks.length - 1)];
         const tsUs = srcChunk ? srcChunk.timestampUs : lastTimestampUs + lastDurationUs;
         const durUs = srcChunk ? srcChunk.durationUs : nominalFrameUs;
         lastTimestampUs = tsUs;
@@ -691,7 +885,7 @@ export async function exportDvrVideoTrackToMp4(
         });
         try {
           videoEncoder.encode(outFrame, {
-            keyFrame: encodedCount === 0 || encodedCount % framerate === 0,
+            keyFrame: encodedCount === 0 || encodedCount % outputFramerate === 0,
           });
         } finally {
           outFrame.close();
@@ -708,7 +902,7 @@ export async function exportDvrVideoTrackToMp4(
   });
 
   try {
-    const firstCfg = sliced.chunks[0].decoderConfig;
+    const firstCfg = outputChunks[0].decoderConfig;
     if (!firstCfg) {
       throw new Error('[Mp4Encoder] Missing decoderConfig on leading keyframe chunk.');
     }
@@ -720,10 +914,10 @@ export async function exportDvrVideoTrackToMp4(
       hardwareAcceleration: 'prefer-hardware',
     });
 
-    for (let i = 0; i < sliced.chunks.length; i++) {
+    for (let i = 0; i < outputChunks.length; i++) {
       if (decErr) throw decErr;
       if (encErr) throw encErr;
-      const ch = sliced.chunks[i];
+      const ch = outputChunks[i];
       if (i > 0 && ch.decoderConfig) {
         await videoDecoder.flush();
         if (decErr) throw decErr;
@@ -768,7 +962,7 @@ export async function exportDvrVideoTrackToMp4(
       });
       try {
         videoEncoder.encode(holdFrame, {
-          keyFrame: h === 0 || (encodedCount % framerate === 0),
+          keyFrame: h === 0 || (encodedCount % outputFramerate === 0),
         });
       } finally {
         holdFrame.close();
@@ -804,11 +998,21 @@ export async function exportDvrVideoTrackToMp4(
       bytes,
       width: targetWidth,
       height: targetHeight,
+      nativeWidth,
+      nativeHeight,
+      scaleFactor,
       frameCount: encodedCount,
       durationSec: totalDurationSec,
-      fps: Math.max(1, Math.round(encodedCount / Math.max(0.016, holdTsUs / 1_000_000))),
+      realtimeDurationSec: sliced.durationSec,
+      fps: isInspection
+        ? INSPECTION_EXPORT_FPS
+        : Math.max(1, Math.round(encodedCount / Math.max(0.016, holdTsUs / 1_000_000))),
+      sourceFps: sliced.effectiveFps,
+      exportMode,
       hasAudio: Boolean(encodedAudio),
       codec: videoConfig.codec,
+      windowStartMs: sliced.startTimestampMs,
+      windowEndMs: sliced.endTimestampMs,
     };
   } finally {
     if (videoDecoder.state !== 'closed') {
@@ -1078,16 +1282,16 @@ export async function encodeMp4Video(options: EncodeMp4Options): Promise<EncodeM
             crop.height,
             0,
             0,
-            crop.width,
-            crop.height
+            targetWidth,
+            targetHeight
           );
         } else {
           ctx.drawImage(
             drawSource,
             0,
             0,
-            Math.round(options.width),
-            Math.round(options.height)
+            targetWidth,
+            targetHeight
           );
         }
       } finally {
@@ -1101,8 +1305,15 @@ export async function encodeMp4Video(options: EncodeMp4Options): Promise<EncodeM
 
       if (i === options.frames.length - 1 && options.onDrawFinalFrame) {
         ctx.save();
-        if (crop && (crop.x !== 0 || crop.y !== 0)) {
-          ctx.translate(-crop.x, -crop.y);
+        if (crop) {
+          const sx = crop.width > 0 ? targetWidth / crop.width : 1;
+          const sy = crop.height > 0 ? targetHeight / crop.height : 1;
+          if (sx !== 1 || sy !== 1) {
+            ctx.scale(sx, sy);
+          }
+          if (crop.x !== 0 || crop.y !== 0) {
+            ctx.translate(-crop.x, -crop.y);
+          }
         }
         options.onDrawFinalFrame(ctx);
         ctx.restore();
@@ -1148,16 +1359,31 @@ export async function encodeMp4Video(options: EncodeMp4Options): Promise<EncodeM
 
     muxer.finalize();
     const bytes = new Uint8Array(target.buffer);
+    const nativeW = crop ? crop.width : Math.round(options.width);
+    const nativeH = crop ? crop.height : Math.round(options.height);
+    const scaleFactor = Math.max(1, Math.round(targetWidth / Math.max(1, nativeW)));
+    const effectiveFps = Math.max(
+      1,
+      Math.round(options.frames.length / Math.max(0.016, currentTimestampUs / 1_000_000))
+    );
 
     return {
       bytes,
       width: targetWidth,
       height: targetHeight,
+      nativeWidth: nativeW,
+      nativeHeight: nativeH,
+      scaleFactor,
       frameCount: options.frames.length,
       durationSec,
-      fps: Math.max(1, Math.round(options.frames.length / Math.max(0.016, currentTimestampUs / 1_000_000))),
+      realtimeDurationSec: durationSec,
+      fps: effectiveFps,
+      sourceFps: effectiveFps,
+      exportMode: 'realtime',
       hasAudio: Boolean(encodedAudio),
       codec: videoConfig.codec,
+      windowStartMs,
+      windowEndMs: windowStartMs + totalDurationMs,
     };
   } finally {
     if (videoEncoder.state !== 'closed') {

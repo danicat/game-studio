@@ -16,6 +16,7 @@
 
 import { detectActiveViewportBounds, type ViewportCropBounds } from '../engine/ViewportBounds.ts';
 import { getH264CodecCandidates, LIVE_H264_PROFILES } from '../engine/H264Profiles.ts';
+import { computeIntegerScaleFactor, toEvenDimension } from '../engine/Mp4Encoder.ts';
 import {
   buildWasmFetchInit,
   computeBlitDestRect,
@@ -23,6 +24,7 @@ import {
   type RunnerBootstrapConfig,
   type RunnerChildMessage,
   type RunnerDecoderConfigRecord,
+  type RunnerInputEvent,
   type RunnerParentMessage,
   type RunnerTransferredAudioTrack,
   type RunnerTransferredFrame,
@@ -423,7 +425,7 @@ function bootRunner(): void {
     }
   }
 
-  // 3. Hardware WebCodecs H.264 GOP Ring Buffer (fixed 120s window)
+  // 3. Hardware WebCodecs H.264 GOP Ring Buffer (fixed 120s window) + Input Timeline
   let dvrGops: DvrGop[] = [];
   let liveEncoder: VideoEncoder | null = null;
   let encoderInitPromise: Promise<void> | null = null;
@@ -431,10 +433,55 @@ function bootRunner(): void {
   let encoderErrorMsg = '';
   let activeEncWidth = 0;
   let activeEncHeight = 0;
+  let activeNativeWidth = 0;
+  let activeNativeHeight = 0;
+  let activeScaleFactor = 1;
   let activeEncCodec = '';
   let latestDecoderConfig: RunnerDecoderConfigRecord | null = null;
   let framesSinceKey = 0;
   let forceNextKeyFrame = true;
+
+  const inputEvents: RunnerInputEvent[] = [];
+  const gamepadButtonState = new Map<string, boolean>();
+  const MAX_INPUT_EVENTS = 4000;
+
+  function recordInputEvent(type: 'down' | 'up', control: string): void {
+    if (tornDown || window.__PLAYTEST_PAUSED__ || !control) {
+      return;
+    }
+    const tsMs = captureClockUs / 1000;
+    inputEvents.push({ timestampMs: tsMs, type, control });
+    const minTsMs = tsMs - MAX_AUDIO_SECONDS * 1000;
+    while (inputEvents.length > MAX_INPUT_EVENTS || (inputEvents.length > 0 && inputEvents[0].timestampMs < minTsMs)) {
+      inputEvents.shift();
+    }
+  }
+
+  function pollGamepadInputs(): void {
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+      return;
+    }
+    let pads: (Gamepad | null)[];
+    try {
+      pads = navigator.getGamepads();
+    } catch {
+      return;
+    }
+    if (!pads) return;
+    for (let p = 0; p < pads.length; p++) {
+      const pad = pads[p];
+      if (!pad || !pad.connected) continue;
+      for (let b = 0; b < pad.buttons.length; b++) {
+        const key = `GP${p}:B${b}`;
+        const pressed = Boolean(pad.buttons[b]?.pressed);
+        const prev = gamepadButtonState.get(key) ?? false;
+        if (pressed !== prev) {
+          gamepadButtonState.set(key, pressed);
+          recordInputEvent(pressed ? 'down' : 'up', key);
+        }
+      }
+    }
+  }
 
   let activeCrop: ViewportCropBounds | null = null;
   let activeCropLocked = false;
@@ -492,9 +539,9 @@ function bootRunner(): void {
       }
     }
 
-    // For opaque canvases without alpha letterbox bars, only crop true letterbox/pillarbox
-    // (at least one axis spans full canvas) so dark intro logos never lock a tiny crop.
-    if (!useAlphaMask && bounds.width < w - 8 && bounds.height < h - 8) {
+    // For opaque canvases without alpha letterbox bars, allow letterbox, pillarbox,
+    // or centered retro viewports (>= 160x120) while rejecting tiny dark intro logos.
+    if (!useAlphaMask && bounds.width < w - 8 && bounds.height < h - 8 && (bounds.width < 160 || bounds.height < 120)) {
       return { crop: fullCrop, found: false };
     }
 
@@ -505,7 +552,7 @@ function bootRunner(): void {
     return { crop: { x: cropX, y: cropY, width: cropW, height: cropH }, found: true };
   }
 
-  function ensureActiveCrop(canvas: HTMLCanvasElement): ViewportCropBounds {
+  function ensureActiveCrop(canvas: HTMLCanvasElement): { crop: ViewportCropBounds; locked: boolean } {
     if (canvas.width !== lastCanvasW || canvas.height !== lastCanvasH) {
       lastCanvasW = canvas.width;
       lastCanvasH = canvas.height;
@@ -514,17 +561,17 @@ function bootRunner(): void {
       cropProbeFrames = 0;
     }
     if (activeCropLocked && activeCrop) {
-      return activeCrop;
+      return { crop: activeCrop, locked: true };
     }
-    if (!activeCrop || cropProbeFrames % 15 === 0) {
-      const probe = detectActiveCrop(canvas);
-      activeCrop = probe.crop;
-      if (probe.found || cropProbeFrames >= 120) {
-        activeCropLocked = true;
-      }
+    // Probe every frame until the first non-blank game frame locks the true active viewport,
+    // preventing the encoder from locking onto a padded side-pane canvas during boot.
+    const probe = detectActiveCrop(canvas);
+    activeCrop = probe.crop;
+    if (probe.found || cropProbeFrames >= 60) {
+      activeCropLocked = true;
     }
     cropProbeFrames++;
-    return activeCrop;
+    return { crop: activeCrop, locked: activeCropLocked };
   }
 
   function ensureCropBlitCanvas(
@@ -607,6 +654,9 @@ function bootRunner(): void {
     if (clearBuffer) {
       activeEncWidth = 0;
       activeEncHeight = 0;
+      activeNativeWidth = 0;
+      activeNativeHeight = 0;
+      activeScaleFactor = 1;
       activeEncCodec = '';
       latestDecoderConfig = null;
       dvrGops = [];
@@ -615,7 +665,7 @@ function bootRunner(): void {
     forceNextKeyFrame = true;
   }
 
-  function ensureLiveEncoder(width: number, height: number): void {
+  function ensureLiveEncoder(nativeWidth: number, nativeHeight: number): void {
     if (tornDown) return;
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
       if (!encoderErrorMsg) {
@@ -628,8 +678,9 @@ function bootRunner(): void {
     // Lock DVR encoder resolution for the lifetime of this game session so UI chrome
     // changes (Zone 2 pause bar, Zone 4 textarea growth, Attached banner, or side pane
     // resizing) never tear down VideoEncoder or wipe the rolling 120s GOP ring buffer.
-    const targetWidth = activeEncWidth > 0 ? activeEncWidth : width;
-    const targetHeight = activeEncHeight > 0 ? activeEncHeight : height;
+    const scaleFactor = activeEncWidth > 0 ? activeScaleFactor : computeIntegerScaleFactor(nativeWidth, nativeHeight);
+    const targetWidth = activeEncWidth > 0 ? activeEncWidth : toEvenDimension(nativeWidth * scaleFactor, 16);
+    const targetHeight = activeEncHeight > 0 ? activeEncHeight : toEvenDimension(nativeHeight * scaleFactor, 16);
 
     if (liveEncoder && liveEncoder.state === 'configured') {
       return;
@@ -642,6 +693,11 @@ function bootRunner(): void {
     const gen = encoderGeneration;
     activeEncWidth = targetWidth;
     activeEncHeight = targetHeight;
+    if (activeNativeWidth <= 0 || activeNativeHeight <= 0) {
+      activeNativeWidth = nativeWidth;
+      activeNativeHeight = nativeHeight;
+      activeScaleFactor = scaleFactor;
+    }
     encoderErrorMsg = '';
 
     encoderInitPromise = (async () => {
@@ -735,7 +791,10 @@ function bootRunner(): void {
       return;
     }
 
-    const crop = ensureActiveCrop(canvas);
+    const { crop, locked } = ensureActiveCrop(canvas);
+    if (!locked && !force) {
+      return;
+    }
     ensureLiveEncoder(crop.width, crop.height);
     if (!liveEncoder || liveEncoder.state !== 'configured') {
       return;
@@ -753,6 +812,7 @@ function bootRunner(): void {
     }
     lastCapturedRafMs = timestampMs;
     captureClockUs += deltaUs;
+    pollGamepadInputs();
 
     const targetW = activeEncWidth;
     const targetH = activeEncHeight;
@@ -829,7 +889,7 @@ function bootRunner(): void {
     const activeCanvas = window.__ACTIVE_GAME_CANVAS__ || document.querySelector('canvas');
     if (activeCanvas && activeCanvas.width >= 16 && activeCanvas.height >= 16 && typeof createImageBitmap === 'function') {
       try {
-        const crop = ensureActiveCrop(activeCanvas);
+        const { crop } = ensureActiveCrop(activeCanvas);
         const liveBitmap =
           crop.x !== 0 || crop.y !== 0 || crop.width !== activeCanvas.width || crop.height !== activeCanvas.height
             ? await createImageBitmap(activeCanvas, crop.x, crop.y, crop.width, crop.height)
@@ -906,6 +966,9 @@ function bootRunner(): void {
         videoTrack = {
           width: activeEncWidth,
           height: activeEncHeight,
+          nativeWidth: activeNativeWidth || activeEncWidth,
+          nativeHeight: activeNativeHeight || activeEncHeight,
+          scaleFactor: activeScaleFactor || 1,
           codec: activeEncCodec,
           framerate: TARGET_FPS,
           slab,
@@ -924,6 +987,7 @@ function bootRunner(): void {
         liveFrame,
         videoTrack,
         audio: dvrAudio,
+        inputEvents: inputEvents.length > 0 ? inputEvents.slice() : undefined,
         encoderError: encoderErrorMsg || undefined,
       },
       transfer
@@ -936,6 +1000,8 @@ function bootRunner(): void {
     resetLiveEncoder(true);
     audioChunks.length = 0;
     audioBufferedSamples = 0;
+    inputEvents.length = 0;
+    gamepadButtonState.clear();
     for (const ctx of audioContexts) {
       try {
         if (ctx.state !== 'closed') {
@@ -1027,6 +1093,9 @@ function bootRunner(): void {
         postToParent({ type: 'TOGGLE_PAUSE' });
         return;
       }
+      if (!e.repeat) {
+        recordInputEvent('down', e.code || e.key);
+      }
       if (
         e.code === 'Space' ||
         e.code === 'ArrowUp' ||
@@ -1037,6 +1106,17 @@ function bootRunner(): void {
       ) {
         e.preventDefault();
       }
+    },
+    { capture: true }
+  );
+
+  window.addEventListener(
+    'keyup',
+    (e) => {
+      if (e.code === 'F8' || e.code === 'Backquote') {
+        return;
+      }
+      recordInputEvent('up', e.code || e.key);
     },
     { capture: true }
   );

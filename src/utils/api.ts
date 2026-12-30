@@ -178,6 +178,12 @@ export interface SendBugToChatParams {
   pkg?: string;
   frameOffset?: string;
   resolution?: string;
+  nativeResolution?: string;
+  scaleFactor?: number;
+  clipDurationSec?: number;
+  realtimeDurationSec?: number;
+  exportMode?: 'realtime' | 'inspection';
+  inputTimeline?: string[];
   width?: number;
   height?: number;
 }
@@ -692,8 +698,33 @@ export function formatCaptureMessage(
     `Resource: ${saved.resourceUri}`,
     `Target: ${resolution} ${fmt} (${frameOffset}) · pkg ${pkg}`
   );
+  if (params.nativeResolution) {
+    const scale =
+      typeof params.scaleFactor === 'number' && params.scaleFactor > 1
+        ? `${params.scaleFactor}x nearest-neighbor -> ${resolution}`
+        : '1x';
+    lines.push(`Native: ${params.nativeResolution} (${scale})`);
+  }
+  if (typeof params.clipDurationSec === 'number' && params.clipDurationSec > 0) {
+    if (params.exportMode === 'inspection') {
+      const rtSec =
+        typeof params.realtimeDurationSec === 'number' && params.realtimeDurationSec > 0
+          ? params.realtimeDurationSec
+          : params.clipDurationSec / 2.5;
+      lines.push(
+        `Clip: ${params.clipDurationSec.toFixed(2)}s @ 24fps (2.5x slow-motion inspection of ${rtSec.toFixed(2)}s @ 60Hz, zero dropped frames)`
+      );
+    } else {
+      lines.push(`Clip: ${params.clipDurationSec.toFixed(2)}s real-time @ 60fps`);
+    }
+  }
   if (workspace) {
     lines.push(`Workspace: ${workspace}`);
+  }
+
+  const inputTimeline = Array.isArray(params.inputTimeline) ? params.inputTimeline : [];
+  if (inputTimeline.length > 0) {
+    lines.push('', 'Input Timeline:', ...inputTimeline);
   }
 
   const logs = Array.isArray(params.consoleLogs) ? params.consoleLogs.slice(-50) : [];

@@ -49,11 +49,20 @@ export interface RunnerDecoderConfigRecord {
 export interface RunnerTransferredVideoTrack {
   width: number;
   height: number;
+  nativeWidth?: number;
+  nativeHeight?: number;
+  scaleFactor?: number;
   codec: string;
   framerate: number;
   slab: Uint8Array;
   chunks: RunnerVideoChunkMeta[];
   decoderConfigs: RunnerDecoderConfigRecord[];
+}
+
+export interface RunnerInputEvent {
+  timestampMs: number;
+  type: 'down' | 'up';
+  control: string;
 }
 
 export interface RunnerTransferredAudioTrack {
@@ -78,6 +87,7 @@ export interface RunnerChildMessage {
   liveFrame?: RunnerTransferredFrame | null;
   videoTrack?: RunnerTransferredVideoTrack | null;
   audio?: RunnerTransferredAudioTrack | null;
+  inputEvents?: RunnerInputEvent[];
   encoderError?: string;
   level?: 'log' | 'warn' | 'error';
   text?: string;

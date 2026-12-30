@@ -116,7 +116,10 @@ import {
   encodeMp4Video,
   exportDvrVideoTrackToMp4,
   computeVideoExportLayout,
+  sliceInputTimelineForWindow,
   H264FrameScrubber,
+  INSPECTION_MAX_REALTIME_SEC,
+  type DvrExportMode,
   type Mp4FrameInput,
 } from '../engine/Mp4Encoder.ts';
 import {
@@ -425,6 +428,7 @@ export class PlaytestStudioUI {
 
   // Zone 4 Agent Dock state
   private captureMode: 'frame' | 'clip' = 'frame';
+  private dvrExportMode: DvrExportMode = 'realtime';
   private includeLogs = true;
   private includeSpriteContext = true;
   private attachedSummary: string | null = null;
@@ -638,6 +642,8 @@ export class PlaytestStudioUI {
     const clipGroup = this.bugBarEl.querySelector('#chip-clip-group') as HTMLElement | null;
     const clipChip = this.bugBarEl.querySelector('#chip-clip') as HTMLButtonElement | null;
     const dvrSelect = this.bugBarEl.querySelector('#dvr-duration-select') as HTMLSelectElement | null;
+    const inspectionChip = this.bugBarEl.querySelector('#chip-clip-inspection') as HTMLButtonElement | null;
+    const dvrInspectBtn = this.dvrDockEl?.querySelector('#btn-dvr-inspection') as HTMLButtonElement | null;
     const logsChip = this.bugBarEl.querySelector('#chip-logs') as HTMLButtonElement | null;
     const downloadBtn = this.bugBarEl.querySelector('#btn-dock-download') as HTMLButtonElement | null;
 
@@ -696,18 +702,34 @@ export class PlaytestStudioUI {
       }
     }
 
+    const isInspection = this.dvrExportMode === 'inspection';
+    if (inspectionChip) {
+      inspectionChip.classList.toggle('hidden', isSprites || this.captureMode !== 'clip');
+      inspectionChip.setAttribute('aria-pressed', String(canCaptureGame && isInspection));
+      inspectionChip.disabled = !canCaptureGame || this.isDockBusy;
+    }
+    if (dvrInspectBtn) {
+      dvrInspectBtn.setAttribute('aria-pressed', String(isInspection));
+      dvrInspectBtn.classList.toggle('btn-tonal', isInspection);
+      dvrInspectBtn.classList.toggle('btn-outline', !isInspection);
+    }
+
     if (logsChip) {
       logsChip.classList.toggle('hidden', isSprites);
       logsChip.setAttribute('aria-pressed', String(canCaptureGame && this.includeLogs));
       logsChip.disabled = !canCaptureGame || this.isDockBusy;
     }
 
+    const clipLabel = isInspection
+      ? `${Math.min(this.dvrDurationSec, INSPECTION_MAX_REALTIME_SEC)}s 60Hz Inspection Clip (24 FPS)`
+      : `${this.dvrDurationSec}s DVR Clip`;
+
     if (downloadBtn) {
       downloadBtn.classList.toggle('hidden', isSprites || !canCallServerTools);
       downloadBtn.disabled = isSprites || !canCallServerTools || !canCaptureGame || this.isDockBusy;
       const dlTip =
         this.captureMode === 'clip'
-          ? `Save ${this.dvrDurationSec}s DVR Clip (.mp4)`
+          ? `Save ${clipLabel} (.mp4)`
           : 'Save Annotated Frame (.png)';
       downloadBtn.setAttribute('data-kit-tooltip', dlTip);
       downloadBtn.setAttribute('aria-label', dlTip);
@@ -736,7 +758,7 @@ export class PlaytestStudioUI {
         : buildErrMode
           ? 'Attach Build Error to next chat message'
           : this.captureMode === 'clip'
-            ? `Attach ${this.dvrDurationSec}s DVR Clip to next chat message`
+            ? `Attach ${clipLabel} to next chat message`
             : 'Attach Annotated Frame to next chat message';
       attachBtn.setAttribute('data-kit-tooltip', attachTip);
       attachBtn.setAttribute('aria-label', `${attachTip} (Shift+Cmd+Enter)`);
@@ -750,7 +772,7 @@ export class PlaytestStudioUI {
         : buildErrMode
           ? 'Send Build Error to chat now'
           : this.captureMode === 'clip'
-            ? `Send ${this.dvrDurationSec}s DVR Clip to chat`
+            ? `Send ${clipLabel} to chat`
             : 'Send Annotated Frame to chat';
       sendBtn.setAttribute('data-kit-tooltip', sendTip);
       sendBtn.setAttribute('aria-label', `${sendTip} (Cmd+Enter)`);
@@ -1968,6 +1990,17 @@ export class PlaytestStudioUI {
 
             <button
               type="button"
+              id="btn-dvr-inspection"
+              class="btn btn-xs btn-outline"
+              aria-pressed="false"
+              data-kit-tooltip="60 Hz Frame-by-Frame Inspection (24 FPS, 2.5x slow motion, up to 10s / 600 frames)"
+              data-kit-tooltip-placement="top"
+            >
+              <span>24fps Inspect</span>
+            </button>
+
+            <button
+              type="button"
               id="btn-dvr-resume"
               class="btn btn-xs btn-tonal"
               data-kit-tooltip="Resume live play"
@@ -2077,6 +2110,17 @@ export class PlaytestStudioUI {
               <option value="120">120s</option>
             </select>
           </div>
+
+          <button
+            type="button"
+            id="chip-clip-inspection"
+            class="m3-chip hidden"
+            aria-pressed="false"
+            data-kit-tooltip="60 Hz Frame-by-Frame Inspection (24 FPS, 2.5x slow motion, up to 10s / 600 frames)"
+            data-kit-tooltip-placement="top"
+          >
+            ${ICONS.stepFwd}<span>Frame Inspect</span>
+          </button>
 
           <button
             type="button"
@@ -2358,9 +2402,16 @@ export class PlaytestStudioUI {
         const sec = Number.parseInt(btn.dataset.dockClipSec || '30', 10);
         if (Number.isFinite(sec)) {
           this.captureMode = 'clip';
+          if (sec > INSPECTION_MAX_REALTIME_SEC && this.dvrExportMode === 'inspection') {
+            this.dvrExportMode = 'realtime';
+          }
           this.setDvrDurationSec(sec, true);
         }
       });
+    });
+
+    this.dvrDockEl.querySelector('#btn-dvr-inspection')?.addEventListener('click', () => {
+      this.setDvrExportMode(this.dvrExportMode === 'inspection' ? 'realtime' : 'inspection');
     });
 
     // Zone 4: Attached banner Clear button
@@ -2381,6 +2432,9 @@ export class PlaytestStudioUI {
       this.captureMode = 'clip';
       this.syncDockUI();
     });
+    this.bugBarEl.querySelector('#chip-clip-inspection')?.addEventListener('click', () => {
+      this.setDvrExportMode(this.dvrExportMode === 'inspection' ? 'realtime' : 'inspection');
+    });
     this.bugBarEl.querySelector('#chip-logs')?.addEventListener('click', () => {
       this.includeLogs = !this.includeLogs;
       this.syncDockUI();
@@ -2393,6 +2447,9 @@ export class PlaytestStudioUI {
       const parsed = Number.parseInt(dvrDurationSelect.value, 10);
       if (Number.isFinite(parsed)) {
         this.captureMode = 'clip';
+        if (parsed > INSPECTION_MAX_REALTIME_SEC && this.dvrExportMode === 'inspection') {
+          this.dvrExportMode = 'realtime';
+        }
         this.setDvrDurationSec(parsed, true);
       }
     });
@@ -2825,6 +2882,18 @@ export class PlaytestStudioUI {
     const curTsUs = track.chunks[clamped].timestampUs;
     const raw = (curTsUs - lastTsUs) / 1_000_000;
     return Math.abs(raw) < 0.005 ? 0 : Number(raw.toFixed(2));
+  }
+
+  public setDvrExportMode(mode: DvrExportMode): void {
+    this.dvrExportMode = mode === 'inspection' ? 'inspection' : 'realtime';
+    if (this.dvrExportMode === 'inspection') {
+      this.captureMode = 'clip';
+      if (this.dvrDurationSec > INSPECTION_MAX_REALTIME_SEC) {
+        this.setDvrDurationSec(INSPECTION_MAX_REALTIME_SEC, false);
+        return;
+      }
+    }
+    this.syncDockUI();
   }
 
   public setDvrDurationSec(sec: number, persist = true): void {
@@ -3306,10 +3375,18 @@ export class PlaytestStudioUI {
     bytes: Uint8Array;
     width: number;
     height: number;
+    nativeWidth: number;
+    nativeHeight: number;
+    scaleFactor: number;
     frameCount: number;
     durationSec: number;
+    realtimeDurationSec: number;
     fps: number;
+    sourceFps: number;
+    exportMode: DvrExportMode;
     hasAudio: boolean;
+    windowStartMs: number;
+    windowEndMs: number;
   }> {
     await this.ensurePausedFrameLoaded();
 
@@ -3325,6 +3402,7 @@ export class PlaytestStudioUI {
         videoTrack,
         endIndex: this.activeDvrIndex,
         maxDurationSec: this.dvrDurationSec,
+        exportMode: this.dvrExportMode,
         audio: this.runner.getDvrAudio(),
         holdDurationMs: shapes.length > 0 ? 1500 : 0,
         onDrawFinalFrame:
@@ -3347,10 +3425,18 @@ export class PlaytestStudioUI {
         bytes: encoded.bytes,
         width: encoded.width,
         height: encoded.height,
+        nativeWidth: encoded.nativeWidth,
+        nativeHeight: encoded.nativeHeight,
+        scaleFactor: encoded.scaleFactor,
         frameCount: encoded.frameCount,
         durationSec: encoded.durationSec,
+        realtimeDurationSec: encoded.realtimeDurationSec,
         fps: encoded.fps,
+        sourceFps: encoded.sourceFps,
+        exportMode: encoded.exportMode,
         hasAudio: encoded.hasAudio,
+        windowStartMs: encoded.windowStartMs,
+        windowEndMs: encoded.windowEndMs,
       };
     }
 
@@ -3374,11 +3460,12 @@ export class PlaytestStudioUI {
 
     const scaleX = baseDims.width > 0 ? liveW / baseDims.width : 1;
     const scaleY = baseDims.height > 0 ? liveH / baseDims.height : 1;
-    const { crop, targetWidth, targetHeight } = computeVideoExportLayout({
-      srcWidth: liveW,
-      srcHeight: liveH,
-      gameBounds: liveGameBounds,
-    });
+    const { crop, nativeWidth, nativeHeight, scaleFactor, targetWidth, targetHeight } =
+      computeVideoExportLayout({
+        srcWidth: liveW,
+        srcHeight: liveH,
+        gameBounds: liveGameBounds,
+      });
 
     const mp4Frames: Mp4FrameInput[] = [
       {
@@ -3415,10 +3502,18 @@ export class PlaytestStudioUI {
       bytes: encoded.bytes,
       width: encoded.width,
       height: encoded.height,
+      nativeWidth,
+      nativeHeight,
+      scaleFactor,
       frameCount: encoded.frameCount,
       durationSec: encoded.durationSec,
+      realtimeDurationSec: encoded.realtimeDurationSec,
       fps: encoded.fps,
+      sourceFps: encoded.sourceFps,
+      exportMode: encoded.exportMode,
       hasAudio: encoded.hasAudio,
+      windowStartMs: encoded.windowStartMs,
+      windowEndMs: encoded.windowEndMs,
     };
   }
 
@@ -3432,6 +3527,12 @@ export class PlaytestStudioUI {
 
     const note = this.getComposerElement()?.value.trim() || '';
     const consoleLogs = this.includeLogs ? this.runner.getConsoleLogs() : [];
+    const inputTimeline = sliceInputTimelineForWindow(
+      this.runner.getDvrInputEvents(),
+      mp4Result.windowStartMs,
+      mp4Result.realtimeDurationSec,
+      mp4Result.sourceFps
+    );
 
     const relSec = this.getDvrRelativeSec(this.activeDvrIndex);
     const endOffset =
@@ -3441,8 +3542,12 @@ export class PlaytestStudioUI {
           : `${relSec.toFixed(2)}s`
         : 'live';
 
+    const isInspection = mp4Result.exportMode === 'inspection';
     const audioTag = mp4Result.hasAudio ? ' + AAC audio' : '';
-    const filename = `playtest-clip-${Date.now()}.mp4`;
+    const modeTag = isInspection ? '2.5x slow-mo 60Hz inspection' : `DVR${audioTag}`;
+    const filename = isInspection
+      ? `playtest-inspect-${Date.now()}.mp4`
+      : `playtest-clip-${Date.now()}.mp4`;
     return {
       filename,
       audioTag,
@@ -3455,8 +3560,14 @@ export class PlaytestStudioUI {
         consoleLogs,
         workspace: this.getEffectivePlaytestWorkspace() || (this.isDemoRunning ? 'demo' : '.'),
         pkg: this.activePkg,
-        frameOffset: `${mp4Result.frameCount}f @ ${mp4Result.fps}fps (${mp4Result.durationSec}s DVR${audioTag} -> ${endOffset})`,
+        frameOffset: `${mp4Result.frameCount}f @ ${mp4Result.fps}fps (${mp4Result.durationSec}s ${modeTag} -> ${endOffset})`,
         resolution: `${mp4Result.width}x${mp4Result.height}`,
+        nativeResolution: `${mp4Result.nativeWidth}x${mp4Result.nativeHeight}`,
+        scaleFactor: mp4Result.scaleFactor,
+        clipDurationSec: mp4Result.durationSec,
+        realtimeDurationSec: mp4Result.realtimeDurationSec,
+        exportMode: mp4Result.exportMode,
+        inputTimeline: inputTimeline.length > 0 ? inputTimeline : undefined,
         width: mp4Result.width,
         height: mp4Result.height,
       },
@@ -3465,18 +3576,22 @@ export class PlaytestStudioUI {
 
   private async handleSendVideoToChat(): Promise<void> {
     this.setDockBusy(true, 'send');
+    const isInspection = this.dvrExportMode === 'inspection';
+    const clipDesc = isInspection
+      ? `${Math.min(this.dvrDurationSec, INSPECTION_MAX_REALTIME_SEC)}s 60Hz inspection clip`
+      : `${this.dvrDurationSec}s DVR clip`;
 
     try {
-      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s DVR clip (.mp4)...`, 2200);
+      StudioNotifier.info(`Exporting ${clipDesc} (.mp4)...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('send');
       const res = await sendBugToChat(payload);
       StudioNotifier.success(
-        `Sent ${this.dvrDurationSec}s DVR MP4 "${res.filename || filename}" (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag}) to chat.`
+        `Sent ${clipDesc} "${res.filename || filename}" (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag}) to chat.`
       );
       this.clearComposer();
     } catch (err: any) {
       StudioNotifier.error(
-        `Failed to encode or send ${this.dvrDurationSec}s DVR MP4`,
+        `Failed to encode or send ${clipDesc}`,
         err?.message || String(err)
       );
     } finally {
@@ -3486,20 +3601,26 @@ export class PlaytestStudioUI {
 
   private async handleAttachVideoToChat(): Promise<void> {
     this.setDockBusy(true, 'attach');
+    const isInspection = this.dvrExportMode === 'inspection';
+    const clipDesc = isInspection
+      ? `${Math.min(this.dvrDurationSec, INSPECTION_MAX_REALTIME_SEC)}s 60Hz inspection clip`
+      : `${this.dvrDurationSec}s DVR clip`;
 
     try {
-      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s DVR clip (.mp4) to attach...`, 2200);
+      StudioNotifier.info(`Exporting ${clipDesc} (.mp4) to attach...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('attach');
       const res = await attachBugToChat(payload);
       const logsSuffix = this.includeLogs ? ' + Logs' : '';
-      this.attachedSummary = `${this.dvrDurationSec}s Clip${logsSuffix}`;
+      this.attachedSummary = isInspection
+        ? `60Hz Inspect Clip${logsSuffix}`
+        : `${this.dvrDurationSec}s Clip${logsSuffix}`;
       StudioNotifier.success(
-        `Attached ${this.dvrDurationSec}s DVR MP4 "${res.filename || filename}" (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag}).`
+        `Attached ${clipDesc} "${res.filename || filename}" (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag}).`
       );
       this.clearComposer();
     } catch (err: any) {
       StudioNotifier.error(
-        `Failed to attach ${this.dvrDurationSec}s DVR MP4`,
+        `Failed to attach ${clipDesc}`,
         err?.message || String(err)
       );
     } finally {
@@ -3512,16 +3633,20 @@ export class PlaytestStudioUI {
       return;
     }
     this.setDockBusy(true, 'download');
+    const isInspection = this.dvrExportMode === 'inspection';
+    const clipDesc = isInspection
+      ? `${Math.min(this.dvrDurationSec, INSPECTION_MAX_REALTIME_SEC)}s 60Hz inspection clip`
+      : `${this.dvrDurationSec}s DVR clip`;
 
     try {
-      StudioNotifier.info(`Exporting ${this.dvrDurationSec}s DVR clip (.mp4) to save...`, 2200);
+      StudioNotifier.info(`Exporting ${clipDesc} (.mp4) to save...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('download');
       const saved = await saveCapture(payload);
       const finalName = saved.filename || filename;
       this.pendingCaptureSave = {
         sourcePath: saved.filePath,
         filename: finalName,
-        summaryLabel: `${this.dvrDurationSec}s DVR MP4 (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag})`,
+        summaryLabel: `${clipDesc} (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag})`,
       };
       dismissKitTooltips(document);
       await this.captureSavePicker.open({
@@ -3532,7 +3657,7 @@ export class PlaytestStudioUI {
     } catch (err: any) {
       this.pendingCaptureSave = null;
       StudioNotifier.error(
-        `Failed to save ${this.dvrDurationSec}s DVR MP4`,
+        `Failed to save ${clipDesc}`,
         err?.message || String(err)
       );
     } finally {

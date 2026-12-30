@@ -15,7 +15,7 @@
  */
 
 import type { CapturedAudioTrack, DvrVideoTrack, RawMuxVideoChunk } from './Mp4Encoder.ts';
-import type { RunnerChildMessage, RunnerParentMessage } from '../runner/types.ts';
+import type { RunnerChildMessage, RunnerInputEvent, RunnerParentMessage } from '../runner/types.ts';
 
 export interface WasmRunnerCallbacks {
   onFrameRecorded?: () => void;
@@ -72,6 +72,7 @@ export class WasmRunner {
   private dvrVideoTrack: DvrVideoTrack | null = null;
   private dvrEncoderError = '';
   private dvrAudio: CapturedAudioTrack | null = null;
+  private dvrInputEvents: RunnerInputEvent[] = [];
   private dvrSyncSeq = 0;
   private pendingSyncResolvers = new Map<number, () => void>();
   private firstSyncResolver: (() => void) | null = null;
@@ -135,6 +136,10 @@ export class WasmRunner {
     return this.dvrAudio;
   }
 
+  public getDvrInputEvents(): RunnerInputEvent[] {
+    return this.dvrInputEvents;
+  }
+
   /**
    * Mounts the loopback-hosted `/playtest/runner?...` endpoint inside a child `<iframe>`.
    * Frames and H.264 DVR slabs cross origin boundaries via zero-copy `postMessage` Transferables,
@@ -152,6 +157,7 @@ export class WasmRunner {
     this.dvrVideoTrack = null;
     this.dvrEncoderError = '';
     this.dvrAudio = null;
+    this.dvrInputEvents = [];
     this.clearConsoleLogs();
     this.paused = false;
     this.callbacks.onStateChange?.('loading');
@@ -245,6 +251,9 @@ export class WasmRunner {
       this.dvrVideoTrack = {
         width: vt.width,
         height: vt.height,
+        nativeWidth: vt.nativeWidth ?? vt.width,
+        nativeHeight: vt.nativeHeight ?? vt.height,
+        scaleFactor: vt.scaleFactor ?? 1,
         codec: vt.codec || 'avc1',
         framerate: vt.framerate || 60,
         chunks: unpacked,
@@ -252,6 +261,10 @@ export class WasmRunner {
       this.callbacks.onFrameRecorded?.();
     } else if (data.videoTrack === null) {
       this.dvrVideoTrack = null;
+    }
+
+    if (Array.isArray(data.inputEvents)) {
+      this.dvrInputEvents = data.inputEvents;
     }
 
     if (
@@ -491,6 +504,7 @@ export class WasmRunner {
     this.dvrVideoTrack = null;
     this.dvrEncoderError = '';
     this.dvrAudio = null;
+    this.dvrInputEvents = [];
     if (this.iframe) {
       this.iframe.src = 'about:blank';
       this.iframe.remove();

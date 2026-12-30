@@ -203,4 +203,26 @@ test('ViewportBounds: detectActiveViewportBounds crops transparent and black let
   }
   const blackCrop = detectActiveViewportBounds(blackRgba, fullW, fullH);
   assert.deepEqual(blackCrop, { x: 0, y: gameY, width: fullW, height: gameH });
+
+  // 3. Centered retro 320x224 viewport inside padded 1610x1894 side-pane canvas
+  const paneW = 1610;
+  const paneH = 1894;
+  const retroX = 645;
+  const retroY = 835;
+  const retroW = 320;
+  const retroH = 224;
+  const paddedRgba = new Uint8ClampedArray(paneW * paneH * 4);
+  for (let i = 0; i < paneW * paneH; i++) {
+    paddedRgba[i * 4 + 3] = 255;
+  }
+  for (let y = retroY; y < retroY + retroH; y++) {
+    for (let x = retroX; x < retroX + retroW; x++) {
+      const idx = (y * paneW + x) * 4;
+      paddedRgba[idx] = 40;
+      paddedRgba[idx + 1] = 180;
+      paddedRgba[idx + 2] = 90;
+    }
+  }
+  const retroCrop = detectActiveViewportBounds(paddedRgba, paneW, paneH);
+  assert.deepEqual(retroCrop, { x: retroX, y: retroY, width: retroW, height: retroH });
 });
