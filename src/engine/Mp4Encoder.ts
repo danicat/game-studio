@@ -207,6 +207,45 @@ export function toEvenDimension(n: number, min = 16): number {
 }
 
 /**
+ * Resolves the `[startIndex, endIndex]` frame range for a DVR clip export.
+ * Anchors annotated exports to the annotated frame and falls back `startIndex`
+ * cleanly whenever `trimStartIndex > endIndex` (avoiding silent 1-frame collapse)
+ * or when inspection mode exceeds the 600-frame budget.
+ */
+export function resolveDvrExportRange(params: {
+  totalFrames: number;
+  trimStartIndex: number;
+  trimEndIndex: number;
+  hasAnnotations: boolean;
+  annotatedIndex: number | null;
+  activeIndex: number;
+  exportMode: DvrExportMode;
+}): { startIndex: number; endIndex: number } {
+  const last = Math.max(0, Math.floor(params.totalFrames) - 1);
+  const rawEnd = params.hasAnnotations
+    ? (params.annotatedIndex ?? params.activeIndex)
+    : params.trimEndIndex;
+  const endIndex = Math.max(0, Math.min(last, Math.floor(rawEnd)));
+
+  const rawStart = Math.max(0, Math.floor(params.trimStartIndex));
+  let startIndex: number;
+  if (rawStart > endIndex) {
+    startIndex =
+      params.exportMode === 'inspection'
+        ? Math.max(0, endIndex - INSPECTION_MAX_FRAMES + 1)
+        : 0;
+  } else if (
+    params.exportMode === 'inspection' &&
+    endIndex - rawStart + 1 > INSPECTION_MAX_FRAMES
+  ) {
+    startIndex = Math.max(0, endIndex - INSPECTION_MAX_FRAMES + 1);
+  } else {
+    startIndex = rawStart;
+  }
+  return { startIndex, endIndex };
+}
+
+/**
  * Aligns recorded stereo PCM samples to `[windowStartMs .. windowStartMs + windowDurationSec * 1000]`.
  * Returns `null` when the sliced window contains only digital silence.
  */

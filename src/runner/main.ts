@@ -636,6 +636,33 @@ function bootRunner(): void {
     return cropBlitCtx;
   }
 
+  function prepareCroppedFrameSource(
+    canvas: HTMLCanvasElement,
+    crop: ViewportCropBounds,
+    targetW: number,
+    targetH: number
+  ): CanvasImageSource | null {
+    const needsCropBlit =
+      crop.x !== 0 ||
+      crop.y !== 0 ||
+      crop.width !== targetW ||
+      crop.height !== targetH ||
+      canvas.width !== targetW ||
+      canvas.height !== targetH;
+    if (!needsCropBlit) {
+      return canvas;
+    }
+    const bCtx = ensureCropBlitCanvas(targetW, targetH);
+    if (!bCtx || !cropBlitCanvas) {
+      return null;
+    }
+    bCtx.fillStyle = '#090D16';
+    bCtx.fillRect(0, 0, targetW, targetH);
+    const { dx, dy, dw, dh } = computeBlitDestRect(crop.width, crop.height, targetW, targetH);
+    bCtx.drawImage(canvas, crop.x, crop.y, crop.width, crop.height, dx, dy, dw, dh);
+    return cropBlitCanvas;
+  }
+
   async function selectLiveH264Config(width: number, height: number): Promise<VideoEncoderConfig> {
     const bitrate = Math.round(Math.max(3_000_000, Math.min(10_000_000, width * height * TARGET_FPS * 0.1)));
     const codecs = getH264CodecCandidates(width, height, TARGET_FPS, LIVE_H264_PROFILES);
@@ -851,26 +878,8 @@ function bootRunner(): void {
     captureClockUs += deltaUs;
     pollGamepadInputs();
 
-    const targetW = activeEncWidth;
-    const targetH = activeEncHeight;
-    const needsCropBlit =
-      crop.x !== 0 ||
-      crop.y !== 0 ||
-      crop.width !== targetW ||
-      crop.height !== targetH ||
-      canvas.width !== targetW ||
-      canvas.height !== targetH;
-
-    let frameSource: CanvasImageSource = canvas;
-    if (needsCropBlit) {
-      const bCtx = ensureCropBlitCanvas(targetW, targetH);
-      if (!bCtx || !cropBlitCanvas) return;
-      bCtx.fillStyle = '#090D16';
-      bCtx.fillRect(0, 0, targetW, targetH);
-      const { dx, dy, dw, dh } = computeBlitDestRect(crop.width, crop.height, targetW, targetH);
-      bCtx.drawImage(canvas, crop.x, crop.y, crop.width, crop.height, dx, dy, dw, dh);
-      frameSource = cropBlitCanvas;
-    }
+    const frameSource = prepareCroppedFrameSource(canvas, crop, activeEncWidth, activeEncHeight);
+    if (!frameSource) return;
 
     let vf: VideoFrame | null = null;
     try {
@@ -929,28 +938,10 @@ function bootRunner(): void {
         const { crop } = ensureActiveCrop(activeCanvas);
         const targetW = activeEncWidth > 0 ? activeEncWidth : crop.width;
         const targetH = activeEncHeight > 0 ? activeEncHeight : crop.height;
-        const needsScaleOrCropBlit =
-          crop.x !== 0 ||
-          crop.y !== 0 ||
-          crop.width !== targetW ||
-          crop.height !== targetH ||
-          activeCanvas.width !== targetW ||
-          activeCanvas.height !== targetH;
-        let liveBitmap: ImageBitmap;
-        if (needsScaleOrCropBlit) {
-          const bCtx = ensureCropBlitCanvas(targetW, targetH);
-          if (bCtx && cropBlitCanvas) {
-            bCtx.fillStyle = '#090D16';
-            bCtx.fillRect(0, 0, targetW, targetH);
-            const { dx, dy, dw, dh } = computeBlitDestRect(crop.width, crop.height, targetW, targetH);
-            bCtx.drawImage(activeCanvas, crop.x, crop.y, crop.width, crop.height, dx, dy, dw, dh);
-            liveBitmap = await createImageBitmap(cropBlitCanvas);
-          } else {
-            liveBitmap = await createImageBitmap(activeCanvas, crop.x, crop.y, crop.width, crop.height);
-          }
-        } else {
-          liveBitmap = await createImageBitmap(activeCanvas);
-        }
+        const frameSource = prepareCroppedFrameSource(activeCanvas, crop, targetW, targetH);
+        const liveBitmap = frameSource
+          ? await createImageBitmap(frameSource)
+          : await createImageBitmap(activeCanvas, crop.x, crop.y, crop.width, crop.height);
         transfer.push(liveBitmap);
         liveFrame = {
           bitmap: liveBitmap,

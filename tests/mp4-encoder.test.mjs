@@ -18,6 +18,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   toEvenDimension,
+  resolveDvrExportRange,
   sliceAudioForWindow,
   sliceDvrVideoTrackForWindow,
   retimeChunksForInspection,
@@ -739,4 +740,90 @@ test('exportDvrVideoTrackToMp4 trims arbitrary [startIndex, endIndex] sections a
   });
   assert.equal(full120.frameCount, 7200);
   assert.ok(full120.durationSec >= 119.9 && full120.durationSec <= 120.1);
+});
+
+test('resolveDvrExportRange avoids 1-frame collapse when trimStartIndex exceeds annotated frame', () => {
+  // 1. >10s clip (1200f), trimStartIndex=600 from Frame Inspect, user annotated earlier frame 200
+  assert.deepEqual(
+    resolveDvrExportRange({
+      totalFrames: 1200,
+      trimStartIndex: 600,
+      trimEndIndex: 1199,
+      hasAnnotations: true,
+      annotatedIndex: 200,
+      activeIndex: 200,
+      exportMode: 'inspection',
+    }),
+    { startIndex: 0, endIndex: 200 }
+  );
+
+  // 2. >10s clip (1200f), trimStartIndex=900 past annotated frame 800 in inspection mode -> 600 frames ending at 800
+  assert.deepEqual(
+    resolveDvrExportRange({
+      totalFrames: 1200,
+      trimStartIndex: 900,
+      trimEndIndex: 1199,
+      hasAnnotations: true,
+      annotatedIndex: 800,
+      activeIndex: 800,
+      exportMode: 'inspection',
+    }),
+    { startIndex: 201, endIndex: 800 }
+  );
+
+  // 3. Realtime clip where trimStartIndex=500 is past annotated frame 300 -> falls back to 0..300
+  assert.deepEqual(
+    resolveDvrExportRange({
+      totalFrames: 900,
+      trimStartIndex: 500,
+      trimEndIndex: 899,
+      hasAnnotations: true,
+      annotatedIndex: 300,
+      activeIndex: 300,
+      exportMode: 'realtime',
+    }),
+    { startIndex: 0, endIndex: 300 }
+  );
+
+  // 4. Inspection clip with trimStartIndex=0 and annotated frame 800 -> clamps to last 600 frames ending at 800
+  assert.deepEqual(
+    resolveDvrExportRange({
+      totalFrames: 1200,
+      trimStartIndex: 0,
+      trimEndIndex: 1199,
+      hasAnnotations: true,
+      annotatedIndex: 800,
+      activeIndex: 800,
+      exportMode: 'inspection',
+    }),
+    { startIndex: 201, endIndex: 800 }
+  );
+
+  // 5. Valid trimStartIndex <= annotated frame within inspection budget is preserved
+  assert.deepEqual(
+    resolveDvrExportRange({
+      totalFrames: 1200,
+      trimStartIndex: 500,
+      trimEndIndex: 800,
+      hasAnnotations: true,
+      annotatedIndex: 800,
+      activeIndex: 800,
+      exportMode: 'inspection',
+    }),
+    { startIndex: 500, endIndex: 800 }
+  );
+
+  // 6. Unannotated clip respects explicit trimStartIndex..trimEndIndex
+  assert.deepEqual(
+    resolveDvrExportRange({
+      totalFrames: 1200,
+      trimStartIndex: 100,
+      trimEndIndex: 500,
+      hasAnnotations: false,
+      annotatedIndex: null,
+      activeIndex: 200,
+      exportMode: 'realtime',
+    }),
+    { startIndex: 100, endIndex: 500 }
+  );
 });

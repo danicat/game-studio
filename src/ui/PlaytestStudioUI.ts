@@ -116,6 +116,7 @@ import {
   encodeMp4Video,
   exportDvrVideoTrackToMp4,
   computeVideoExportLayout,
+  resolveDvrExportRange,
   sliceInputTimelineForWindow,
   H264FrameScrubber,
   INSPECTION_MAX_FRAMES,
@@ -534,6 +535,25 @@ export class PlaytestStudioUI {
         const count = this.annotator.getShapes().length;
         if (count > this.prevAnnotationCount) {
           this.annotatedDvrIndex = this.activeDvrIndex;
+          const total = this.getDvrTotalFrames();
+          if (total > 0) {
+            const last = total - 1;
+            const targetEnd = Math.max(0, Math.min(last, this.annotatedDvrIndex));
+            this.dvrTrimEndIndex = targetEnd;
+            if (this.dvrTrimStartIndex > targetEnd) {
+              this.dvrTrimStartIndex =
+                this.dvrExportMode === 'inspection'
+                  ? Math.max(0, targetEnd - INSPECTION_MAX_FRAMES + 1)
+                  : 0;
+            } else if (
+              this.dvrExportMode === 'inspection' &&
+              targetEnd - this.dvrTrimStartIndex + 1 > INSPECTION_MAX_FRAMES
+            ) {
+              this.dvrTrimStartIndex = Math.max(0, targetEnd - INSPECTION_MAX_FRAMES + 1);
+            }
+            this.updateDvrScrubberUI();
+            this.syncDockUI();
+          }
         } else if (count === 0 && !this.annotator.canRedo()) {
           this.annotatedDvrIndex = null;
         }
@@ -3030,8 +3050,25 @@ export class PlaytestStudioUI {
     const total = this.getDvrTotalFrames();
     if (this.dvrExportMode === 'inspection') {
       this.captureMode = 'clip';
-      if (total > 0 && this.dvrTrimEndIndex - this.dvrTrimStartIndex + 1 > INSPECTION_MAX_FRAMES) {
-        this.dvrTrimStartIndex = Math.max(0, this.dvrTrimEndIndex - INSPECTION_MAX_FRAMES + 1);
+      if (total > 0) {
+        const hasAnnotations = this.annotator.getShapes().length > 0;
+        const last = total - 1;
+        const anchorEnd = Math.max(
+          0,
+          Math.min(
+            last,
+            hasAnnotations ? (this.annotatedDvrIndex ?? this.activeDvrIndex) : this.dvrTrimEndIndex
+          )
+        );
+        if (hasAnnotations) {
+          this.dvrTrimEndIndex = anchorEnd;
+        }
+        if (
+          this.dvrTrimStartIndex > anchorEnd ||
+          anchorEnd - this.dvrTrimStartIndex + 1 > INSPECTION_MAX_FRAMES
+        ) {
+          this.dvrTrimStartIndex = Math.max(0, anchorEnd - INSPECTION_MAX_FRAMES + 1);
+        }
       }
     }
     this.updateDvrScrubberUI();
@@ -3051,13 +3088,15 @@ export class PlaytestStudioUI {
     totalFrames: number,
     hasAnnotations: boolean
   ): { startIndex: number; endIndex: number } {
-    const last = Math.max(0, totalFrames - 1);
-    const rawEnd = hasAnnotations
-      ? (this.annotatedDvrIndex ?? this.activeDvrIndex)
-      : this.dvrTrimEndIndex;
-    const endIndex = Math.max(0, Math.min(last, rawEnd));
-    const startIndex = Math.max(0, Math.min(endIndex, this.dvrTrimStartIndex));
-    return { startIndex, endIndex };
+    return resolveDvrExportRange({
+      totalFrames,
+      trimStartIndex: this.dvrTrimStartIndex,
+      trimEndIndex: this.dvrTrimEndIndex,
+      hasAnnotations,
+      annotatedIndex: this.annotatedDvrIndex,
+      activeIndex: this.activeDvrIndex,
+      exportMode: this.dvrExportMode,
+    });
   }
 
   public async scrubToDvrFrame(index: number): Promise<void> {
@@ -3603,8 +3642,11 @@ export class PlaytestStudioUI {
     this.syncDockUI();
   }
 
-  private getClipDescription(titleCase = false): string {
-    const trimmedSec = this.getDvrTrimDurationSec();
+  private getClipDescription(titleCase = false, overrideSec?: number | null): string {
+    const trimmedSec =
+      typeof overrideSec === 'number' && Number.isFinite(overrideSec)
+        ? overrideSec
+        : this.getDvrTrimDurationSec();
     if (this.dvrExportMode === 'inspection') {
       const sec =
         trimmedSec !== null ? Math.min(trimmedSec, INSPECTION_MAX_REALTIME_SEC) : null;
@@ -3778,11 +3820,15 @@ export class PlaytestStudioUI {
 
   private async handleSendVideoToChat(): Promise<void> {
     this.setDockBusy(true, 'send');
-    const clipDesc = this.getClipDescription();
+    let clipDesc = this.getClipDescription();
 
     try {
       StudioNotifier.info(`Exporting ${clipDesc} (.mp4)...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('send');
+      clipDesc = this.getClipDescription(
+        false,
+        mp4Result.exportMode === 'inspection' ? mp4Result.realtimeDurationSec : mp4Result.durationSec
+      );
       const res = await sendBugToChat(payload);
       StudioNotifier.success(
         `Sent ${clipDesc} "${res.filename || filename}" (${mp4Result.frameCount} frames @ ${mp4Result.fps}fps${audioTag}) to chat.`
@@ -3801,11 +3847,15 @@ export class PlaytestStudioUI {
   private async handleAttachVideoToChat(): Promise<void> {
     this.setDockBusy(true, 'attach');
     const isInspection = this.dvrExportMode === 'inspection';
-    const clipDesc = this.getClipDescription();
+    let clipDesc = this.getClipDescription();
 
     try {
       StudioNotifier.info(`Exporting ${clipDesc} (.mp4) to attach...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('attach');
+      clipDesc = this.getClipDescription(
+        false,
+        mp4Result.exportMode === 'inspection' ? mp4Result.realtimeDurationSec : mp4Result.durationSec
+      );
       const res = await attachBugToChat(payload);
       const logsSuffix = this.includeLogs ? ' + Logs' : '';
       this.attachedSummary = isInspection
@@ -3830,11 +3880,15 @@ export class PlaytestStudioUI {
       return;
     }
     this.setDockBusy(true, 'download');
-    const clipDesc = this.getClipDescription();
+    let clipDesc = this.getClipDescription();
 
     try {
       StudioNotifier.info(`Exporting ${clipDesc} (.mp4) to save...`, 2200);
       const { filename, audioTag, mp4Result, payload } = await this.exportVideoBugPayload('download');
+      clipDesc = this.getClipDescription(
+        false,
+        mp4Result.exportMode === 'inspection' ? mp4Result.realtimeDurationSec : mp4Result.durationSec
+      );
       const saved = await saveCapture(payload);
       const finalName = saved.filename || filename;
       this.pendingCaptureSave = {
