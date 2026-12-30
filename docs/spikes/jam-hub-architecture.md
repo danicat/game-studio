@@ -44,19 +44,18 @@ flowchart LR
 
 Three collections cover the full v1 lifecycle:
 
-- **`jams/{jamId}`**: `slug`, `title`, `theme`, `status` (`draft | registration | active | voting | closed`), `joinCodeHash`, `announcement`, `announcementUpdatedAt`, `startsAt`, `endsAt`, `publicShowcase` (bool), `createdAt`.
+- **`jams/{jamId}`**: `slug`, `title`, `theme`, `status` (`draft | registration | active | voting | closed`), `joinCodeHash`, `announcement`, `announcementUpdatedAt`, `startsAt`, `endsAt`, `createdAt`.
 - **`jams/{jamId}/entries/{entryId}`** (1:1 attendee/team record with optional embedded submission):
-  - **Attendee fields:** `displayName`, `handle`, `teamName`, `tokenHash` (SHA-256 of per-jam bearer token), `registeredAt`, `lastSeenAt`, `status` (`registered | submitted | disqualified`). Avoid storing personal emails.
+  - **Attendee fields:** `displayName`, `handle` (unique per jam, case-insensitive), `teamName`, `tokenHash` (SHA-256 of per-jam bearer token), `registeredAt`, `lastSeenAt`, `status` (`registered | submitted | disqualified`). Avoid storing personal emails.
   - **Embedded `submission` object (set on deploy/submit):** `title`, `pitch`, `genre`, `controls`, `liveUrl`, `deployTarget` (`cloud_run | hub_hosted`), `repoUrl`, `wasmSha256`, `wasmBytes`, `healthStatus` (`pending | healthy | unreachable`), `lastHealthCheckAt`, `stageOrder`, `demoed` (bool), `submittedAt`, `updatedAt`.
-- **`jams/{jamId}/scores/{scoreId}`**: `entryId`, `judgeEmail`, `criteria` (`fun`, `theme`, `craft`, `presentation`, each 1 to 5), `total`, `comment`, `updatedAt`.
+- **`jams/{jamId}/scores/{scoreId}`** (deterministic `scoreId = sha256(lower(judgeEmail) + ":" + entryId)` so each judge has at most one score per entry): `entryId`, `judgeEmail`, `criteria` (`fun`, `theme`, `craft`, `presentation`, each 1 to 5), `total`, `comment`, `updatedAt`.
 
 ### Authentication and Security Boundary
 
-Three principals interact with `jam.danicat.dev`:
+Two principals interact with `jam.danicat.dev` in v1:
 
-1. **Organizer (Admin):** Authenticated via Google OIDC / Identity-Aware Proxy (IAP) restricted to an explicit allowlist of organizer emails. All `/admin/*` and `/api/v1/admin/*` routes reject requests without a verified organizer identity.
-2. **Attendee Agent (MCP Client):** Registers with the room's **Join Code** announced at kickoff. The Hub issues an opaque per-jam bearer token (`jam_tok_<32-bytes>`) and stores only its SHA-256 hash. The local `game-studio` server writes the token to `${PLUGIN_DATA}/jam-tokens.json` (file mode `0600`) and never prints it in tool output or chat history. Token scopes are limited to `jam:read`, `content:read`, and `submission:write:self`.
-3. **Public Stage Viewer:** Read-only access to the active showcase and leaderboard once the organizer enables `publicShowcase`.
+1. **Organizer / Judge (Admin):** Authenticated via Google OIDC / Identity-Aware Proxy (IAP) restricted to an explicit allowlist of organizer and judge emails. All `/admin/*` and `/api/v1/admin/*` routes—including the Stage Playtest Deck—reject requests without a verified allowlisted identity.
+2. **Attendee Agent (MCP Client):** Registers with the room's **Join Code** announced at kickoff. The Hub issues an opaque per-jam bearer token (`jam_tok_<32-bytes>`) and stores only its SHA-256 hash. The local `game-studio` server writes the token to `${PLUGIN_DATA}/jam-tokens.json` (file mode `0600`) and never prints it in tool output or chat history. Each token is bound to a single jam and entry, granting read access to jam status and workshop docs and write access only to its own entry and submission.
 
 **Core isolation guardrails:**
 - **SSRF-safe URL validation:** `liveUrl` must use `https://`, match an allowlisted host suffix (`*.run.app`, `*.a.run.app`, or `*.games.jam.danicat.dev`), and resolve to a public IP before the Hub runs a 5-second `HEAD`/`GET` liveness check.
@@ -73,23 +72,26 @@ Add four model-callable MCP tools to `game-studio`, all lazy-loaded in `mcp_conf
 | :--- | :--- | :--- | :--- |
 | `jam_register` | Join an active jam and bind the current workspace | `jamSlug`, `joinCode`, `displayName`, `handle`, `teamName`, `hubUrl` (optional) | `jamTitle`, `theme`, `status`, `endsAt`, `entryId`, `workspaceBound` |
 | `jam_status` | Check jam clock, theme, live announcement, and submission health | `workspace` (optional) | `remainingMinutes`, `status`, `announcement`, `submissionStatus`, `liveUrl` |
-| `jam_docs` | Browse and read embedded workshop guides and genre recipes | `action` (`list \| read`), `slug`, `category`, `page` | Catalog list (with current announcement) or paginated Markdown (~6 KB per page) |
+| `jam_docs` | Browse and read embedded workshop guides and genre recipes | `action` (`list \| read`), `slug`, `category` | Catalog list (with current announcement) or full Markdown guide |
 | `jam_deploy` | Compile WASM, deploy to Cloud Run, and submit (or register an existing `liveUrl`) | `workspace`, `pkg`, `title`, `pitch`, `genre`, `controls`, `gcpProject`, `region`, `liveUrl` (optional), `repoUrl` (optional) | `liveUrl`, `healthStatus`, `wasmBytes`, `deployDurationMs`, `entryId` |
 
 ### End-to-End Registration Flow
 
 1. Organizer announces the Jam Slug and Join Code on stage (for example, `gophercon-2026` and `GOPHER42`).
 2. Attendee tells their agent: *"Register me for gophercon-2026 as @alex with join code GOPHER42."*
-3. Agent calls `jam_register`. The local `game-studio` server sends `{joinCode, displayName, handle, teamName}` to `POST /api/v1/jams/{slug}/register`.
-4. Hub validates the join code and registration window, creates the entry document, and returns `{entryId, token, jam}`.
-5. `game-studio` saves `token` in `${PLUGIN_DATA}/jam-tokens.json`, saves the non-secret binding (`hubUrl`, `jamSlug`, `entryId`) in the workspace tier of `mcp-app-kit/settings`, and returns the jam title, theme, and deadline. Re-running `jam_register` is idempotent and updates team metadata without affecting an existing submission.
+3. Agent calls `jam_register`. The local `game-studio` server sends `{joinCode, displayName, handle, teamName}` to `POST /api/v1/jams/{slug}/register` (attaching any existing saved bearer token for that jam in the `Authorization` header).
+4. Hub validates the join code and registration window inside a Firestore transaction:
+   - **New handle (no token):** Creates the entry document and returns `{entryId, token, jam}`.
+   - **Duplicate handle without a valid bearer token:** Rejects with `409 Conflict` so the shared room `joinCode` cannot be used to hijack another attendee's entry.
+   - **Existing valid bearer token:** Updates that attendee's own metadata (`displayName`, `handle`, `teamName`) idempotently without rotating the token or touching an existing submission (still returning `409 Conflict` if changing to a handle owned by another entry).
+5. `game-studio` saves `token` (when issued) in `${PLUGIN_DATA}/jam-tokens.json`, saves the non-secret binding (`hubUrl`, `jamSlug`, `entryId`) in the workspace tier of `mcp-app-kit/settings`, and returns the jam title, theme, and deadline.
 
 ### On-Demand Workshop Content (`jam_docs`)
 
 Workshop guides, rules, and Ebitengine genre recipes (platformer, bullet-heaven, top-down RPG, puzzle) are served on demand instead of bloating system prompts:
 
 - **Progressive disclosure:** `jam_docs(action: "list")` calls `GET /api/v1/jams/{slug}/docs` and returns a compact index of slugs, categories, one-line summaries, and the jam's current `announcement`.
-- **Paginated reads:** `jam_docs(action: "read", slug: "recipe-bullet-heaven", page: 1)` calls `GET /api/v1/jams/{slug}/docs/{docSlug}?page=1` and returns ~6 KB of Markdown per page from the Hub's `//go:embed` content bundle.
+- **Direct guide reads:** `jam_docs(action: "read", slug: "recipe-bullet-heaven")` calls `GET /api/v1/jams/{slug}/docs/{docSlug}` and returns the full Markdown guide from the Hub's `//go:embed` content bundle (each guide is kept concise and scoped to one topic).
 - **Zero CMS overhead:** Organizers maintain guides as plain Markdown files in the `jam-hub` Git repo and push live event updates by editing the single `announcement` field in the Organizer Control Room.
 
 ---
@@ -108,7 +110,7 @@ This is the standard path for Gemini / Google Cloud workshops where attendees ha
    - `game.wasm` (compiled binary)
    - `wasm_exec.js` (matched to the local Go toolchain)
    - `index.html` (responsive 16:9 click-to-boot shell with Web Audio unlock overlay and loading indicator)
-   - `Dockerfile` + tiny static file server setting `Content-Type: application/wasm`, gzip compression, and `Cache-Control: public, max-age=300`
+   - `Dockerfile` (`FROM nginx:alpine`) + minimal `nginx.conf` listening on port `8080`, serving `Content-Type: application/wasm`, gzip compression, and `Cache-Control: public, max-age=300`
 4. **Deploy to Cloud Run:**
    ```bash
    gcloud run deploy jam-<slug>-<handle> \
@@ -138,7 +140,7 @@ For short drop-in community meetups where attendees do not have GCP billing acco
 
 ## 4. Organizer Admin Dashboard and Stage Playtest Platform
 
-The Jam Hub web app exposes two focused views that refresh automatically every 5–10 seconds via standard JSON polling (`GET /api/v1/admin/jams/{slug}/snapshot`).
+The Jam Hub web app exposes three focused views under `/admin/jams/{slug}/*` (all behind organizer/judge IAP) that refresh automatically every 5–10 seconds via standard JSON polling (`GET /api/v1/admin/jams/{slug}/snapshot`).
 
 ### Organizer Control Room (`/admin/jams/{slug}`)
 
@@ -147,19 +149,23 @@ The Jam Hub web app exposes two focused views that refresh automatically every 5
 - **Pre-stage health sweep:** One button re-probes every submitted `liveUrl` before demos start to catch broken links and warm up Cloud Run instances.
 - **Stage queue:** Reorderable playlist of healthy submissions with a `Demoed` toggle to track presentation progress.
 
-### Stage Playtest Deck and Leaderboard (`/stage/{slug}`)
+### Stage Playtest Deck and Leaderboard (`/admin/jams/{slug}/stage`)
 
 Designed for 1080p conference projectors in high-contrast dark mode:
 
 - **One-click game launch:** Selecting any queued entry loads a full-bleed 16:9 sandboxed iframe backed by the game's live URL.
 - **On-screen controls strip:** Renders the attendee's submitted `controls` summary (for example, `Arrows: Move · Space: Jump · R: Restart`) directly above the canvas so the host can play immediately.
 - **Input and audio controls:** Click-to-boot focus overlay unlocks Web Audio and captures keyboard/gamepad input; `Esc` or the top bar returns focus to stage navigation (`Previous`, `Reset`, `Mute`, `Next`, `Open in New Tab`).
-- **Judge scoring rubric:** Private scoring page (`/admin/jams/{slug}/score`) opened on a judge's laptop or phone (kept off the projector) with 1 to 5 ratings for *Fun*, *Theme*, *Craft*, and *Presentation*.
 - **Leaderboard reveal:** Dedicated podium view (`Top 3` + full ranked table) hidden during demos and revealed on stage when scoring closes.
+
+### Judge Scoring Rubric (`/admin/jams/{slug}/score`)
+
+Private scoring page opened on a judge's laptop or phone (kept off the projector) with 1 to 5 ratings for *Fun*, *Theme*, *Craft*, and *Presentation* plus an optional comment. Submitting calls `PUT /api/v1/admin/jams/{slug}/entries/{entryId}/score`, which derives `judgeEmail` from the verified IAP identity and upserts `jams/{jamId}/scores/{scoreId}` using deterministic `scoreId = sha256(lower(judgeEmail) + ":" + entryId)`.
 
 ### Deferred Beyond v1
 
 To keep Phases 1–3 focused and shippable, the following features are explicitly deferred until after the first live event:
+- **Public post-jam showcase page** (v1 keeps the stage deck behind organizer IAP; an unauthenticated read-only showcase endpoint can be added after the first event).
 - **Attendee QR voting** (v1 uses organizer/judge rubric scoring only).
 - **Custom per-IP / per-token rate limiters** (v1 relies on Cloud Run concurrency caps and join-code gating).
 - **Game thumbnails and screenshot capture** (stage queue uses title, team, genre, and controls).
@@ -207,14 +213,14 @@ flowchart LR
    - **Done when:** Service deploys to Cloud Run, `/healthz` passes, admin routes reject unauthenticated calls, and unit tests cover token hashing and auth middleware.
 
 2. **Card 2 — Attendee Registration, Status, and SSRF-Safe Submission API**
-   - **Scope:** `POST /api/v1/jams/{slug}/register` (join-code validation, idempotent re-register), `GET /api/v1/jams/{slug}/status` (clock, theme, single `announcement`, submission status), `PUT /api/v1/jams/{slug}/entries/me/submission`, and SSRF-safe HTTPS liveness prober for `liveUrl`.
+   - **Scope:** `POST /api/v1/jams/{slug}/register` (join-code validation, token-authenticated idempotent updates, `409 Conflict` on duplicate handles without a valid bearer token), `GET /api/v1/jams/{slug}/status` (clock, theme, single `announcement`, submission status), `PUT /api/v1/jams/{slug}/entries/me/submission`, and SSRF-safe HTTPS liveness prober for `liveUrl`.
    - **Dependencies:** Card 1.
-   - **Done when:** Integration tests verify registration, self-only submission updates, allowlisted URL validation, and health status transitions.
+   - **Done when:** Integration tests verify registration, duplicate-handle `409 Conflict` protection, token-authenticated metadata updates, self-only submission updates, allowlisted URL validation, and health status transitions.
 
 3. **Card 3 — Embedded Workshop Docs API and Starter Content**
-   - **Scope:** `//go:embed` Markdown bundle for workshop guides and Ebitengine genre recipes, plus `GET /api/v1/jams/{slug}/docs` (catalog + jam `announcement`) and `GET /api/v1/jams/{slug}/docs/{docSlug}?page=N` (~6 KB paginated Markdown).
+   - **Scope:** `//go:embed` Markdown bundle for workshop guides and Ebitengine genre recipes, plus `GET /api/v1/jams/{slug}/docs` (catalog + jam `announcement`) and `GET /api/v1/jams/{slug}/docs/{docSlug}` (full Markdown guide).
    - **Dependencies:** Card 1.
-   - **Done when:** List and paginated read endpoints serve embedded guides and surface live jam announcements from Firestore.
+   - **Done when:** List and read endpoints serve embedded guides and surface live jam announcements from Firestore.
 
 ### Phase 2: Attendee Plugin Integration (`game-studio`)
 
@@ -224,7 +230,7 @@ flowchart LR
    - **Done when:** An agent can register, check jam status, and read workshop docs; offline workspaces make zero network calls; and `go test -race ./...` passes.
 
 5. **Card 5 — Automated Cloud Run WASM Bundler and Unified `jam_deploy` Tool**
-   - **Scope:** Reuse `playtest.Service.CompileGoWasm` and `ResolveWasmExecJsPath` to stage `game.wasm`, `wasm_exec.js`, click-to-boot `index.html`, and static `Dockerfile`; run `gcloud` pre-flight checks and `gcloud run deploy`; verify `200 OK`; and auto-submit to Jam Hub. Support passing `liveUrl` directly to bypass local build/deploy.
+   - **Scope:** Reuse `playtest.Service.CompileGoWasm` and `ResolveWasmExecJsPath` to stage `game.wasm`, `wasm_exec.js`, click-to-boot `index.html`, and an `nginx:alpine` `Dockerfile` + `nginx.conf`; run `gcloud` pre-flight checks and `gcloud run deploy`; verify `200 OK`; and auto-submit to Jam Hub. Support passing `liveUrl` directly to bypass local build/deploy.
    - **Dependencies:** Cards 2 and 4.
    - **Done when:** `jam_deploy` deploys `examples/playtest-demo` to a live `*.run.app` URL and registers a `healthy` submission; passing `liveUrl` updates metadata directly; and missing `gcloud` auth fails fast with exact recovery steps.
 
@@ -236,9 +242,9 @@ flowchart LR
    - **Done when:** New registrations, submissions, and health-check results appear automatically in the admin UI within 10 seconds, and organizers can run a pre-stage health sweep.
 
 7. **Card 7 — Stage Playtest Deck, Judge Scoring Rubric, and Live Leaderboard**
-   - **Scope:** Projector-ready `/stage/{slug}` deck with sandboxed 16:9 iframe player, submitted controls strip, keyboard/audio focus handling, reorderable stage queue, separate private judge scoring view (`/admin/jams/{slug}/score`), and podium leaderboard reveal.
+   - **Scope:** Projector-ready `/admin/jams/{slug}/stage` deck with sandboxed 16:9 iframe player, submitted controls strip, keyboard/audio focus handling, reorderable stage queue, separate private judge scoring view (`/admin/jams/{slug}/score`) backed by `PUT /api/v1/admin/jams/{slug}/entries/{entryId}/score` with deterministic `scoreId = sha256(lower(judgeEmail) + ":" + entryId)`, and podium leaderboard reveal aggregated in the admin snapshot.
    - **Dependencies:** Card 6.
-   - **Done when:** Organizer can playtest three submitted WASM games back to back on stage with audio working, score them privately on a separate device, and reveal the ranked leaderboard.
+   - **Done when:** Organizer can playtest three submitted WASM games back to back on stage with audio working, judges can upsert scores idempotently on separate devices without duplicates, and the ranked leaderboard reveals cleanly.
 
 ### Phase 4: Optional Resilience and Polish (Cross-Repo)
 
