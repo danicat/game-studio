@@ -76,7 +76,6 @@ export class WasmRunner {
   private dvrSyncSeq = 0;
   private pendingSyncResolvers = new Map<number, () => void>();
   private inFlightPauseSync: Promise<void> | null = null;
-  private firstSyncResolver: (() => void) | null = null;
 
   private paused = false;
   private muted = false;
@@ -285,10 +284,6 @@ export class WasmRunner {
         this.pendingSyncResolvers.delete(data.requestId);
         resolver();
       }
-    } else if (this.firstSyncResolver) {
-      const resolver = this.firstSyncResolver;
-      this.firstSyncResolver = null;
-      resolver();
     }
   }
 
@@ -400,15 +395,8 @@ export class WasmRunner {
     });
   }
 
-  public syncDvrFromChild(): Promise<void> {
-    if (!this.running || !this.iframe?.contentWindow) {
-      return Promise.resolve();
-    }
-    if (this.inFlightPauseSync) {
-      return this.inFlightPauseSync;
-    }
-    const requestId = ++this.dvrSyncSeq;
-    return new Promise((resolve) => {
+  private createSyncPromise(requestId: number): Promise<void> {
+    return new Promise<void>((resolve) => {
       const timer = window.setTimeout(() => {
         this.pendingSyncResolvers.delete(requestId);
         resolve();
@@ -418,9 +406,20 @@ export class WasmRunner {
         window.clearTimeout(timer);
         resolve();
       });
-
-      this.postToChild({ type: 'REQUEST_DVR_SYNC', requestId });
     });
+  }
+
+  public syncDvrFromChild(): Promise<void> {
+    if (!this.running || !this.iframe?.contentWindow) {
+      return Promise.resolve();
+    }
+    if (this.inFlightPauseSync) {
+      return this.inFlightPauseSync;
+    }
+    const requestId = ++this.dvrSyncSeq;
+    const promise = this.createSyncPromise(requestId);
+    this.postToChild({ type: 'REQUEST_DVR_SYNC', requestId });
+    return promise;
   }
 
   public captureImmediateFrame(): Promise<void> {
@@ -437,16 +436,7 @@ export class WasmRunner {
     this.paused = paused;
     if (paused) {
       const requestId = ++this.dvrSyncSeq;
-      const syncPromise = new Promise<void>((resolve) => {
-        const timer = window.setTimeout(() => {
-          this.pendingSyncResolvers.delete(requestId);
-          resolve();
-        }, DVR_SYNC_TIMEOUT_MS);
-        this.pendingSyncResolvers.set(requestId, () => {
-          window.clearTimeout(timer);
-          resolve();
-        });
-      }).finally(() => {
+      const syncPromise = this.createSyncPromise(requestId).finally(() => {
         if (this.inFlightPauseSync === syncPromise) {
           this.inFlightPauseSync = null;
         }
@@ -518,10 +508,6 @@ export class WasmRunner {
     }
     this.pendingSyncResolvers.clear();
     this.inFlightPauseSync = null;
-    if (this.firstSyncResolver) {
-      this.firstSyncResolver();
-      this.firstSyncResolver = null;
-    }
     this.running = false;
     this.paused = false;
     this.focused = false;

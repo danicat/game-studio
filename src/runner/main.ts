@@ -829,7 +829,7 @@ function bootRunner(): void {
     }
 
     const { crop, locked } = ensureActiveCrop(canvas, force);
-    if (!locked) {
+    if (!locked && activeEncWidth === 0) {
       return;
     }
     ensureLiveEncoder(crop.width, crop.height);
@@ -927,10 +927,30 @@ function bootRunner(): void {
     if (activeCanvas && activeCanvas.width >= 16 && activeCanvas.height >= 16 && typeof createImageBitmap === 'function') {
       try {
         const { crop } = ensureActiveCrop(activeCanvas);
-        const liveBitmap =
-          crop.x !== 0 || crop.y !== 0 || crop.width !== activeCanvas.width || crop.height !== activeCanvas.height
-            ? await createImageBitmap(activeCanvas, crop.x, crop.y, crop.width, crop.height)
-            : await createImageBitmap(activeCanvas);
+        const targetW = activeEncWidth > 0 ? activeEncWidth : crop.width;
+        const targetH = activeEncHeight > 0 ? activeEncHeight : crop.height;
+        const needsScaleOrCropBlit =
+          crop.x !== 0 ||
+          crop.y !== 0 ||
+          crop.width !== targetW ||
+          crop.height !== targetH ||
+          activeCanvas.width !== targetW ||
+          activeCanvas.height !== targetH;
+        let liveBitmap: ImageBitmap;
+        if (needsScaleOrCropBlit) {
+          const bCtx = ensureCropBlitCanvas(targetW, targetH);
+          if (bCtx && cropBlitCanvas) {
+            bCtx.fillStyle = '#090D16';
+            bCtx.fillRect(0, 0, targetW, targetH);
+            const { dx, dy, dw, dh } = computeBlitDestRect(crop.width, crop.height, targetW, targetH);
+            bCtx.drawImage(activeCanvas, crop.x, crop.y, crop.width, crop.height, dx, dy, dw, dh);
+            liveBitmap = await createImageBitmap(cropBlitCanvas);
+          } else {
+            liveBitmap = await createImageBitmap(activeCanvas, crop.x, crop.y, crop.width, crop.height);
+          }
+        } else {
+          liveBitmap = await createImageBitmap(activeCanvas);
+        }
         transfer.push(liveBitmap);
         liveFrame = {
           bitmap: liveBitmap,

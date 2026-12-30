@@ -413,6 +413,8 @@ export class PlaytestStudioUI {
   private activeDvrIndex = 0;
   private dvrTrimStartIndex = 0;
   private dvrTrimEndIndex = 0;
+  private annotatedDvrIndex: number | null = null;
+  private prevAnnotationCount = 0;
   private pauseSyncPromise: Promise<void> | null = null;
   private keypadVisible = false;
   private logsDrawerVisible = false;
@@ -528,7 +530,16 @@ export class PlaytestStudioUI {
       overlayCanvas,
       width: 640,
       height: 360,
-      onHistoryChange: () => this.updateAnnotationControlsUI(),
+      onHistoryChange: () => {
+        const count = this.annotator.getShapes().length;
+        if (count > this.prevAnnotationCount) {
+          this.annotatedDvrIndex = this.activeDvrIndex;
+        } else if (count === 0 && !this.annotator.canRedo()) {
+          this.annotatedDvrIndex = null;
+        }
+        this.prevAnnotationCount = count;
+        this.updateAnnotationControlsUI();
+      },
     });
 
     this.runner = new WasmRunner(this.runnerMountEl, {
@@ -546,7 +557,7 @@ export class PlaytestStudioUI {
         ) {
           const liveCanvas = this.runner.getFrozenCanvas();
           if (liveCanvas && liveCanvas.width > 0 && liveCanvas.height > 0) {
-            this.annotator.loadBaseFromCanvas(liveCanvas);
+            this.loadAnnotatorFromLiveCanvas(liveCanvas);
           }
         }
       },
@@ -801,6 +812,8 @@ export class PlaytestStudioUI {
       this.activeDvrIndex = 0;
       this.dvrTrimStartIndex = 0;
       this.dvrTrimEndIndex = 0;
+      this.annotatedDvrIndex = null;
+      this.prevAnnotationCount = 0;
       this.h264Scrubber.cancel();
       this.annotator.resetHistory();
       this.checkoutDrawerOpen = false;
@@ -1052,6 +1065,8 @@ export class PlaytestStudioUI {
     this.activeDvrIndex = 0;
     this.dvrTrimStartIndex = 0;
     this.dvrTrimEndIndex = 0;
+    this.annotatedDvrIndex = null;
+    this.prevAnnotationCount = 0;
     this.attachedSummary = null;
     this.h264Scrubber.cancel();
     clearCaptureUploadConfig();
@@ -2920,6 +2935,8 @@ export class PlaytestStudioUI {
       }
 
       this.h264Scrubber.cancel();
+      this.annotatedDvrIndex = null;
+      this.prevAnnotationCount = 0;
       this.annotator.resetHistory();
       this.syncContextualStripUI();
       this.annotationStageEl.classList.add('hidden');
@@ -3021,6 +3038,28 @@ export class PlaytestStudioUI {
     this.syncDockUI();
   }
 
+  private loadAnnotatorFromLiveCanvas(liveCanvas: HTMLCanvasElement): void {
+    const videoTrack = this.runner.getDvrVideoTrack();
+    if (videoTrack && videoTrack.width > 0 && videoTrack.height > 0) {
+      this.annotator.loadBaseFromCanvas(liveCanvas, videoTrack.width, videoTrack.height);
+    } else {
+      this.annotator.loadBaseFromCanvas(liveCanvas);
+    }
+  }
+
+  private resolveDvrExportRange(
+    totalFrames: number,
+    hasAnnotations: boolean
+  ): { startIndex: number; endIndex: number } {
+    const last = Math.max(0, totalFrames - 1);
+    const rawEnd = hasAnnotations
+      ? (this.annotatedDvrIndex ?? this.activeDvrIndex)
+      : this.dvrTrimEndIndex;
+    const endIndex = Math.max(0, Math.min(last, rawEnd));
+    const startIndex = Math.max(0, Math.min(endIndex, this.dvrTrimStartIndex));
+    return { startIndex, endIndex };
+  }
+
   public async scrubToDvrFrame(index: number): Promise<void> {
     const videoTrack = this.runner.getDvrVideoTrack();
     if (!videoTrack || videoTrack.chunks.length === 0) {
@@ -3032,7 +3071,7 @@ export class PlaytestStudioUI {
     if (clampedIdx === videoTrack.chunks.length - 1) {
       const liveCanvas = this.runner.getFrozenCanvas();
       if (liveCanvas && liveCanvas.width > 0 && liveCanvas.height > 0) {
-        this.annotator.loadBaseFromCanvas(liveCanvas);
+        this.loadAnnotatorFromLiveCanvas(liveCanvas);
         return;
       }
     }
@@ -3516,7 +3555,7 @@ export class PlaytestStudioUI {
       if (!this.annotator.hasFrozenFrame() || forceSync) {
         const liveCanvas = this.runner.getFrozenCanvas();
         if (liveCanvas && liveCanvas.width > 0 && liveCanvas.height > 0) {
-          this.annotator.loadBaseFromCanvas(liveCanvas);
+          this.loadAnnotatorFromLiveCanvas(liveCanvas);
         } else {
           const videoTrack = this.runner.getDvrVideoTrack();
           if (videoTrack && videoTrack.chunks.length > 0) {
@@ -3588,9 +3627,10 @@ export class PlaytestStudioUI {
     if (videoTrack && videoTrack.chunks.length > 0) {
       const scaleX = baseDims.width > 0 ? videoTrack.width / baseDims.width : 1;
       const scaleY = baseDims.height > 0 ? videoTrack.height / baseDims.height : 1;
-      const last = videoTrack.chunks.length - 1;
-      const endIndex = Math.max(0, Math.min(last, this.dvrTrimEndIndex));
-      const startIndex = Math.max(0, Math.min(endIndex, this.dvrTrimStartIndex));
+      const { startIndex, endIndex } = this.resolveDvrExportRange(
+        videoTrack.chunks.length,
+        shapes.length > 0
+      );
 
       return await exportDvrVideoTrackToMp4({
         videoTrack,
@@ -3692,7 +3732,11 @@ export class PlaytestStudioUI {
       mp4Result.sourceFps
     );
 
-    const relSec = this.getDvrRelativeSec(this.dvrTrimEndIndex);
+    const { endIndex } = this.resolveDvrExportRange(
+      this.getDvrTotalFrames(),
+      this.annotator.getShapes().length > 0
+    );
+    const relSec = this.getDvrRelativeSec(endIndex);
     const endOffset =
       relSec !== null
         ? relSec === 0

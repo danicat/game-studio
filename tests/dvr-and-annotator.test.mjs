@@ -226,3 +226,86 @@ test('ViewportBounds: detectActiveViewportBounds crops transparent and black let
   const retroCrop = detectActiveViewportBounds(paddedRgba, paneW, paneH);
   assert.deepEqual(retroCrop, { x: retroX, y: retroY, width: retroW, height: retroH });
 });
+
+test('BugAnnotator: rescales shapes and history on dimension changes and supports scaled loadBaseFromCanvas', () => {
+  let smoothingFlag = true;
+  let lastDraw = null;
+  const fakeBaseCanvas = {
+    width: 320,
+    height: 224,
+    getContext() {
+      return {
+        set imageSmoothingEnabled(v) { smoothingFlag = v; },
+        get imageSmoothingEnabled() { return smoothingFlag; },
+        clearRect() {},
+        drawImage(src, x, y, w, h) {
+          lastDraw = { src, x, y, w, h };
+        }
+      };
+    }
+  };
+  const annotator = new BugAnnotator({
+    baseCanvas: fakeBaseCanvas,
+    width: 320,
+    height: 224
+  });
+
+  annotator.addShape({
+    id: 'b1',
+    type: 'box',
+    color: '#EF4444',
+    strokeWidth: 3,
+    x: 10,
+    y: 20,
+    width: 40,
+    height: 30
+  });
+  annotator.addShape({
+    id: 'a1',
+    type: 'arrow',
+    color: '#FACC15',
+    strokeWidth: 3,
+    startX: 5,
+    startY: 10,
+    endX: 50,
+    endY: 60
+  });
+  annotator.addShape({
+    id: 'p1',
+    type: 'pen',
+    color: '#06B6D4',
+    strokeWidth: 3,
+    points: [{ x: 12, y: 14 }, { x: 24, y: 28 }]
+  });
+  annotator.addTextAnnotation(100, 50, 'Hitbox');
+
+  // Undo text so redoStack also holds a shape
+  assert.equal(annotator.undo(), true);
+
+  // Load native 320x224 canvas into 3x scaled 960x672 coordinate space
+  const nativeLiveCanvas = { width: 320, height: 224 };
+  annotator.loadBaseFromCanvas(nativeLiveCanvas, 960, 672);
+
+  assert.deepEqual(annotator.getDimensions(), { width: 960, height: 672 });
+  assert.equal(smoothingFlag, false);
+  assert.deepEqual(lastDraw, { src: nativeLiveCanvas, x: 0, y: 0, w: 960, h: 672 });
+
+  const shapes = annotator.getShapes();
+  assert.equal(shapes.length, 3);
+  assert.deepEqual(
+    { x: shapes[0].x, y: shapes[0].y, w: shapes[0].width, h: shapes[0].height },
+    { x: 30, y: 60, w: 120, h: 90 }
+  );
+  assert.deepEqual(
+    { sx: shapes[1].startX, sy: shapes[1].startY, ex: shapes[1].endX, ey: shapes[1].endY },
+    { sx: 15, sy: 30, ex: 150, ey: 180 }
+  );
+  assert.deepEqual(shapes[2].points, [{ x: 36, y: 42 }, { x: 72, y: 84 }]);
+
+  // Redo restores the text annotation at scaled coordinates as well
+  assert.equal(annotator.redo(), true);
+  const afterRedo = annotator.getShapes();
+  assert.equal(afterRedo.length, 4);
+  assert.equal(afterRedo[3].x, 300);
+  assert.equal(afterRedo[3].y, 150);
+});

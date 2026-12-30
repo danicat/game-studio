@@ -110,6 +110,42 @@ function cloneShapeList(shapes: AnnotationShape[]): AnnotationShape[] {
   return shapes.map(cloneShape);
 }
 
+function scaleShape(shape: AnnotationShape, sx: number, sy: number): AnnotationShape {
+  if (shape.type === 'pen') {
+    return {
+      ...shape,
+      points: shape.points.map((p) => ({ x: p.x * sx, y: p.y * sy }))
+    };
+  }
+  if (shape.type === 'arrow') {
+    return {
+      ...shape,
+      startX: shape.startX * sx,
+      startY: shape.startY * sy,
+      endX: shape.endX * sx,
+      endY: shape.endY * sy
+    };
+  }
+  if (shape.type === 'box') {
+    return {
+      ...shape,
+      x: shape.x * sx,
+      y: shape.y * sy,
+      width: shape.width * sx,
+      height: shape.height * sy
+    };
+  }
+  return {
+    ...shape,
+    x: Math.round(shape.x * sx),
+    y: Math.round(shape.y * sy)
+  };
+}
+
+function scaleShapeList(shapes: AnnotationShape[], sx: number, sy: number): AnnotationShape[] {
+  return shapes.map((s) => scaleShape(s, sx, sy));
+}
+
 export interface BugAnnotatorOptions {
   baseCanvas?: HTMLCanvasElement | null;
   overlayCanvas?: HTMLCanvasElement | null;
@@ -185,6 +221,24 @@ export class BugAnnotator {
   public setDimensions(width: number, height: number): void {
     if (width <= 0 || height <= 0) {
       throw new Error(`[BugAnnotator] Invalid dimensions: ${width}x${height}`);
+    }
+    const prevWidth = this.width;
+    const prevHeight = this.height;
+    if (prevWidth > 0 && prevHeight > 0 && (prevWidth !== width || prevHeight !== height)) {
+      const sx = width / prevWidth;
+      const sy = height / prevHeight;
+      if (this.shapes.length > 0) {
+        this.shapes = scaleShapeList(this.shapes, sx, sy);
+      }
+      if (this.undoStack.length > 0) {
+        this.undoStack = this.undoStack.map((list) => scaleShapeList(list, sx, sy));
+      }
+      if (this.redoStack.length > 0) {
+        this.redoStack = this.redoStack.map((list) => scaleShapeList(list, sx, sy));
+      }
+      if (this.draftShape) {
+        this.draftShape = scaleShape(this.draftShape, sx, sy);
+      }
     }
     this.width = width;
     this.height = height;
@@ -291,21 +345,13 @@ export class BugAnnotator {
   /**
    * Synchronously copies a source canvas onto the base frozen-frame canvas.
    */
-  public loadBaseFromCanvas(sourceCanvas: HTMLCanvasElement): void {
+  public loadBaseFromCanvas(sourceCanvas: HTMLCanvasElement, width?: number, height?: number): void {
     if (!this.baseCanvas) {
       throw new Error('[BugAnnotator] No baseCanvas configured to receive snapshot.');
     }
-    if (sourceCanvas.width > 0 && sourceCanvas.height > 0) {
-      this.setDimensions(sourceCanvas.width, sourceCanvas.height);
-    }
-    const ctx = this.baseCanvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('[BugAnnotator] Failed to acquire 2D context on baseCanvas.');
-    }
-    ctx.clearRect(0, 0, this.width, this.height);
-    ctx.drawImage(sourceCanvas, 0, 0, this.width, this.height);
-    this.hasBaseSnapshot = true;
-    this.renderOverlay();
+    const targetW = width && width > 0 ? width : sourceCanvas.width || this.width;
+    const targetH = height && height > 0 ? height : sourceCanvas.height || this.height;
+    this.drawBaseImageSource(sourceCanvas, targetW, targetH);
   }
 
   private drawBaseImageSource(
@@ -318,6 +364,7 @@ export class BugAnnotator {
     if (!ctx) {
       throw new Error('[BugAnnotator] Failed to acquire 2D context on baseCanvas.');
     }
+    ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, targetW, targetH);
     ctx.drawImage(source, 0, 0, targetW, targetH);
     this.hasBaseSnapshot = true;
