@@ -16,7 +16,11 @@
 
 import { detectActiveViewportBounds, type ViewportCropBounds } from '../engine/ViewportBounds.ts';
 import { getH264CodecCandidates, LIVE_H264_PROFILES } from '../engine/H264Profiles.ts';
-import { computeIntegerScaleFactor, toEvenDimension } from '../engine/Mp4Encoder.ts';
+import {
+  computeIntegerScaleFactor,
+  toEvenDimension,
+  type DvrInputEvent,
+} from '../engine/Mp4Encoder.ts';
 import {
   buildWasmFetchInit,
   computeBlitDestRect,
@@ -24,7 +28,6 @@ import {
   type RunnerBootstrapConfig,
   type RunnerChildMessage,
   type RunnerDecoderConfigRecord,
-  type RunnerInputEvent,
   type RunnerParentMessage,
   type RunnerTransferredAudioTrack,
   type RunnerTransferredFrame,
@@ -441,9 +444,17 @@ function bootRunner(): void {
   let framesSinceKey = 0;
   let forceNextKeyFrame = true;
 
-  const inputEvents: RunnerInputEvent[] = [];
+  const inputEvents: DvrInputEvent[] = [];
+  const heldKeys = new Set<string>();
   const gamepadButtonState = new Map<string, boolean>();
   const MAX_INPUT_EVENTS = 4000;
+
+  function trimInputEvents(nowMs: number): void {
+    const minTsMs = nowMs - MAX_AUDIO_SECONDS * 1000;
+    while (inputEvents.length > MAX_INPUT_EVENTS || (inputEvents.length > 0 && inputEvents[0].timestampMs < minTsMs)) {
+      inputEvents.shift();
+    }
+  }
 
   function recordInputEvent(type: 'down' | 'up', control: string): void {
     if (tornDown || window.__PLAYTEST_PAUSED__ || !control) {
@@ -451,10 +462,23 @@ function bootRunner(): void {
     }
     const tsMs = captureClockUs / 1000;
     inputEvents.push({ timestampMs: tsMs, type, control });
-    const minTsMs = tsMs - MAX_AUDIO_SECONDS * 1000;
-    while (inputEvents.length > MAX_INPUT_EVENTS || (inputEvents.length > 0 && inputEvents[0].timestampMs < minTsMs)) {
-      inputEvents.shift();
+    trimInputEvents(tsMs);
+  }
+
+  function releaseHeldInputs(): void {
+    if (tornDown) return;
+    const tsMs = captureClockUs / 1000;
+    for (const control of heldKeys) {
+      inputEvents.push({ timestampMs: tsMs, type: 'up', control });
     }
+    heldKeys.clear();
+    for (const [key, pressed] of gamepadButtonState) {
+      if (pressed) {
+        inputEvents.push({ timestampMs: tsMs, type: 'up', control: key });
+      }
+    }
+    gamepadButtonState.clear();
+    trimInputEvents(tsMs);
   }
 
   function pollGamepadInputs(): void {
@@ -552,6 +576,9 @@ function bootRunner(): void {
     return { crop: { x: cropX, y: cropY, width: cropW, height: cropH }, found: true };
   }
 
+  const CROP_PROBE_INTERVAL = 5;
+  const CROP_PROBE_MAX_FRAMES = 120;
+
   function ensureActiveCrop(canvas: HTMLCanvasElement): { crop: ViewportCropBounds; locked: boolean } {
     if (canvas.width !== lastCanvasW || canvas.height !== lastCanvasH) {
       lastCanvasW = canvas.width;
@@ -563,12 +590,14 @@ function bootRunner(): void {
     if (activeCropLocked && activeCrop) {
       return { crop: activeCrop, locked: true };
     }
-    // Probe every frame until the first non-blank game frame locks the true active viewport,
-    // preventing the encoder from locking onto a padded side-pane canvas during boot.
-    const probe = detectActiveCrop(canvas);
-    activeCrop = probe.crop;
-    if (probe.found || cropProbeFrames >= 60) {
-      activeCropLocked = true;
+    // Probe every 5 frames (up to 120 frames / ~2s boot grace window) until the first
+    // non-blank game frame locks the true active viewport without stalling every boot frame.
+    if (!activeCrop || cropProbeFrames % CROP_PROBE_INTERVAL === 0 || cropProbeFrames >= CROP_PROBE_MAX_FRAMES) {
+      const probe = detectActiveCrop(canvas);
+      activeCrop = probe.crop;
+      if (probe.found || cropProbeFrames >= CROP_PROBE_MAX_FRAMES) {
+        activeCropLocked = true;
+      }
     }
     cropProbeFrames++;
     return { crop: activeCrop, locked: activeCropLocked };
@@ -1001,6 +1030,7 @@ function bootRunner(): void {
     audioChunks.length = 0;
     audioBufferedSamples = 0;
     inputEvents.length = 0;
+    heldKeys.clear();
     gamepadButtonState.clear();
     for (const ctx of audioContexts) {
       try {
@@ -1085,6 +1115,7 @@ function bootRunner(): void {
         e.preventDefault();
         e.stopPropagation();
         if (!window.__PLAYTEST_PAUSED__) {
+          releaseHeldInputs();
           captureLiveVideoFrame(performance.now(), true);
           lastCapturedRafMs = -1;
           forceNextKeyFrame = true;
@@ -1094,7 +1125,11 @@ function bootRunner(): void {
         return;
       }
       if (!e.repeat) {
-        recordInputEvent('down', e.code || e.key);
+        const control = e.code || e.key;
+        if (!window.__PLAYTEST_PAUSED__ && control) {
+          heldKeys.add(control);
+        }
+        recordInputEvent('down', control);
       }
       if (
         e.code === 'Space' ||
@@ -1116,7 +1151,9 @@ function bootRunner(): void {
       if (e.code === 'F8' || e.code === 'Backquote') {
         return;
       }
-      recordInputEvent('up', e.code || e.key);
+      const control = e.code || e.key;
+      heldKeys.delete(control);
+      recordInputEvent('up', control);
     },
     { capture: true }
   );
@@ -1127,6 +1164,7 @@ function bootRunner(): void {
     syncAudioState();
   });
   window.addEventListener('blur', () => {
+    releaseHeldInputs();
     postToParent({ type: 'FOCUS_CHANGE', focused: false });
   });
   window.addEventListener(
@@ -1163,6 +1201,7 @@ function bootRunner(): void {
         window.__PLAYTEST_PAUSED__ = nextPaused;
         syncAudioState();
         if (nextPaused && !wasPaused) {
+          releaseHeldInputs();
           if (lastCapturedRafMs >= 0) {
             captureLiveVideoFrame(performance.now(), true);
           }

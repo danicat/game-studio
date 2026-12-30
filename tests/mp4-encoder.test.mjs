@@ -446,3 +446,196 @@ test('sliceInputTimelineForWindow formats held controls and in-window transition
     '0.50s (f30): Space up',
   ]);
 });
+
+test('exportDvrVideoTrackToMp4 preserves inline annotations on 10s (600-frame) inspection clips', async () => {
+  const avcDescription = new Uint8Array([
+    1, 0x42, 0xe0, 0x2a, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xe0, 0x2a, 0x01, 0x00, 0x02, 0x68, 0xce,
+  ]);
+  const cfg = {
+    codec: 'avc1.42e02a',
+    codedWidth: 640,
+    codedHeight: 448,
+    description: avcDescription,
+  };
+  const frameUs = 16_667;
+  const chunks = [];
+  for (let i = 0; i < 600; i++) {
+    const isKey = i % 30 === 0;
+    chunks.push({
+      data: new Uint8Array([0x00, 0x00, 0x00, 0x04, isKey ? 0x65 : 0x41, i & 0xff, (i >> 8) & 0xff, 0x22]),
+      type: isKey ? 'key' : 'delta',
+      timestampUs: i * frameUs,
+      durationUs: frameUs,
+      decoderConfig: isKey ? cfg : undefined,
+    });
+  }
+
+  const savedGlobals = {
+    document: globalThis.document,
+    VideoDecoder: globalThis.VideoDecoder,
+    VideoEncoder: globalThis.VideoEncoder,
+    VideoFrame: globalThis.VideoFrame,
+    EncodedVideoChunk: globalThis.EncodedVideoChunk,
+  };
+
+  let annotationDrawn = false;
+  let encodedAnnotatedFrames = 0;
+  let totalEncodedFrames = 0;
+
+  try {
+    globalThis.document = {
+      createElement(tag) {
+        assert.equal(tag, 'canvas');
+        return {
+          width: 0,
+          height: 0,
+          annotated: false,
+          getContext(type) {
+            assert.equal(type, '2d');
+            return {
+              imageSmoothingEnabled: true,
+              fillStyle: '',
+              fillRect: () => {
+                this.annotated = false;
+              },
+              drawImage: () => {},
+              save: () => {},
+              restore: () => {},
+              markAnnotated: () => {
+                this.annotated = true;
+              },
+            };
+          },
+        };
+      },
+    };
+
+    globalThis.EncodedVideoChunk = class MockEncodedVideoChunk {
+      constructor(init) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.duration = init.duration;
+        this.data = init.data;
+        this.byteLength = init.data.byteLength;
+      }
+      copyTo(dest) {
+        const out = dest instanceof ArrayBuffer ? new Uint8Array(dest) : new Uint8Array(dest.buffer, dest.byteOffset, dest.byteLength);
+        out.set(this.data);
+      }
+    };
+
+    globalThis.VideoFrame = class MockVideoFrame {
+      constructor(source, init) {
+        this.timestamp = init.timestamp;
+        this.duration = init.duration;
+        this.annotated = Boolean(source && source.annotated);
+      }
+      close() {}
+    };
+
+    globalThis.VideoDecoder = class MockVideoDecoder {
+      constructor({ output }) {
+        this.output = output;
+        this.state = 'unconfigured';
+        this.decodeQueueSize = 0;
+      }
+      configure() {
+        this.state = 'configured';
+      }
+      decode(chunk) {
+        this.output({
+          timestamp: chunk.timestamp,
+          duration: chunk.duration,
+          close() {},
+        });
+      }
+      async flush() {}
+      close() {
+        this.state = 'closed';
+      }
+    };
+
+    globalThis.VideoEncoder = class MockVideoEncoder {
+      static async isConfigSupported(config) {
+        return { supported: true, config };
+      }
+      constructor({ output }) {
+        this.output = output;
+        this.state = 'unconfigured';
+        this.encodeQueueSize = 0;
+        this.cfg = null;
+      }
+      configure(config) {
+        this.cfg = config;
+        this.state = 'configured';
+      }
+      encode(frame, opts) {
+        totalEncodedFrames++;
+        if (frame.annotated) {
+          encodedAnnotatedFrames++;
+        }
+        const raw = new Uint8Array([0x00, 0x00, 0x00, 0x04, opts?.keyFrame ? 0x65 : 0x41, 0x11, 0x22, 0x33]);
+        const chunk = new globalThis.EncodedVideoChunk({
+          type: opts?.keyFrame ? 'key' : 'delta',
+          timestamp: frame.timestamp,
+          duration: frame.duration,
+          data: raw,
+        });
+        const meta =
+          totalEncodedFrames === 1
+            ? {
+                decoderConfig: {
+                  codec: this.cfg.codec,
+                  codedWidth: this.cfg.width,
+                  codedHeight: this.cfg.height,
+                  description: avcDescription,
+                },
+              }
+            : undefined;
+        this.output(chunk, meta);
+      }
+      async flush() {}
+      close() {
+        this.state = 'closed';
+      }
+    };
+
+    const result = await exportDvrVideoTrackToMp4({
+      videoTrack: {
+        width: 640,
+        height: 448,
+        nativeWidth: 320,
+        nativeHeight: 224,
+        scaleFactor: 2,
+        codec: 'avc1.42e02a',
+        framerate: 60,
+        chunks,
+      },
+      endIndex: 599,
+      maxDurationSec: 10,
+      exportMode: 'inspection',
+      holdDurationMs: 1500,
+      onDrawFinalFrame: (ctx) => {
+        annotationDrawn = true;
+        ctx.markAnnotated();
+      },
+    });
+
+    assert.equal(annotationDrawn, true, 'onDrawFinalFrame must be called');
+    assert.equal(result.frameCount, INSPECTION_MAX_FRAMES, '600-frame inspection clip must stay within 600-frame cap');
+    assert.equal(totalEncodedFrames, INSPECTION_MAX_FRAMES);
+    assert.equal(
+      encodedAnnotatedFrames,
+      1,
+      'Final frame must be encoded with inline annotations even when holdFrameCount is 0'
+    );
+    const latin1 = Buffer.from(result.bytes).toString('latin1');
+    assert.ok(latin1.includes('ftyp') && latin1.includes('moov') && latin1.includes('avc1'));
+  } finally {
+    globalThis.document = savedGlobals.document;
+    globalThis.VideoDecoder = savedGlobals.VideoDecoder;
+    globalThis.VideoEncoder = savedGlobals.VideoEncoder;
+    globalThis.VideoFrame = savedGlobals.VideoFrame;
+    globalThis.EncodedVideoChunk = savedGlobals.EncodedVideoChunk;
+  }
+});

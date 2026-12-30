@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import type { DvrInputEvent } from '../engine/Mp4Encoder.ts';
+
 export interface RunnerBootstrapConfig {
   runnerId: number;
   demoMode: boolean;
@@ -59,12 +61,6 @@ export interface RunnerTransferredVideoTrack {
   decoderConfigs: RunnerDecoderConfigRecord[];
 }
 
-export interface RunnerInputEvent {
-  timestampMs: number;
-  type: 'down' | 'up';
-  control: string;
-}
-
 export interface RunnerTransferredAudioTrack {
   left: Float32Array;
   right: Float32Array;
@@ -87,7 +83,7 @@ export interface RunnerChildMessage {
   liveFrame?: RunnerTransferredFrame | null;
   videoTrack?: RunnerTransferredVideoTrack | null;
   audio?: RunnerTransferredAudioTrack | null;
-  inputEvents?: RunnerInputEvent[];
+  inputEvents?: DvrInputEvent[];
   encoderError?: string;
   level?: 'log' | 'warn' | 'error';
   text?: string;

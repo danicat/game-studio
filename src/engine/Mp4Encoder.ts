@@ -85,7 +85,6 @@ export interface EncodeMp4Result {
   hasAudio: boolean;
   codec: string;
   windowStartMs: number;
-  windowEndMs: number;
 }
 
 export interface DvrVideoTrack {
@@ -102,7 +101,6 @@ export interface DvrVideoTrack {
 export interface SlicedDvrVideoTrack {
   chunks: RawMuxVideoChunk[];
   startTimestampMs: number;
-  endTimestampMs: number;
   durationSec: number;
   effectiveFps: number;
 }
@@ -159,18 +157,11 @@ export function computeVideoBitrate(width: number, height: number, framerate: nu
  * so H.264 yuv420p chroma subsampling preserves crisp 1px edges without overscaling HD games.
  * Examples: 320x224 -> 3x (960x672), 480x270 -> 2x (960x540), 1280x720 -> 1x (1280x720).
  */
-export function computeIntegerScaleFactor(
-  nativeWidth: number,
-  nativeHeight: number,
-  options?: { maxWidth?: number; maxHeight?: number; maxScale?: number }
-): number {
+export function computeIntegerScaleFactor(nativeWidth: number, nativeHeight: number): number {
   const w = Math.max(1, Math.round(nativeWidth));
   const h = Math.max(1, Math.round(nativeHeight));
-  const maxWidth = options?.maxWidth ?? 960;
-  const maxHeight = options?.maxHeight ?? 720;
-  const maxScale = options?.maxScale ?? 4;
-  const fitScale = Math.min(Math.floor(maxWidth / w), Math.floor(maxHeight / h));
-  return Math.max(1, Math.min(maxScale, fitScale));
+  const fitScale = Math.min(Math.floor(960 / w), Math.floor(720 / h));
+  return Math.max(1, Math.min(4, fitScale));
 }
 
 /**
@@ -622,7 +613,6 @@ export function sliceDvrVideoTrackForWindow(
   return {
     chunks: outChunks,
     startTimestampMs,
-    endTimestampMs: startTimestampMs + runningTsUs / 1000,
     durationSec,
     effectiveFps,
   };
@@ -783,9 +773,10 @@ export async function exportDvrVideoTrackToMp4(
       hasAudio: Boolean(encodedAudio),
       codec: videoTrack.codec || outputChunks[0].decoderConfig?.codec || 'avc1',
       windowStartMs: sliced.startTimestampMs,
-      windowEndMs: sliced.endTimestampMs,
     };
   }
+
+  const onDrawFinalFrame = options.onDrawFinalFrame;
 
   // Inline-annotated path: streaming hardware VideoDecoder -> VideoEncoder
   if (
@@ -873,6 +864,12 @@ export async function exportDvrVideoTrackToMp4(
         ctx.fillRect(0, 0, targetWidth, targetHeight);
         ctx.drawImage(vf, 0, 0, targetWidth, targetHeight);
 
+        if (holdFrameCount === 0 && encodedCount === outputChunks.length - 1) {
+          ctx.save();
+          onDrawFinalFrame(ctx);
+          ctx.restore();
+        }
+
         const srcChunk = outputChunks[Math.min(encodedCount, outputChunks.length - 1)];
         const tsUs = srcChunk ? srcChunk.timestampUs : lastTimestampUs + lastDurationUs;
         const durUs = srcChunk ? srcChunk.durationUs : nominalFrameUs;
@@ -949,30 +946,32 @@ export async function exportDvrVideoTrackToMp4(
     if (encErr) throw encErr;
 
     // Render inline annotations directly onto the final decoded frame and hold smoothly
-    ctx.save();
-    options.onDrawFinalFrame(ctx);
-    ctx.restore();
-
     let holdTsUs = lastTimestampUs + lastDurationUs;
-    for (let h = 0; h < holdFrameCount; h++) {
-      if (encErr) throw encErr;
-      const holdFrame = new VideoFrame(scratchCanvas, {
-        timestamp: holdTsUs,
-        duration: nominalFrameUs,
-      });
-      try {
-        videoEncoder.encode(holdFrame, {
-          keyFrame: h === 0 || (encodedCount % outputFramerate === 0),
-        });
-      } finally {
-        holdFrame.close();
-      }
-      holdTsUs += nominalFrameUs;
-      encodedCount++;
-      options.onProgress?.(encodedCount, totalExpectedFrames);
-      while (videoEncoder.encodeQueueSize > 8) {
+    if (holdFrameCount > 0) {
+      ctx.save();
+      onDrawFinalFrame(ctx);
+      ctx.restore();
+
+      for (let h = 0; h < holdFrameCount; h++) {
         if (encErr) throw encErr;
-        await new Promise((r) => setTimeout(r, 2));
+        const holdFrame = new VideoFrame(scratchCanvas, {
+          timestamp: holdTsUs,
+          duration: nominalFrameUs,
+        });
+        try {
+          videoEncoder.encode(holdFrame, {
+            keyFrame: h === 0 || (encodedCount % outputFramerate === 0),
+          });
+        } finally {
+          holdFrame.close();
+        }
+        holdTsUs += nominalFrameUs;
+        encodedCount++;
+        options.onProgress?.(encodedCount, totalExpectedFrames);
+        while (videoEncoder.encodeQueueSize > 8) {
+          if (encErr) throw encErr;
+          await new Promise((r) => setTimeout(r, 2));
+        }
       }
     }
 
@@ -1012,7 +1011,6 @@ export async function exportDvrVideoTrackToMp4(
       hasAudio: Boolean(encodedAudio),
       codec: videoConfig.codec,
       windowStartMs: sliced.startTimestampMs,
-      windowEndMs: sliced.endTimestampMs,
     };
   } finally {
     if (videoDecoder.state !== 'closed') {
@@ -1383,7 +1381,6 @@ export async function encodeMp4Video(options: EncodeMp4Options): Promise<EncodeM
       hasAudio: Boolean(encodedAudio),
       codec: videoConfig.codec,
       windowStartMs,
-      windowEndMs: windowStartMs + totalDurationMs,
     };
   } finally {
     if (videoEncoder.state !== 'closed') {

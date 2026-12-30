@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-import type { CapturedAudioTrack, DvrVideoTrack, RawMuxVideoChunk } from './Mp4Encoder.ts';
-import type { RunnerChildMessage, RunnerInputEvent, RunnerParentMessage } from '../runner/types.ts';
+import type { CapturedAudioTrack, DvrInputEvent, DvrVideoTrack, RawMuxVideoChunk } from './Mp4Encoder.ts';
+import type { RunnerChildMessage, RunnerParentMessage } from '../runner/types.ts';
 
 export interface WasmRunnerCallbacks {
   onFrameRecorded?: () => void;
@@ -72,7 +72,7 @@ export class WasmRunner {
   private dvrVideoTrack: DvrVideoTrack | null = null;
   private dvrEncoderError = '';
   private dvrAudio: CapturedAudioTrack | null = null;
-  private dvrInputEvents: RunnerInputEvent[] = [];
+  private dvrInputEvents: DvrInputEvent[] = [];
   private dvrSyncSeq = 0;
   private pendingSyncResolvers = new Map<number, () => void>();
   private firstSyncResolver: (() => void) | null = null;
@@ -136,7 +136,7 @@ export class WasmRunner {
     return this.dvrAudio;
   }
 
-  public getDvrInputEvents(): RunnerInputEvent[] {
+  public getDvrInputEvents(): DvrInputEvent[] {
     return this.dvrInputEvents;
   }
 
