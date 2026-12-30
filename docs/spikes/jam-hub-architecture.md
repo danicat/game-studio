@@ -59,7 +59,7 @@ Two principals interact with `jam.danicat.dev` in v1:
 
 **Core isolation guardrails:**
 - **SSRF-safe URL validation:** `liveUrl` must use `https://`, match an allowlisted host suffix (`*.run.app`, `*.a.run.app`, or `*.games.jam.danicat.dev`), and resolve to a public IP before the Hub runs a 5-second `HEAD`/`GET` liveness check.
-- **Cross-origin iframe isolation:** Attendee games run on separate origins (`*.run.app` or `<entryId>.games.jam.danicat.dev`) inside a sandboxed iframe (`sandbox="allow-scripts allow-pointer-lock"`), preventing attendee JavaScript from reading organizer cookies or IAP sessions on `jam.danicat.dev`.
+- **Cross-origin iframe isolation:** Attendee games run on separate origins (`*.run.app` or `<entryId>.games.jam.danicat.dev`) inside a sandboxed iframe (`sandbox="allow-scripts allow-same-origin allow-pointer-lock"`). `allow-same-origin` lets the game fetch its own `game.wasm` without an opaque `null` origin breaking CORS, while separate origins prevent attendee JavaScript from reading organizer cookies or IAP sessions on `jam.danicat.dev`.
 - **Capacity protection:** Rely on Cloud Run concurrency and max-instances limits plus join-code gating for v1 rather than building custom rate-limiter middleware.
 
 ---
@@ -70,9 +70,9 @@ Add four model-callable MCP tools to `game-studio`, all lazy-loaded in `mcp_conf
 
 | Tool | Purpose | Key Inputs | Key Outputs (Non-Secret) |
 | :--- | :--- | :--- | :--- |
-| `jam_register` | Join an active jam and bind the current workspace | `jamSlug`, `joinCode`, `displayName`, `handle`, `teamName`, `hubUrl` (optional) | `jamTitle`, `theme`, `status`, `endsAt`, `entryId`, `workspaceBound` |
+| `jam_register` | Join an active jam and bind the current workspace | `workspace`, `jamSlug`, `joinCode`, `displayName`, `handle`, `teamName`, `hubUrl` (optional) | `jamTitle`, `theme`, `status`, `endsAt`, `entryId`, `workspaceBound` |
 | `jam_status` | Check jam clock, theme, live announcement, and submission health | `workspace` (optional) | `remainingMinutes`, `status`, `announcement`, `submissionStatus`, `liveUrl` |
-| `jam_docs` | Browse and read embedded workshop guides and genre recipes | `action` (`list \| read`), `slug`, `category` | Catalog list (with current announcement) or full Markdown guide |
+| `jam_docs` | Browse and read embedded workshop guides and genre recipes | `action` (`list \| read`), `slug`, `category`, `workspace` (optional) | Catalog list (with current announcement) or full Markdown guide |
 | `jam_deploy` | Compile WASM, deploy to Cloud Run, and submit (or register an existing `liveUrl`) | `workspace`, `pkg`, `title`, `pitch`, `genre`, `controls`, `gcpProject`, `region`, `liveUrl` (optional), `repoUrl` (optional) | `liveUrl`, `healthStatus`, `wasmBytes`, `deployDurationMs`, `entryId` |
 
 ### End-to-End Registration Flow
