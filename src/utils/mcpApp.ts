@@ -275,7 +275,15 @@ function applyThemeToDocument(
         }
       }
     }
-    applyHostContext({ theme, styles });
+    applyHostContext({
+      theme,
+      styles: styles
+        ? {
+            variables: styles.variables,
+            css: styles.css ? { ...styles.css } : undefined,
+          }
+        : undefined,
+    });
   } else {
     stripHostInlineThemeVariables(document.documentElement);
     applyTheme(theme);

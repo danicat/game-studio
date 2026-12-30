@@ -40,7 +40,6 @@ import {
 } from '@danicat/mcp-app-kit-ui/toolbar';
 import {
   DEFAULT_IMAGE_MODEL,
-  GAME_STUDIO_IMAGE_MODEL_PRESETS,
   toAuthStatusSnapshot,
   type AppSettingsOutput,
   type GameStudioPreferences,
@@ -220,7 +219,6 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
   modelSelector = createModelSelector({
     title: 'App AI Image Model',
     defaultModel: DEFAULT_IMAGE_MODEL,
-    presets: GAME_STUDIO_IMAGE_MODEL_PRESETS,
     scope: activeScope,
     snapshot: buildModelSnapshot(snapshot),
     onSave: async (modelId, scope) => {

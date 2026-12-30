@@ -299,24 +299,6 @@ export async function awaitWorkspaceBind(
 
 export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-3';
 
-export const GAME_STUDIO_IMAGE_MODEL_PRESETS = [
-  {
-    id: 'gemini-nano-banana-3',
-    label: 'Nano Banana 3',
-    description: 'Default high-fidelity 2D HD & pixel-art sprite sheet model',
-  },
-  {
-    id: 'gemini-nano-banana-2.1',
-    label: 'Nano Banana 2.1',
-    description: 'Faster Nano Banana image generation preset',
-  },
-  {
-    id: 'gemini-3.1-flash-lite-image',
-    label: 'Gemini 3.1 Flash Lite Image',
-    description: 'Lightweight fast image preview model',
-  },
-] as const;
-
 export interface GameStudioPreferences extends Record<string, unknown> {
   defaultPkg: string;
   dvrDurationSec: number;
