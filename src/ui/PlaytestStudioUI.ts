@@ -74,6 +74,7 @@ import {
   sendBuildErrorToChat,
   attachBuildErrorToChat,
   sendStudioErrorToChat,
+  buildSpriteAttachPayload,
   formatSpriteContextMessage,
   sendSpriteContextToChat,
   awaitWorkspaceBind,
@@ -2567,7 +2568,7 @@ export class PlaytestStudioUI {
     const note = this.getComposerElement()?.value.trim() || '';
     const ctx = this.spriteEditor.getContextSummary();
     const includeFiles = this.includeSpriteContext && this.hasSpriteContext();
-    const message = formatSpriteContextMessage({
+    const spriteParams = {
       characterName: ctx.characterName,
       style: ctx.style,
       refPath: includeFiles ? ctx.refPath : undefined,
@@ -2577,15 +2578,22 @@ export class PlaytestStudioUI {
       activePngPath: includeFiles ? ctx.activePngPath : undefined,
       tags: includeFiles ? ctx.tags : undefined,
       note,
-    });
+    };
 
     this.setDockBusy(true, mode);
     try {
-      await sendSpriteContextToChat(message, mode);
       if (mode === 'attach') {
+        const attachPayload = buildSpriteAttachPayload(spriteParams);
+        await sendSpriteContextToChat(
+          formatSpriteContextMessage(spriteParams),
+          'attach',
+          attachPayload.label,
+          attachPayload.resourceLink
+        );
         this.attachedSummary = `Sprite (${ctx.characterName})`;
         StudioNotifier.success(`Attached Sprite Studio context for ${ctx.characterName}.`);
       } else {
+        await sendSpriteContextToChat(formatSpriteContextMessage(spriteParams), 'send');
         StudioNotifier.success(`Sent Sprite Studio context for ${ctx.characterName} to chat.`);
       }
       this.clearComposer();

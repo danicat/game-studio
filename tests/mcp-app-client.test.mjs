@@ -438,7 +438,8 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
   );
   assert.ok(mp4Msg.startsWith('[Game Studio · DVR MP4]\nplayer clips through wall\n\n'));
   assert.ok(mp4Msg.includes('File: /tmp/playtest-clip-123.mp4'));
-  assert.ok(mp4Msg.includes('Resource: playtest://captures/0123456789abcdef0123456789abcdef/playtest-clip-123.mp4'));
+  assert.ok(!mp4Msg.includes('Resource:'), 'Staged local MP4 capture must emit File pointer only, never duplicate Resource');
+  assert.ok(!mp4Msg.includes('file://'), 'Capture message must never emit raw file:// URLs');
   assert.ok(mp4Msg.includes('Target: 1280x720 MP4 (1800f @ 60fps (30.00s DVR + AAC audio -> live (0.0s))) · pkg ./cmd/game'));
   assert.ok(mp4Msg.includes('Workspace: /tmp/mygame'));
   assert.ok(mp4Msg.includes('Context:\n[00:01.000] [LOG] Level 1 started'));
@@ -461,6 +462,8 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
     }
   );
   assert.ok(frameMsg.startsWith('[Game Studio · Playtest Frame]\n\nFile: /tmp/playtest-bug-456.png'));
+  assert.ok(!frameMsg.includes('Resource:'), 'Staged local PNG capture must emit File pointer only');
+  assert.ok(!frameMsg.includes('file://'), 'Capture message must never emit raw file:// URLs');
   assert.ok(frameMsg.includes('Target: 640x360 PNG (-2.40s) · pkg .'));
   assert.doesNotMatch(frameMsg, /^###|\*\*|```|`/m);
 
@@ -989,4 +992,227 @@ test('Playtest UX copy, Dark Mode tokens, dead shell removal, and plain-English 
   assert.equal(props.has('--color-text-primary'), false);
   assert.equal(props.has('--shadow-sm'), false);
   assert.equal(props.has('--custom-keep'), true);
+});
+
+test('Canonical file pointer standard: user-owned files, plugin-owned scratch links with UI group metadata, and staged local captures', async () => {
+  const { ANTIGRAVITY_UI_META_KEY, buildAttachContextParams } = await import('../src/utils/mcpApp.ts');
+  const {
+    buildCaptureAttachPayload,
+    buildSpriteAttachPayload,
+    formatCaptureMessage,
+    formatSpriteContextMessage,
+    normalizeLocalFilePath,
+    scratchPathToResourceUri,
+    setWorkspaceBound,
+    setWorkspacePath,
+  } = await import('../src/utils/api.ts');
+
+  try {
+    // 1. User-owned files on disk: single File pointer only, no Resource, no file:// URLs, no resource_link
+    setWorkspacePath('/Users/dev/projects/my-game');
+    setWorkspaceBound(true);
+
+    assert.equal(
+      normalizeLocalFilePath('file:///Users/dev/projects/my-game/assets/knight.png'),
+      '/Users/dev/projects/my-game/assets/knight.png'
+    );
+    assert.equal(
+      scratchPathToResourceUri('/Users/dev/projects/my-game/assets/knight.png'),
+      undefined
+    );
+
+    const userSpritePayload = buildSpriteAttachPayload({
+      characterName: 'knight',
+      style: 'pixel-art',
+      atlasPngPath: 'file:///Users/dev/projects/my-game/internal/assets/knight.png',
+      atlasJsonPath: '/Users/dev/projects/my-game/internal/assets/knight.json',
+      tags: ['idle', 'run'],
+      note: 'Wire knight atlas into player.go',
+      workspace: '/Users/dev/projects/my-game',
+    });
+    assert.ok(userSpritePayload.text.includes('File: /Users/dev/projects/my-game/internal/assets/knight.png'));
+    assert.ok(!userSpritePayload.text.includes('Resource:'), 'User-owned file must not emit Resource pointer');
+    assert.ok(!userSpritePayload.text.includes('file://'), 'User-owned file must not emit raw file:// URL');
+    assert.equal(userSpritePayload.resourceLink, undefined, 'User-owned file must not emit resource_link');
+
+    const userAttachParams = buildAttachContextParams(userSpritePayload.text, {
+      resourceLink: userSpritePayload.resourceLink,
+      label: userSpritePayload.label,
+      canResourceLink: true,
+    });
+    assert.equal(userAttachParams.content.length, 1);
+    assert.equal(userAttachParams.content[0].type, 'text');
+    assert.deepEqual(userAttachParams._meta, {
+      [ANTIGRAVITY_UI_META_KEY]: { label: 'Game Studio · knight' },
+    });
+
+    // 2. Plugin-owned scratch state: single Resource pointer + grouped resource_link via Antigravity UI group metadata
+    setWorkspacePath('');
+    setWorkspaceBound(false);
+
+    const scratchPng =
+      '/Users/dev/.gemini/antigravity/plugin_data/game-studio/scratch/sess-9f3a/assets/raw/slime/slime_sheet.png';
+    const scratchJson =
+      '/Users/dev/.gemini/antigravity/plugin_data/game-studio/scratch/sess-9f3a/assets/raw/slime/slime_sheet.json';
+    const scratchRef =
+      '/Users/dev/.gemini/antigravity/plugin_data/game-studio/scratch/sess-9f3a/assets/raw/slime/slime_ref.png';
+    const expectedScratchUri =
+      'game-studio-scratch://scratch/sess-9f3a/assets/raw/slime/slime_sheet.png';
+
+    assert.equal(scratchPathToResourceUri(scratchPng), expectedScratchUri);
+
+    const scratchMsg = formatSpriteContextMessage({
+      characterName: 'slime',
+      style: '2d-hd',
+      atlasPngPath: scratchPng,
+      atlasJsonPath: scratchJson,
+      refPath: scratchRef,
+      tags: ['bounce'],
+      note: 'Review scratch slime bounce cycle',
+    });
+    assert.ok(scratchMsg.includes(`Resource: ${expectedScratchUri}`));
+    assert.ok(!scratchMsg.includes('File:'), 'Plugin-owned scratch state must never emit File pointer');
+    assert.ok(!scratchMsg.includes('/plugin_data/'), 'Scratch handoff must not leak internal scratch disk paths');
+    assert.ok(!scratchMsg.includes('file://'));
+
+    const scratchAttachPayload = buildSpriteAttachPayload({
+      characterName: 'slime',
+      style: '2d-hd',
+      atlasPngPath: scratchPng,
+      atlasJsonPath: scratchJson,
+      refPath: scratchRef,
+      tags: ['bounce'],
+      note: 'Review scratch slime bounce cycle',
+    });
+    assert.ok(scratchAttachPayload.text.includes(`Resource: ${expectedScratchUri}`));
+    assert.ok(!scratchAttachPayload.text.includes('File:'));
+    assert.deepEqual(scratchAttachPayload.resourceLink, {
+      type: 'resource_link',
+      uri: expectedScratchUri,
+      name: 'slime_sheet.png',
+      mimeType: 'image/png',
+      description: 'Review scratch slime bounce cycle',
+    });
+
+    const groupedParams = buildAttachContextParams(scratchAttachPayload.text, {
+      resourceLink: scratchAttachPayload.resourceLink,
+      label: scratchAttachPayload.label,
+      canResourceLink: true,
+    });
+    assert.equal(groupedParams.content.length, 2);
+    assert.equal(groupedParams.content[0].type, 'text');
+    assert.equal(groupedParams.content[1].type, 'resource_link');
+    assert.deepEqual(groupedParams._meta, {
+      [ANTIGRAVITY_UI_META_KEY]: {
+        label: 'Game Studio · slime',
+        group: true,
+      },
+    });
+
+    // Grouping metadata is still emitted when label is omitted
+    const groupedNoLabel = buildAttachContextParams(scratchAttachPayload.text, {
+      resourceLink: scratchAttachPayload.resourceLink,
+      canResourceLink: true,
+    });
+    assert.deepEqual(groupedNoLabel._meta, {
+      [ANTIGRAVITY_UI_META_KEY]: { group: true },
+    });
+
+    // Capability gating: when host lacks updateModelContext.resourceLink, omit resource_link and group
+    const gatedParams = buildAttachContextParams(scratchAttachPayload.text, {
+      resourceLink: scratchAttachPayload.resourceLink,
+      label: scratchAttachPayload.label,
+      canResourceLink: false,
+    });
+    assert.equal(gatedParams.content.length, 1);
+    assert.deepEqual(gatedParams._meta, {
+      [ANTIGRAVITY_UI_META_KEY]: { label: 'Game Studio · slime' },
+    });
+
+    // 3. Staged local captures (PNG and MP4): primary File pointer only, no duplicate Resource or resource_link
+    setWorkspacePath('/Users/dev/projects/my-game');
+    setWorkspaceBound(true);
+
+    const pngSaved = {
+      captureId: 'abcdef0123456789abcdef0123456789',
+      filename: 'playtest-bug-100.png',
+      mimeType: 'image/png',
+      resourceUri: 'playtest://captures/abcdef0123456789abcdef0123456789/playtest-bug-100.png',
+      filePath: '/Users/dev/.gemini/antigravity/plugin_data/game-studio/captures/abcdef0123456789abcdef0123456789/playtest-bug-100.png',
+      bytesWritten: 2048,
+    };
+    const pngAttach = buildCaptureAttachPayload(pngSaved, {
+      workspace: '/Users/dev/projects/my-game',
+      pkg: '.',
+      resolution: '640x360',
+      frameOffset: '-0.50s',
+      note: 'Sprite clips platform edge',
+    });
+    assert.ok(pngAttach.text.includes(`File: ${pngSaved.filePath}`));
+    assert.ok(!pngAttach.text.includes('Resource:'), 'Staged local PNG attach must not duplicate Resource pointer');
+    assert.equal(pngAttach.resourceLink, undefined, 'Staged local PNG attach must not emit resource_link');
+
+    const pngParams = buildAttachContextParams(pngAttach.text, {
+      resourceLink: pngAttach.resourceLink,
+      label: pngAttach.label,
+      canResourceLink: true,
+    });
+    assert.equal(pngParams.content.length, 1);
+    assert.deepEqual(pngParams._meta, {
+      [ANTIGRAVITY_UI_META_KEY]: { label: 'Game Studio · playtest-bug-100.png' },
+    });
+
+    const mp4Saved = {
+      captureId: '0123456789abcdef0123456789abcdef',
+      filename: 'playtest-clip-200.mp4',
+      mimeType: 'video/mp4',
+      resourceUri: 'playtest://captures/0123456789abcdef0123456789abcdef/playtest-clip-200.mp4',
+      filePath: '/Users/dev/.gemini/antigravity/plugin_data/game-studio/captures/0123456789abcdef0123456789abcdef/playtest-clip-200.mp4',
+      bytesWritten: 65536,
+    };
+    const mp4Attach = buildCaptureAttachPayload(mp4Saved, {
+      workspace: '/Users/dev/projects/my-game',
+      pkg: './cmd/game',
+      resolution: '1280x720',
+      frameOffset: '300f @ 60fps',
+      note: 'Camera jitter on dash',
+    });
+    assert.ok(mp4Attach.text.includes(`File: ${mp4Saved.filePath}`));
+    assert.ok(!mp4Attach.text.includes('Resource:'), 'Staged local MP4 attach must not duplicate Resource pointer');
+    assert.equal(mp4Attach.resourceLink, undefined, 'Staged local MP4 attach must not emit resource_link');
+
+    // Non-local fallback (no filePath) uses Resource pointer + grouped resource_link
+    const remoteSaved = {
+      captureId: '11111111222222223333333344444444',
+      filename: 'remote-bug.png',
+      mimeType: 'image/png',
+      resourceUri: 'playtest://captures/11111111222222223333333344444444/remote-bug.png',
+      filePath: '',
+      bytesWritten: 1024,
+    };
+    const remoteMsg = formatCaptureMessage(remoteSaved, { workspace: '/Users/dev/projects/my-game', pkg: '.' }, 'send');
+    assert.ok(remoteMsg.includes(`Resource: ${remoteSaved.resourceUri}`));
+    assert.ok(!remoteMsg.includes('File:'));
+
+    const remoteAttach = buildCaptureAttachPayload(remoteSaved, {
+      workspace: '/Users/dev/projects/my-game',
+      pkg: '.',
+    });
+    assert.ok(remoteAttach.resourceLink);
+    const remoteParams = buildAttachContextParams(remoteAttach.text, {
+      resourceLink: remoteAttach.resourceLink,
+      label: remoteAttach.label,
+      canResourceLink: true,
+    });
+    assert.equal(remoteParams.content.length, 2);
+    assert.deepEqual(remoteParams._meta, {
+      [ANTIGRAVITY_UI_META_KEY]: {
+        label: 'Game Studio · remote-bug.png',
+        group: true,
+      },
+    });
+  } finally {
+    setWorkspacePath('');
+    setWorkspaceBound(false);
+  }
 });

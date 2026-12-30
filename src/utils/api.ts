@@ -41,6 +41,7 @@ import {
   getHostCapabilities,
   sendPlaytestMessage,
   type RequestOptions,
+  type ResourceLink,
   type StudioThemePreference,
 } from './mcpApp.ts';
 
@@ -594,9 +595,73 @@ export async function buildWasm(params: {
 
 export type HostHandoffMode = 'send' | 'attach';
 
+export const GAME_STUDIO_SCRATCH_SCHEME = 'game-studio-scratch';
+
+/**
+ * Normalizes a local disk path and strips any accidental `file://` URL prefix so
+ * plain-text handoffs never emit raw `file://` URLs.
+ */
+export function normalizeLocalFilePath(rawPath?: string): string {
+  const trimmed = (rawPath || '').trim();
+  if (!trimmed) return '';
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'file:') {
+        return decodeURIComponent(parsed.pathname);
+      }
+    } catch {
+      return trimmed.replace(/^file:\/\//i, '');
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Converts a plugin-owned scratch disk path (`.../scratch/<sessionId>/<relPath>`)
+ * into its canonical MCP resource URI (`game-studio-scratch://scratch/<sessionId>/<relPath>`).
+ * Returns `undefined` for user-owned workspace or `$HOME` paths.
+ */
+export function scratchPathToResourceUri(filePath?: string): string | undefined {
+  const clean = normalizeLocalFilePath(filePath);
+  if (!clean || !isScratchWorkspacePath(clean)) {
+    return undefined;
+  }
+  const normalized = clean.replace(/\\/g, '/');
+  const match = /(?:^|\/)scratch\/([^/]+)\/(.+)$/i.exec(normalized);
+  if (!match) {
+    return undefined;
+  }
+  const sessionId = match[1].trim();
+  const relPath = match[2].replace(/^\/+/, '').trim();
+  if (!sessionId || !relPath) {
+    return undefined;
+  }
+  return `${GAME_STUDIO_SCRATCH_SCHEME}://scratch/${sessionId}/${relPath}`;
+}
+
+function inferAssetMimeType(pathOrUri: string): string {
+  const lower = pathOrUri.toLowerCase();
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.json')) return 'application/json';
+  return 'image/png';
+}
+
+function basenameOfPathOrUri(pathOrUri: string): string {
+  const clean = pathOrUri.replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = clean.split('/');
+  return parts[parts.length - 1] || clean;
+}
+
 /**
  * Canonical plain-text wire envelope for Playtest Frame (.png) and DVR MP4 captures.
  * Strictly plain text with zero Markdown syntax (`###`, `**`, backticks, or code fences).
+ * Follows the one-canonical-pointer standard: staged local captures emit `File:` only
+ * so Host AI can inspect PNG/MP4 directly in one file read (falling back to `Resource:`
+ * only when no local `filePath` is present).
  * Send (`ui/message`) and Attach (`ui/update-model-context`) always emit distinct envelopes:
  * Send carries an immediate action request; Attach carries passive reference context.
  */
@@ -615,6 +680,8 @@ export function formatCaptureMessage(
   const workspace = (params.workspace || getWorkspacePath()).trim();
   const pkg = params.pkg || '.';
   const note = params.note?.trim() || '';
+  const cleanFilePath = normalizeLocalFilePath(saved.filePath);
+  const cleanResourceUri = (saved.resourceUri || '').trim();
 
   const lines: string[] = [
     mode === 'attach' ? `[Game Studio · ${kind} Context]` : `[Game Studio · ${kind}]`,
@@ -622,13 +689,15 @@ export function formatCaptureMessage(
   if (note) {
     lines.push(mode === 'attach' ? `Note: ${note}` : note);
   }
-  lines.push('', `File: ${saved.filePath}`);
+  lines.push('');
+  if (cleanFilePath) {
+    lines.push(`File: ${cleanFilePath}`);
+  } else if (cleanResourceUri) {
+    lines.push(`Resource: ${cleanResourceUri}`);
+  }
   const wtLine = linkedWorktreeLine(params.worktreeBranch);
   if (wtLine) lines.push(wtLine);
-  lines.push(
-    `Resource: ${saved.resourceUri}`,
-    `Target: ${resolution} ${fmt} (${frameOffset}) · pkg ${pkg}`
-  );
+  lines.push(`Target: ${resolution} ${fmt} (${frameOffset}) · pkg ${pkg}`);
   if (workspace) {
     lines.push(`Workspace: ${workspace}`);
   }
@@ -844,25 +913,49 @@ export async function sendBugToChat(params: SendBugToChatParams): Promise<SendTo
   };
 }
 
-export async function attachBugToChat(params: SendBugToChatParams): Promise<SendToChatResponse> {
-  const saved = await saveCapture(params);
+export interface AttachHandoffPayload {
+  text: string;
+  resourceLink?: ResourceLink;
+  label: string;
+}
+
+/**
+ * Builds the canonical Attach payload for a staged Playtest capture (PNG or MP4).
+ * Staged local captures use a single primary `File:` pointer with no `resource_link`.
+ * Falls back to a grouped `resource_link` only when no local `filePath` is available.
+ */
+export function buildCaptureAttachPayload(
+  saved: SaveCaptureResult,
+  params: SendBugToChatParams
+): AttachHandoffPayload {
   const summary = formatCaptureMessage(saved, params, 'attach');
-  const defaultDesc =
-    saved.mimeType === 'video/mp4'
-      ? 'Playtest DVR MP4 attached from Game Studio'
-      : 'Playtest screenshot attached from Game Studio';
   const chipLabel = `Game Studio · ${saved.filename}`;
-  await attachPlaytestContext(
-    summary,
-    {
+  const hasLocalFile = Boolean(normalizeLocalFilePath(saved.filePath));
+  let resourceLink: ResourceLink | undefined;
+  if (!hasLocalFile && saved.resourceUri?.trim()) {
+    const defaultDesc =
+      saved.mimeType === 'video/mp4'
+        ? 'Playtest DVR MP4 attached from Game Studio'
+        : 'Playtest screenshot attached from Game Studio';
+    resourceLink = {
       type: 'resource_link',
-      uri: saved.resourceUri,
+      uri: saved.resourceUri.trim(),
       name: saved.filename,
       mimeType: saved.mimeType,
       description: params.note?.trim() || defaultDesc,
-    },
-    chipLabel
-  );
+    };
+  }
+  return {
+    text: summary,
+    resourceLink,
+    label: chipLabel,
+  };
+}
+
+export async function attachBugToChat(params: SendBugToChatParams): Promise<SendToChatResponse> {
+  const saved = await saveCapture(params);
+  const payload = buildCaptureAttachPayload(saved, params);
+  await attachPlaytestContext(payload.text, payload.resourceLink, payload.label);
   return {
     success: true,
     mode: 'screenshot',
@@ -1272,7 +1365,7 @@ export async function packSpriteMasterAtlas(params: {
   });
 }
 
-export function formatSpriteContextMessage(params: {
+export interface SpriteContextMessageParams {
   characterName: string;
   style: SpriteStylePreset;
   refPath?: string;
@@ -1280,49 +1373,129 @@ export function formatSpriteContextMessage(params: {
   atlasJsonPath?: string;
   activeAction?: string;
   activePngPath?: string;
+  resourceUri?: string;
   tags?: string[];
   note?: string;
   workspace?: string;
   worktreeBranch?: string;
-}): string {
+}
+
+function resolveSpritePrimaryPointer(params: SpriteContextMessageParams): {
+  kind: 'file' | 'resource' | 'none';
+  filePath?: string;
+  resourceUri?: string;
+  isScratch: boolean;
+} {
+  const explicitResourceUri = (params.resourceUri || '').trim();
+  if (explicitResourceUri) {
+    return {
+      kind: 'resource',
+      resourceUri: explicitResourceUri,
+      isScratch: true,
+    };
+  }
+  const primaryRaw = params.atlasPngPath || params.activePngPath || params.refPath || '';
+  const primaryClean = normalizeLocalFilePath(primaryRaw);
+  if (!primaryClean) {
+    return { kind: 'none', isScratch: false };
+  }
+  const scratchUri = scratchPathToResourceUri(primaryClean);
+  if (scratchUri) {
+    return {
+      kind: 'resource',
+      resourceUri: scratchUri,
+      isScratch: true,
+    };
+  }
+  return {
+    kind: 'file',
+    filePath: primaryClean,
+    isScratch: false,
+  };
+}
+
+export function formatSpriteContextMessage(params: SpriteContextMessageParams): string {
   const workspace = (params.workspace || getWorkspacePath()).trim();
+  const pointer = resolveSpritePrimaryPointer(params);
   const lines: string[] = ['[Game Studio · Sprite Studio]'];
   if (params.note && params.note.trim()) {
     lines.push(params.note.trim());
   }
   lines.push('');
-  if (params.atlasPngPath) {
-    lines.push(`File: ${params.atlasPngPath}`);
-    if (params.atlasJsonPath) {
-      lines.push(`Manifest: ${params.atlasJsonPath}`);
+  if (pointer.kind === 'resource' && pointer.resourceUri) {
+    lines.push(`Resource: ${pointer.resourceUri}`);
+  } else if (pointer.kind === 'file' && pointer.filePath) {
+    lines.push(`File: ${pointer.filePath}`);
+    const cleanJsonPath = normalizeLocalFilePath(params.atlasJsonPath);
+    if (params.atlasPngPath && cleanJsonPath && !isScratchWorkspacePath(cleanJsonPath)) {
+      lines.push(`Manifest: ${cleanJsonPath}`);
     }
-  } else if (params.activePngPath) {
-    lines.push(`File: ${params.activePngPath}`);
-  } else if (params.refPath) {
-    lines.push(`File: ${params.refPath}`);
   }
   const wtLine = linkedWorktreeLine(params.worktreeBranch);
   if (wtLine) lines.push(wtLine);
-  if (params.refPath && params.refPath !== params.atlasPngPath && params.refPath !== params.activePngPath) {
-    lines.push(`Reference: ${params.refPath}`);
+  const cleanRefPath = normalizeLocalFilePath(params.refPath);
+  if (
+    !pointer.isScratch &&
+    cleanRefPath &&
+    !isScratchWorkspacePath(cleanRefPath) &&
+    cleanRefPath !== normalizeLocalFilePath(params.atlasPngPath) &&
+    cleanRefPath !== normalizeLocalFilePath(params.activePngPath)
+  ) {
+    lines.push(`Reference: ${cleanRefPath}`);
   }
-  const tagSummary = params.tags && params.tags.length > 0 ? params.tags.join(', ') : params.activeAction || 'none';
+  const tagSummary =
+    params.tags && params.tags.length > 0 ? params.tags.join(', ') : params.activeAction || 'none';
   lines.push(
     `Target: ${params.characterName || 'hero'} (${params.style}) · animations: ${tagSummary}`
   );
-  if (workspace) {
+  if (workspace && !isScratchWorkspacePath(workspace)) {
     lines.push(`Workspace: ${workspace}`);
   }
   return lines.join('\n');
 }
 
+/**
+ * Builds the canonical Attach payload for Sprite Studio context:
+ * - User-owned files on disk: single `File:` pointer only, no `resource_link`.
+ * - Plugin-owned scratch state: single `Resource:` pointer paired with a `resource_link`
+ *   (collapsed into one composer pill via `_meta["com.google.antigravity/ui"].group`).
+ */
+export function buildSpriteAttachPayload(
+  params: SpriteContextMessageParams,
+  label?: string
+): AttachHandoffPayload {
+  const text = wrapMessageForBindState(formatSpriteContextMessage(params), {
+    contextType: 'Sprite Studio',
+  });
+  const pointer = resolveSpritePrimaryPointer(params);
+  let resourceLink: ResourceLink | undefined;
+  if (pointer.kind === 'resource' && pointer.resourceUri) {
+    const filename = basenameOfPathOrUri(pointer.resourceUri);
+    resourceLink = {
+      type: 'resource_link',
+      uri: pointer.resourceUri,
+      name: filename,
+      mimeType: inferAssetMimeType(pointer.resourceUri),
+      description:
+        params.note?.trim() ||
+        `Sprite Studio scratch asset for ${params.characterName || 'hero'}`,
+    };
+  }
+  return {
+    text,
+    resourceLink,
+    label: (label || '').trim() || `Game Studio · ${params.characterName || 'Sprite Studio'}`,
+  };
+}
+
 export async function sendSpriteContextToChat(
   message: string,
   mode: 'send' | 'attach',
-  label?: string
+  label?: string,
+  resourceLink?: ResourceLink
 ): Promise<void> {
   if (mode === 'attach') {
-    await attachPlaytestContext(message, undefined, label || 'Game Studio · Sprite Studio');
+    await attachPlaytestContext(message, resourceLink, label || 'Game Studio · Sprite Studio');
   } else {
     await sendPlaytestMessage(message);
   }
