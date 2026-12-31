@@ -45,7 +45,7 @@ const (
 	playtestCapturePattern = "playtest://captures/{captureId}/{filename}"
 )
 
-var version = "0.12.0"
+var version = "0.13.0"
 
 // SpriteNormalizeInput defines arguments for the sprite_normalize tool.
 type SpriteNormalizeInput struct {
