@@ -2902,6 +2902,17 @@ export class PlaytestStudioUI {
       }
       this.h264Scrubber.cancel();
       this.annotator.resetHistory();
+      try {
+        const parsedRunner = new URL(result.runnerUrl);
+        if (
+          (parsedRunner.protocol === 'http:' || parsedRunner.protocol === 'https:') &&
+          (parsedRunner.hostname === '127.0.0.1' || parsedRunner.hostname === 'localhost')
+        ) {
+          this.runner.setTrustedRunnerOrigin(parsedRunner.origin);
+        }
+      } catch {
+        // Let WasmRunner validate runnerUrl and fail fast if malformed.
+      }
       await this.runner.launchBuild(result.buildId, result.runnerUrl);
 
       const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;

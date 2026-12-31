@@ -20,6 +20,8 @@ export interface RunnerBootstrapConfig {
   runnerId: number;
   demoMode: boolean;
   wasmBinaryUrl: string;
+  fsBaseUrl?: string;
+  fsCwd?: string;
   wasmToken?: string;
   captureIntervalMs: number;
   dvrDurationSec: number;
@@ -69,16 +71,20 @@ export interface RunnerTransferredAudioTrack {
   endTimestampMs: number;
 }
 
+export type RunnerBootStage = 'runner_loaded' | 'fetching_wasm' | 'instantiating_wasm';
+
 export interface RunnerChildMessage {
   source: 'playtest-runner-child';
   runnerId: number;
   type:
+    | 'BOOT_STATUS'
     | 'READY'
     | 'DVR_SYNC'
     | 'LOG'
     | 'PANIC'
     | 'TOGGLE_PAUSE'
     | 'FOCUS_CHANGE';
+  stage?: RunnerBootStage;
   requestId?: number;
   liveFrame?: RunnerTransferredFrame | null;
   videoTrack?: RunnerTransferredVideoTrack | null;
@@ -117,6 +123,8 @@ export function parseRunnerBootstrapConfig(rawJson: string): RunnerBootstrapConf
   }
   const demoMode = Boolean(parsed.demoMode);
   const wasmBinaryUrl = typeof parsed.wasmBinaryUrl === 'string' ? parsed.wasmBinaryUrl.trim() : '';
+  const fsBaseUrl = typeof parsed.fsBaseUrl === 'string' ? parsed.fsBaseUrl.trim() : '';
+  const fsCwd = typeof parsed.fsCwd === 'string' ? parsed.fsCwd.trim() : '';
   const wasmToken = typeof parsed.wasmToken === 'string' ? parsed.wasmToken.trim() : '';
 
   if (!demoMode) {
@@ -132,6 +140,8 @@ export function parseRunnerBootstrapConfig(rawJson: string): RunnerBootstrapConf
     runnerId: typeof parsed.runnerId === 'number' && parsed.runnerId >= 1 ? parsed.runnerId : 1,
     demoMode,
     wasmBinaryUrl,
+    fsBaseUrl: fsBaseUrl || undefined,
+    fsCwd: fsCwd || undefined,
     wasmToken: wasmToken || undefined,
     captureIntervalMs:
       typeof parsed.captureIntervalMs === 'number' && parsed.captureIntervalMs >= 1

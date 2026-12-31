@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -26,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +47,7 @@ func (s *Service) httpHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/playtest/runner", s.handleRunnerHTML)
 	mux.HandleFunc("/playtest/wasm", s.handleWasmBinary)
+	mux.HandleFunc("/playtest/fs", s.handlePlaytestFS)
 	mux.HandleFunc("/playtest/captures", s.handleCaptureUpload)
 	mux.HandleFunc("/playtest/sprite-image", s.handleSpriteImage)
 	mux.HandleFunc("/playtest/sprite-import", s.handleSpriteImport)
@@ -554,13 +557,16 @@ func (s *Service) handleRunnerHTML(w http.ResponseWriter, r *http.Request) {
 
 	var wasmExecInline string
 	var wasmBinaryURL string
+	var fsBaseURL string
+	var fsCwd string
 	var wasmToken string
 	if !demoMode {
 		if buildID == "" {
 			http.Error(w, "Missing buildId query parameter", http.StatusBadRequest)
 			return
 		}
-		if _, err := s.resolveCompiledWasm(buildID); err != nil {
+		rec, err := s.resolveCompiledWasm(buildID)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
@@ -577,6 +583,13 @@ func (s *Service) handleRunnerHTML(w http.ResponseWriter, r *http.Request) {
 		wasmExecInline = strings.ReplaceAll(string(rawExec), "</script", `<\/script`)
 		wasmExecInline = strings.ReplaceAll(wasmExecInline, "</SCRIPT", `<\/SCRIPT`)
 		wasmBinaryURL = fmt.Sprintf("/playtest/wasm?buildId=%s", url.QueryEscape(buildID))
+		fsBaseURL = fmt.Sprintf("/playtest/fs?buildId=%s", url.QueryEscape(buildID))
+		_, cwdRel := resolvePlaytestFSJail(rec)
+		if cwdRel == "." || cwdRel == "" {
+			fsCwd = "/"
+		} else {
+			fsCwd = "/" + cwdRel
+		}
 		wasmToken = s.token
 	}
 
@@ -587,6 +600,8 @@ func (s *Service) handleRunnerHTML(w http.ResponseWriter, r *http.Request) {
 		captureIntervalMs: captureIntervalMs,
 		dvrDurationSec:    dvrDurationSec,
 		wasmBinaryURL:     wasmBinaryURL,
+		fsBaseURL:         fsBaseURL,
+		fsCwd:             fsCwd,
 		wasmToken:         wasmToken,
 		wasmExecInline:    wasmExecInline,
 	})
@@ -621,6 +636,248 @@ func (s *Service) handleWasmBinary(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, rec.wasmPath)
 }
 
+const maxPlaytestFSFileBytes int64 = 64 * 1024 * 1024
+
+func writePlaytestFSError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"code":  code,
+		"error": msg,
+	})
+}
+
+// resolvePlaytestFSJail returns the workspace jail root and the compiled package's
+// relative working directory inside that jail (e.g. fsRoot="/repo", cwdRel="game").
+func resolvePlaytestFSJail(rec wasmBuildRecord) (fsRoot string, cwdRel string) {
+	ws := strings.TrimSpace(rec.workspace)
+	cwd := strings.TrimSpace(rec.buildCwd)
+	if ws == "" {
+		return cwd, "."
+	}
+	if cwd == "" {
+		return ws, "."
+	}
+	cleanWS := filepath.Clean(ws)
+	cleanCWD := filepath.Clean(cwd)
+	if rel, err := filepath.Rel(cleanWS, cleanCWD); err == nil &&
+		rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return cleanWS, filepath.ToSlash(rel)
+	}
+	return cleanCWD, "."
+}
+
+func normalizePlaytestFSRelPath(raw, cwdRel string) (string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("path contains null byte")
+	}
+	normalized := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	isAbs := strings.HasPrefix(normalized, "/")
+
+	var stack []string
+	if !isAbs && cwdRel != "" && cwdRel != "." {
+		for _, seg := range strings.Split(filepath.ToSlash(cwdRel), "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if seg == ".." || strings.HasPrefix(seg, ".") {
+				return "", fmt.Errorf("invalid build working directory")
+			}
+			stack = append(stack, seg)
+		}
+	}
+
+	if normalized != "" && normalized != "." && normalized != "/" {
+		for _, part := range strings.Split(strings.TrimPrefix(normalized, "/"), "/") {
+			if part == "" || part == "." {
+				continue
+			}
+			if part == ".." {
+				if len(stack) == 0 {
+					return "", fmt.Errorf("path %q escapes workspace root; bind or preview the parent repository folder if this package reads sibling files via '../'", raw)
+				}
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if strings.HasPrefix(part, ".") {
+				return "", fmt.Errorf("hidden dot-paths are not readable from the Playtest WASM sandbox")
+			}
+			stack = append(stack, part)
+		}
+	}
+	if len(stack) == 0 {
+		return ".", nil
+	}
+	return strings.Join(stack, "/"), nil
+}
+
+// handlePlaytestFS provides a strictly read-only, token-authenticated, pathguard-jailed
+// virtual filesystem bridge scoped to the bound/previewed workspace root while preserving
+// the compiled package's relative working directory (so nested modules like ./game can read
+// both ./data and sibling workspace assets like ../audio without escaping the workspace).
+func (s *Service) handlePlaytestFS(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeWasmRequest(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	buildID := strings.TrimSpace(q.Get("buildId"))
+	rec, err := s.resolveCompiledWasm(buildID)
+	if err != nil {
+		status := http.StatusNotFound
+		code := "ENOENT"
+		if strings.Contains(err.Error(), "invalid buildId") || strings.Contains(err.Error(), "missing buildId") {
+			status = http.StatusBadRequest
+			code = "EINVAL"
+		}
+		writePlaytestFSError(w, status, code, err.Error())
+		return
+	}
+	fsRoot, cwdRel := resolvePlaytestFSJail(rec)
+	if strings.TrimSpace(fsRoot) == "" {
+		writePlaytestFSError(w, http.StatusNotFound, "ENOENT", "workspace filesystem is unavailable for this build")
+		return
+	}
+
+	op := strings.ToLower(strings.TrimSpace(q.Get("op")))
+	switch op {
+	case "stat", "readdir", "read":
+	default:
+		writePlaytestFSError(w, http.StatusBadRequest, "EINVAL", "invalid op (expected stat, readdir, or read)")
+		return
+	}
+
+	relPath, relErr := normalizePlaytestFSRelPath(q.Get("path"), cwdRel)
+	if relErr != nil {
+		writePlaytestFSError(w, http.StatusForbidden, "EACCES", relErr.Error())
+		return
+	}
+
+	guard, gErr := pathguard.New(pathguard.Config{
+		PluginRoot: os.Getenv("PLUGIN_ROOT"),
+	})
+	if gErr != nil {
+		writePlaytestFSError(w, http.StatusInternalServerError, "EIO", fmt.Sprintf("initialize pathguard: %v", gErr))
+		return
+	}
+	rootDir, rErr := guard.ResolveRoot(fsRoot)
+	if rErr != nil {
+		writePlaytestFSError(w, http.StatusForbidden, "EACCES", rErr.Error())
+		return
+	}
+
+	resolved := rootDir
+	if relPath != "." {
+		resolved, err = guard.ResolveRead(rootDir, relPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writePlaytestFSError(w, http.StatusNotFound, "ENOENT", "no such file or directory")
+				return
+			}
+			writePlaytestFSError(w, http.StatusForbidden, "EACCES", err.Error())
+			return
+		}
+	}
+
+	fi, statErr := os.Stat(resolved)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			writePlaytestFSError(w, http.StatusNotFound, "ENOENT", "no such file or directory")
+			return
+		}
+		if errors.Is(statErr, os.ErrPermission) {
+			writePlaytestFSError(w, http.StatusForbidden, "EACCES", "permission denied")
+			return
+		}
+		writePlaytestFSError(w, http.StatusInternalServerError, "EIO", statErr.Error())
+		return
+	}
+
+	switch op {
+	case "stat":
+		posixMode := uint32(0o100444)
+		size := fi.Size()
+		if fi.IsDir() {
+			posixMode = 0o040555
+			size = 0
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(struct {
+			IsDir   bool   `json:"isDir"`
+			Size    int64  `json:"size"`
+			Mode    uint32 `json:"mode"`
+			MtimeMs int64  `json:"mtimeMs"`
+		}{
+			IsDir:   fi.IsDir(),
+			Size:    size,
+			Mode:    posixMode,
+			MtimeMs: fi.ModTime().UnixMilli(),
+		})
+
+	case "readdir":
+		if !fi.IsDir() {
+			writePlaytestFSError(w, http.StatusBadRequest, "ENOTDIR", "not a directory")
+			return
+		}
+		dirEntries, readErr := os.ReadDir(resolved)
+		if readErr != nil {
+			writePlaytestFSError(w, http.StatusInternalServerError, "EIO", readErr.Error())
+			return
+		}
+		names := make([]string, 0, len(dirEntries))
+		for _, entry := range dirEntries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			childRel := name
+			if relPath != "." {
+				childRel = relPath + "/" + name
+			}
+			if _, checkErr := guard.ResolveRead(rootDir, childRel); checkErr != nil {
+				continue
+			}
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(struct {
+			Entries []string `json:"entries"`
+		}{
+			Entries: names,
+		})
+
+	case "read":
+		if fi.IsDir() {
+			writePlaytestFSError(w, http.StatusBadRequest, "EISDIR", "illegal operation on a directory")
+			return
+		}
+		if fi.Size() > maxPlaytestFSFileBytes {
+			writePlaytestFSError(w, http.StatusRequestEntityTooLarge, "EFBIG", fmt.Sprintf("file exceeds %d MiB limit", maxPlaytestFSFileBytes/(1024*1024)))
+			return
+		}
+		raw, readErr := os.ReadFile(resolved)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				writePlaytestFSError(w, http.StatusNotFound, "ENOENT", "no such file or directory")
+				return
+			}
+			writePlaytestFSError(w, http.StatusInternalServerError, "EIO", readErr.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(raw)
+		}
+	}
+}
+
 type runnerHTMLParams struct {
 	runnerID          int
 	demoMode          bool
@@ -628,6 +885,8 @@ type runnerHTMLParams struct {
 	captureIntervalMs int
 	dvrDurationSec    int
 	wasmBinaryURL     string
+	fsBaseURL         string
+	fsCwd             string
 	wasmToken         string
 	wasmExecInline    string
 }
@@ -645,6 +904,8 @@ func buildRunnerHTML(p runnerHTMLParams) (string, error) {
 		RunnerID          int    `json:"runnerId"`
 		DemoMode          bool   `json:"demoMode"`
 		WasmBinaryURL     string `json:"wasmBinaryUrl"`
+		FsBaseURL         string `json:"fsBaseUrl,omitempty"`
+		FsCwd             string `json:"fsCwd,omitempty"`
 		WasmToken         string `json:"wasmToken,omitempty"`
 		CaptureIntervalMs int    `json:"captureIntervalMs"`
 		DvrDurationSec    int    `json:"dvrDurationSec"`
@@ -653,6 +914,8 @@ func buildRunnerHTML(p runnerHTMLParams) (string, error) {
 		RunnerID:          p.runnerID,
 		DemoMode:          p.demoMode,
 		WasmBinaryURL:     p.wasmBinaryURL,
+		FsBaseURL:         p.fsBaseURL,
+		FsCwd:             p.fsCwd,
 		WasmToken:         p.wasmToken,
 		CaptureIntervalMs: p.captureIntervalMs,
 		DvrDurationSec:    ClampDvrDurationSec(p.dvrDurationSec),

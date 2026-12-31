@@ -55,6 +55,7 @@ type BuildResult struct {
 type wasmBuildRecord struct {
 	buildID   string
 	workspace string
+	buildCwd  string
 	pkg       string
 	wasmPath  string
 	wasmBytes int64
@@ -126,11 +127,22 @@ func (s *Service) compileGoWasmResolved(ctx context.Context, resolvedWorkspace, 
 	buildCwd := resolvedWorkspace
 	buildTargetPkg := resolvedPkg
 	if resolvedPkg != "." {
-		if _, err := os.Stat(filepath.Join(resolvedWorkspace, "go.mod")); os.IsNotExist(err) {
-			candidateModDir := filepath.Join(resolvedWorkspace, filepath.FromSlash(resolvedPkg))
-			if _, subErr := os.Stat(filepath.Join(candidateModDir, "go.mod")); subErr == nil {
-				buildCwd = candidateModDir
-				buildTargetPkg = "."
+		candidateDir := filepath.Join(resolvedWorkspace, filepath.FromSlash(resolvedPkg))
+		for cur := candidateDir; ; cur = filepath.Dir(cur) {
+			if _, subErr := os.Stat(filepath.Join(cur, "go.mod")); subErr == nil {
+				if relPkg, relErr := filepath.Rel(cur, candidateDir); relErr == nil {
+					buildCwd = cur
+					relSlash := filepath.ToSlash(relPkg)
+					if relSlash == "." {
+						buildTargetPkg = "."
+					} else {
+						buildTargetPkg = "./" + relSlash
+					}
+				}
+				break
+			}
+			if cur == resolvedWorkspace || filepath.Dir(cur) == cur {
+				break
 			}
 		}
 	}
@@ -205,6 +217,7 @@ func (s *Service) compileGoWasmResolved(ctx context.Context, resolvedWorkspace, 
 	rec := wasmBuildRecord{
 		buildID:   buildID,
 		workspace: resolvedWorkspace,
+		buildCwd:  buildCwd,
 		pkg:       resolvedPkg,
 		wasmPath:  outputWasmPath,
 		wasmBytes: st.Size(),

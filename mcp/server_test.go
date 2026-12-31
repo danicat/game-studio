@@ -671,8 +671,24 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		t.Fatalf("open_playtest(workspace) failed: %v", err)
 	}
 	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
-	if openOut.Workspace != gameWS || openOut.Pkg != "./examples/demo" || !openOut.HasGoMod || openOut.NeedsWorkspace {
-		t.Fatalf("expected open_playtest(workspace) to discover ./examples/demo with needsWorkspace=false, got %+v", openOut)
+	if openOut.Workspace != gameWS || openOut.Pkg != "." || !openOut.HasGoMod || openOut.NeedsWorkspace {
+		t.Fatalf("expected open_playtest(workspace) to default to root '.' with needsWorkspace=false, got %+v", openOut)
+	}
+
+	// 1a. Explicit relative pkg resolves cleanly without magic discovery.
+	explicitRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "open_playtest",
+		Arguments: map[string]any{
+			"workspace": gameWS,
+			"pkg":       "./examples/demo",
+		},
+	})
+	if err != nil {
+		t.Fatalf("open_playtest(workspace, pkg) failed: %v", err)
+	}
+	explicitOut := decodeStructured[OpenPlaytestOutput](t, explicitRes)
+	if explicitOut.Workspace != gameWS || explicitOut.Pkg != "./examples/demo" || !explicitOut.HasGoMod || explicitOut.NeedsWorkspace {
+		t.Fatalf("expected explicit open_playtest(workspace, ./examples/demo), got %+v", explicitOut)
 	}
 
 	// 1b. Explicit missing pkg must fail fast rather than silently falling back.
@@ -3292,7 +3308,7 @@ func TestPlaytestWorkspaceAndGameStudioSettingsTools(t *testing.T) {
 		t.Fatalf("playtest_workspace(inspect) failed: %v", err)
 	}
 	inspectOut := decodeStructured[PlaytestWorkspaceOutput](t, inspectRes)
-	if inspectOut.Action != "inspect" || !inspectOut.HasGoMod || len(inspectOut.Packages) != 2 {
+	if inspectOut.Action != "inspect" || !inspectOut.HasGoMod || inspectOut.Pkg != "." || len(inspectOut.Packages) != 1 || inspectOut.Packages[0] != "." {
 		t.Fatalf("unexpected playtest_workspace(inspect) output: %+v", inspectOut)
 	}
 	blockedRes, err := cliSession.CallTool(ctx, &mcp.CallToolParams{

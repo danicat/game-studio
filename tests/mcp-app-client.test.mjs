@@ -1285,3 +1285,166 @@ test('Canonical file pointer standard: user-owned files, plugin-owned scratch li
     setWorkspaceBound(false);
   }
 });
+
+test('installReadOnlyWasmFS bridges stat, readdir, open, read, pread, sibling ../ inside workspace, and rejects escapes/writes', async () => {
+  const { installReadOnlyWasmFS, resolveVirtualPosixPath, resolveVirtualPosixPathInCwd } = await import(
+    '../src/runner/wasmFs.ts'
+  );
+  const { formatRunnerBootTimeoutMessage } = await import('../src/engine/WasmRunner.ts');
+
+  assert.equal(resolveVirtualPosixPath('data', 'HERO.CPK'), '/data/HERO.CPK');
+  assert.equal(resolveVirtualPosixPath('/data/./sub/../HERO.CPK'), '/data/HERO.CPK');
+  assert.equal(resolveVirtualPosixPathInCwd('/game', 'data/HERO.CPK'), '/game/data/HERO.CPK');
+  assert.equal(resolveVirtualPosixPathInCwd('/game', '../extracted/cdda/t38.wav'), '/extracted/cdda/t38.wav');
+  assert.throws(
+    () => resolveVirtualPosixPathInCwd('/game', '../../outside.txt'),
+    (err) => err && err.code === 'EACCES' && /escapes workspace root/i.test(err.message)
+  );
+
+  assert.match(
+    formatRunnerBootTimeoutMessage({
+      timeoutMs: 30_000,
+      origin: 'http://127.0.0.1:41234',
+      buildId: 'b1',
+      iframeLoaded: false,
+      lastStage: null,
+    }),
+    /did not finish loading/i
+  );
+  assert.match(
+    formatRunnerBootTimeoutMessage({
+      timeoutMs: 30_000,
+      origin: 'http://127.0.0.1:41234',
+      buildId: 'b1',
+      iframeLoaded: true,
+      lastStage: null,
+    }),
+    /no startup handshake/i
+  );
+  assert.match(
+    formatRunnerBootTimeoutMessage({
+      timeoutMs: 30_000,
+      origin: 'http://127.0.0.1:41234',
+      buildId: 'b1',
+      iframeLoaded: true,
+      lastStage: 'instantiating_wasm',
+      lastLog: '[LOG] loading...',
+    }),
+    /instantiating the compiled WASM module.*loading\.\.\./i
+  );
+
+  const payload = new TextEncoder().encode('HELLO-VALIS-3');
+  const wavPayload = new TextEncoder().encode('RIFF-TRACK-38');
+  const seenHeaders = [];
+  const fakeFetch = async (url, init) => {
+    seenHeaders.push(init?.headers);
+    const u = new URL(url, 'http://127.0.0.1:9999');
+    const op = u.searchParams.get('op');
+    const p = u.searchParams.get('path');
+    if (op === 'stat' && p === '/game/data/HERO.CPK') {
+      return new Response(
+        JSON.stringify({ isDir: false, size: payload.length, mode: 0o100444, mtimeMs: 1700000000000 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (op === 'stat' && p === '/extracted/cdda/t38.wav') {
+      return new Response(
+        JSON.stringify({ isDir: false, size: wavPayload.length, mode: 0o100444, mtimeMs: 1700000000000 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (op === 'stat' && p === '/game/data') {
+      return new Response(
+        JSON.stringify({ isDir: true, size: 0, mode: 0o040555, mtimeMs: 1700000000000 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (op === 'readdir' && p === '/game/data') {
+      return new Response(JSON.stringify({ entries: ['HERO.CPK', 'SFX.PCM'] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (op === 'read' && p === '/game/data/HERO.CPK') {
+      return new Response(payload, { status: 200 });
+    }
+    if (op === 'read' && p === '/extracted/cdda/t38.wav') {
+      return new Response(wavPayload, { status: 200 });
+    }
+    return new Response(JSON.stringify({ code: 'ENOENT', error: 'not found' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const stdoutChunks = [];
+  const fakeGlobal = {
+    fs: {
+      writeSync(_fd, buf) {
+        stdoutChunks.push(new TextDecoder().decode(buf));
+        return buf.length;
+      },
+    },
+  };
+
+  installReadOnlyWasmFS({
+    fsBaseUrl: '/playtest/fs?buildId=abc',
+    fsCwd: '/game',
+    wasmToken: 'tok-xyz',
+    fetchImpl: fakeFetch,
+    targetGlobal: fakeGlobal,
+  });
+
+  const fsShim = fakeGlobal.fs;
+  assert.equal(fakeGlobal.process.cwd(), '/game');
+  assert.equal(fakeGlobal.path.resolve('data', 'HERO.CPK'), '/game/data/HERO.CPK');
+  assert.equal(fakeGlobal.path.resolve('../extracted/cdda/t38.wav'), '/extracted/cdda/t38.wav');
+
+  fsShim.writeSync(1, new TextEncoder().encode('boot ok\n'));
+  assert.deepEqual(stdoutChunks, ['boot ok\n']);
+
+  const callCb = (fn, ...args) =>
+    new Promise((resolve, reject) => {
+      fn(...args, (err, val) => (err ? reject(err) : resolve(val)));
+    });
+
+  await assert.rejects(
+    callCb(fsShim.open, 'data/HERO.CPK', fsShim.constants.O_WRONLY, 0),
+    (err) => err && err.code === 'EROFS'
+  );
+  await assert.rejects(
+    callCb(fsShim.stat, '../../outside.txt'),
+    (err) => err && err.code === 'EACCES'
+  );
+
+  const fd = await callCb(fsShim.open, 'data/HERO.CPK', 0, 0);
+  const st = await callCb(fsShim.fstat, fd);
+  assert.equal(st.isDirectory(), false);
+  assert.equal(st.size, payload.length);
+
+  const buf1 = new Uint8Array(5);
+  const n1 = await callCb(fsShim.read, fd, buf1, 0, 5, null);
+  assert.equal(n1, 5);
+  assert.equal(new TextDecoder().decode(buf1), 'HELLO');
+
+  const buf2 = new Uint8Array(7);
+  const n2 = await callCb(fsShim.read, fd, buf2, 0, 7, 6);
+  assert.equal(n2, 7);
+  assert.equal(new TextDecoder().decode(buf2), 'VALIS-3');
+  await callCb(fsShim.close, fd);
+
+  const wavFd = await callCb(fsShim.open, '../extracted/cdda/t38.wav', 0, 0);
+  const wavBuf = new Uint8Array(wavPayload.length);
+  const wn = await callCb(fsShim.read, wavFd, wavBuf, 0, wavPayload.length, null);
+  assert.equal(wn, wavPayload.length);
+  assert.equal(new TextDecoder().decode(wavBuf), 'RIFF-TRACK-38');
+  await callCb(fsShim.close, wavFd);
+
+  const entries = await callCb(fsShim.readdir, 'data');
+  assert.deepEqual(entries, ['HERO.CPK', 'SFX.PCM']);
+  await assert.rejects(
+    callCb(fsShim.stat, 'data/NOPE.CPK'),
+    (err) => err && err.code === 'ENOENT'
+  );
+  assert.ok(seenHeaders.every((h) => h && h['X-Playtest-Token'] === 'tok-xyz'));
+});
