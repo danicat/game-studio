@@ -344,7 +344,7 @@ test('uploadCaptureToUrl streams binary MP4 and base64 PNG with X-Playtest-Token
         },
         'wrong-tok'
       ),
-      /Capture upload failed:.*HTTP 403.*Verify the active workspace binding and session token/
+      /Capture upload failed:.*HTTP 403.*Verify the active folder and session token/
     );
   } finally {
     clearCaptureUploadConfig();
@@ -415,9 +415,7 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
     formatCaptureMessage,
     formatBuildErrorMessage,
     formatStudioErrorMessage,
-    formatConnectWorkspaceMessage,
   } = await import('../src/utils/api.ts');
-  const { generateBindToken, isValidBindToken } = await import('@danicat/mcp-app-kit-ui/bind');
   const mp4Msg = formatCaptureMessage(
     {
       captureId: '0123456789abcdef0123456789abcdef',
@@ -518,19 +516,6 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
   assert.ok(studioMsg.startsWith('[Game Studio · Studio Error]\nAudio Error\n\nWorkspace: /tmp/mygame'));
   assert.ok(studioMsg.includes('Context:\nAudioContext failed to resume'));
   assert.doesNotMatch(studioMsg, /^###|\*\*|```|`/m, 'Plain-text studio error must not contain raw Markdown syntax');
-
-  const tok = generateBindToken();
-  assert.match(tok, /^[A-Za-z0-9_-]{24,64}$/, 'generateBindToken must emit a 24..64 char URL-safe bind token');
-  assert.equal(isValidBindToken(tok), true, 'isValidBindToken must accept generated tokens');
-  const connectMsg = formatConnectWorkspaceMessage(tok);
-  assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
-  assert.ok(connectMsg.includes(`bind_token "${tok}"`));
-  assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m, 'Connect Workspace message must not contain raw Markdown syntax');
-  assert.throws(
-    () => formatConnectWorkspaceMessage(''),
-    /token must be 24 to 64/,
-    'formatConnectWorkspaceMessage must fail fast without a valid bind token'
-  );
 });
 
 test('Studio theme preference decoupling maps host vs user theme overrides accurately', async () => {
@@ -656,11 +641,6 @@ test('Sprite Studio playback sequence and context envelope', async () => {
   });
   assert.ok(wtSpriteMsg.includes('Worktree: feat-pixel-art (linked)'));
   assert.ok(!spriteMsg.includes('Worktree:'), 'Primary checkout envelope must omit Worktree line');
-
-  const { generateBindToken } = await import('@danicat/mcp-app-kit-ui/bind');
-  const connectMsg = formatConnectWorkspaceMessage(generateBindToken());
-  assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
-  assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m);
 });
 
 test('Playtest handoffs omit misleading unbound-project warning in unbound mode and in bundled app.html', async () => {
@@ -853,9 +833,9 @@ test('fetchSpriteImageBlobUrl rebases stale loopback origins and retries once on
 });
 
 test('v0.3.0 scratch-path guard blocks ephemeral scratch directories and sanitizes two-tier settings', async () => {
-  const { isScratchWorkspacePath } = await import('@danicat/mcp-app-kit-ui/bind');
   const {
     getWorkspacePath,
+    isScratchWorkspacePath,
     isWorkspaceBound,
     normalizeTwoTierSettingsResponse,
     setWorkspaceBound,
@@ -966,6 +946,9 @@ test('Playtest UX copy, Dark Mode tokens, dead shell removal, and plain-English 
 
   const playtestUi = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
   assert.doesNotMatch(playtestUi, /Read-Only Preview/, 'Playtest UI must not display "Read-Only Preview" meta-commentary');
+  assert.doesNotMatch(playtestUi, /Bind to Workspace/, 'Playtest UI must not display retired "Bind to Workspace" chrome');
+  assert.doesNotMatch(playtestUi, /ready-preview-badge/, 'Playtest UI must not display retired "Preview" badge');
+  assert.match(playtestUi, /createFolderSwitcher/, 'Playtest UI must wire shared Folder Switcher');
   assert.doesNotMatch(playtestUi, /downloadCaptureFile/, 'Playtest capture Save must use $HOME MCP save instead of host ui/download-file');
   assert.match(playtestUi, /saveLooseAsset/, 'Playtest capture Save must call saveLooseAsset for $HOME writes');
 

@@ -32,7 +32,7 @@ import (
 
 	"github.com/danicat/mcp-app-kit/auth"
 	"github.com/danicat/mcp-app-kit/auth/gemini"
-	"github.com/danicat/mcp-app-kit/bind"
+	"github.com/danicat/mcp-app-kit/scratch"
 	"github.com/danicat/mcp-app-kit/settings"
 	"google.golang.org/genai"
 )
@@ -944,7 +944,7 @@ func TestLoopbackBearerAuthPNACORSAndScratchIsolation(t *testing.T) {
 	}
 }
 
-func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
+func TestTwoTierSettingsServiceMethods(t *testing.T) {
 	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "settings-data")
 	wsDir := filepath.Join(t.TempDir(), "bound-game")
@@ -956,20 +956,6 @@ func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
 		t.Fatalf("NewService failed: %v", err)
 	}
 	defer func() { _ = svc.Close() }()
-
-	// FailBind wakes waiter with *bind.RejectedError wrapping bind.ErrRejected.
-	const tok = "reject-token-service-1234567890"
-	if err := svc.FailBind(tok, "No folder open."); err != nil {
-		t.Fatalf("FailBind failed: %v", err)
-	}
-	_, bound, err := svc.AwaitBind(context.Background(), tok, 200*time.Millisecond)
-	if bound || !errors.Is(err, bind.ErrRejected) {
-		t.Fatalf("expected bind.ErrRejected from AwaitBind after FailBind, got bound=%v err=%v", bound, err)
-	}
-	var rej *bind.RejectedError
-	if !errors.As(err, &rej) || rej.Reason != "No folder open." {
-		t.Fatalf("expected RejectedError reason %q, got %v", "No folder open.", err)
-	}
 
 	// Two-tier settings: global save writes settings.json (no preferences.json); workspace overrides overlay cleanly; reset restores global.
 	snap, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{
@@ -1045,31 +1031,18 @@ func TestScratchPathMechanicalGuard(t *testing.T) {
 
 	// 1. ValidateWorkspacePath and ResolveWorkspace must reject both scratch root and session subdir.
 	for _, forbidden := range []string{svc.ScratchBaseDir(), scratchSessionDir} {
-		if _, err := svc.ValidateWorkspacePath(forbidden); !errors.Is(err, bind.ErrScratchWorkspace) {
-			t.Fatalf("ValidateWorkspacePath(%q) = %v, want errors.Is(_, bind.ErrScratchWorkspace)", forbidden, err)
+		if _, err := svc.ValidateWorkspacePath(forbidden); !errors.Is(err, scratch.ErrScratchPath) {
+			t.Fatalf("ValidateWorkspacePath(%q) = %v, want errors.Is(_, scratch.ErrScratchPath)", forbidden, err)
 		}
-		if _, err := svc.ResolveWorkspace(forbidden, ""); !errors.Is(err, bind.ErrScratchWorkspace) {
-			t.Fatalf("ResolveWorkspace(%q) = %v, want errors.Is(_, bind.ErrScratchWorkspace)", forbidden, err)
+		if _, err := svc.ResolveWorkspace(forbidden, ""); !errors.Is(err, scratch.ErrScratchPath) {
+			t.Fatalf("ResolveWorkspace(%q) = %v, want errors.Is(_, scratch.ErrScratchPath)", forbidden, err)
 		}
 	}
 
-	// 2. bind.Store validator mechanically refuses Fulfill with any scratch workspace path.
-	const tokScratch = "scratch-guard-token-1111111111"
-	if err := svc.binds.Fulfill(tokScratch, BindResult{Workspace: scratchSessionDir}); !errors.Is(err, bind.ErrScratchWorkspace) {
-		t.Fatalf("binds.Fulfill(scratch) = %v, want bind.ErrScratchWorkspace", err)
-	}
-	if ok := svc.FulfillBind(tokScratch, BindResult{Workspace: scratchSessionDir}); ok {
-		t.Fatalf("FulfillBind(scratch) returned true, want false")
-	}
-
-	// 3. Valid workspace still fulfills cleanly.
-	const tokValid = "scratch-guard-token-2222222222"
-	if ok := svc.FulfillBind(tokValid, BindResult{Workspace: validWS, Pkg: "."}); !ok {
-		t.Fatalf("FulfillBind(validWS) returned false, want true")
-	}
-	res, bound, err := svc.AwaitBind(context.Background(), tokValid, 200*time.Millisecond)
-	if err != nil || !bound || res.Workspace != validWS {
-		t.Fatalf("AwaitBind(validWS) = (%+v, %v, %v), want bound=%v", res, bound, err, true)
+	// 2. Valid workspace still resolves cleanly.
+	info, err := svc.ResolveWorkspace(validWS, "")
+	if err != nil || info.Workspace != validWS {
+		t.Fatalf("ResolveWorkspace(validWS) = (%+v, %v), want %q", info, err, validWS)
 	}
 }
 

@@ -174,18 +174,18 @@ func (s *Service) ValidateWorkspacePath(workspaceInput string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := mcpui.ValidateWorkspaceBinding(resolved, s.ScratchBaseDir()); err != nil {
+	if err := mcpui.ValidateWorkspacePath(resolved, s.ScratchBaseDir()); err != nil {
 		return "", err
 	}
 	return resolved, nil
 }
 
-// ValidateStandalonePreviewPath validates a local Go/Ebitengine game directory under $HOME
-// for unbound read-only preview using pathguard.Guard.ResolveStandaloneRead.
-func (s *Service) ValidateStandalonePreviewPath(workspaceInput string) (string, error) {
-	raw := strings.TrimSpace(workspaceInput)
+// ValidateHomeFolderPath validates a local project directory under $HOME selected via
+// Folder Switcher (Browse..., Recent folders, or direct path input) using pathguard.Guard.ResolveHomeDir.
+func (s *Service) ValidateHomeFolderPath(folderInput string) (string, error) {
+	raw := strings.TrimSpace(folderInput)
 	if raw == "" {
-		return "", fmt.Errorf("missing or empty \"workspace\" directory path for read-only preview")
+		return "", fmt.Errorf("missing or empty folder path")
 	}
 	if strings.HasPrefix(raw, "file://") {
 		norm, err := pathjail.NormalizePath(raw, "")
@@ -204,7 +204,7 @@ func (s *Service) ValidateStandalonePreviewPath(workspaceInput string) (string, 
 	if err != nil {
 		return "", fmt.Errorf("initialize pathguard: %w", err)
 	}
-	resolved, err := guard.ResolveStandaloneRead(homeDir, raw)
+	resolved, err := guard.ResolveHomeDir(homeDir, raw)
 	if err != nil {
 		return "", fmt.Errorf("access denied: %w", err)
 	}
@@ -212,22 +212,12 @@ func (s *Service) ValidateStandalonePreviewPath(workspaceInput string) (string, 
 	if err == nil && resolved == resolvedHome {
 		return "", fmt.Errorf("access denied: bare home directory %q is not a valid game workspace", resolved)
 	}
-	info, statErr := os.Stat(resolved)
-	if statErr != nil {
-		if os.IsNotExist(statErr) {
-			return "", fmt.Errorf("workspace directory does not exist: %q", resolved)
-		}
-		return "", fmt.Errorf("stat workspace directory %q: %w", resolved, statErr)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("workspace path is not a directory: %q", resolved)
-	}
 	if roots := pathjail.AllowedRoots(s.dataDir); len(roots) > 0 {
 		if err := pathguard.EnsureConfined(roots, resolved); err != nil {
 			return "", fmt.Errorf("access denied: path %q is outside allowed workspace directories: %w", resolved, err)
 		}
 	}
-	if err := mcpui.ValidateWorkspaceBinding(resolved, s.ScratchBaseDir()); err != nil {
+	if err := mcpui.ValidateWorkspacePath(resolved, s.ScratchBaseDir()); err != nil {
 		return "", err
 	}
 	return resolved, nil
@@ -236,16 +226,13 @@ func (s *Service) ValidateStandalonePreviewPath(workspaceInput string) (string, 
 // ResolveWorkspace normalizes workspaceInput, enforces workspace path confinement,
 // discovers its main package(s), and checks for go.mod.
 func (s *Service) ResolveWorkspace(workspaceInput, requestedPkg string) (WorkspaceInfo, error) {
-	resolvedPath, err := s.ValidateWorkspacePath(workspaceInput)
-	if err != nil {
-		return WorkspaceInfo{}, err
+	raw := strings.TrimSpace(workspaceInput)
+	if raw != "" && !filepath.IsAbs(raw) && !strings.HasPrefix(raw, "~") && !strings.HasPrefix(raw, "file://") {
+		if homeResolved, err := s.ValidateHomeFolderPath(raw); err == nil {
+			return s.resolveWorkspaceInfo(homeResolved, requestedPkg)
+		}
 	}
-	return s.resolveWorkspaceInfo(resolvedPath, requestedPkg)
-}
-
-// ResolvePreviewWorkspace resolves a read-only preview Go workspace under $HOME without mutating it.
-func (s *Service) ResolvePreviewWorkspace(workspaceInput, requestedPkg string) (WorkspaceInfo, error) {
-	resolvedPath, err := s.ValidateStandalonePreviewPath(workspaceInput)
+	resolvedPath, err := s.ValidateWorkspacePath(workspaceInput)
 	if err != nil {
 		return WorkspaceInfo{}, err
 	}

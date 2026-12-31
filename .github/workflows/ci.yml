@@ -35,7 +35,7 @@ permissions:
 
 jobs:
   ci:
-    uses: danicat/mcp-app-kit/.github/workflows/ci-go.yml@63fef9a5fab5b64be01a2f85949be2816a77c76c # v0.5.1
+    uses: danicat/mcp-app-kit/.github/workflows/ci-go.yml@85b79dbd1dfc758edf40e21316dad58e195911f0 # v0.6.0
     with:
       go-version: '1.26'
       go-dir: 'mcp'
@@ -45,4 +45,4 @@ jobs:
       ui-test-cmd: 'npm run typecheck && npm test'
       html-bundle-path: 'mcp/playtest/assets/app.html'
       check-launcher: true
-      kit-ref: '63fef9a5fab5b64be01a2f85949be2816a77c76c' # v0.5.1
+      kit-ref: '85b79dbd1dfc758edf40e21316dad58e195911f0' # v0.6.0

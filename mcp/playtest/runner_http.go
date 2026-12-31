@@ -695,7 +695,7 @@ func normalizePlaytestFSRelPath(raw, cwdRel string) (string, error) {
 			}
 			if part == ".." {
 				if len(stack) == 0 {
-					return "", fmt.Errorf("path %q escapes workspace root; bind or preview the parent repository folder if this package reads sibling files via '../'", raw)
+					return "", fmt.Errorf("path %q escapes workspace root; open the parent repository folder in the Folder Switcher if this package reads sibling files via '../'", raw)
 				}
 				stack = stack[:len(stack)-1]
 				continue

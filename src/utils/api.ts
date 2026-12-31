@@ -14,11 +14,6 @@
  * limitations under the License.
  */
 
-import {
-  DEFAULT_BIND_REJECT_REASON,
-  formatConnectMessage,
-  isScratchWorkspacePath,
-} from '@danicat/mcp-app-kit-ui/bind';
 import type { AuthStatusSnapshot } from '@danicat/mcp-app-kit-ui/auth-setup';
 import type { FilePickerDirectoryListing } from '@danicat/mcp-app-kit-ui/file-picker';
 import {
@@ -107,9 +102,8 @@ export interface WorkspaceInfo {
 
 export interface OpenPlaytestPayload {
   workspace?: string;
+  homeDir?: string;
   needsWorkspace?: boolean;
-  bindError?: string;
-  bind_error?: string;
   pkg?: string;
   packages?: string[];
   hasGoMod?: boolean;
@@ -211,7 +205,14 @@ export interface SendToChatResponse {
   resourceUri?: string;
 }
 
-export { DEFAULT_BIND_REJECT_REASON };
+const SCRATCH_PATH_RE =
+  /(?:^|\/)(?:plugin_data\/[^/]+\/scratch|\.gemini\/antigravity\/plugin_data\/[^/]+\/scratch|game-studio\/scratch)(?:\/|$)/i;
+
+export function isScratchWorkspacePath(rawPath: string | null | undefined): boolean {
+  const normalized = (rawPath || '').trim().replace(/\\/g, '/');
+  if (!normalized) return false;
+  return SCRATCH_PATH_RE.test(normalized);
+}
 
 let activeWorkspacePath = '';
 let activeWorkspaceBound = false;
@@ -280,28 +281,6 @@ function linkedWorktreeLine(explicitBranch?: string): string | null {
     return `Worktree: ${activeWorkspaceGitMeta.branch || 'detached'} (linked)`;
   }
   return null;
-}
-
-export interface PlaytestAwaitBindPayload extends OpenPlaytestPayload {
-  bound: boolean;
-  rejected?: boolean;
-  reason?: string;
-}
-
-export function formatConnectWorkspaceMessage(bindToken: string): string {
-  return formatConnectMessage('Game Studio', 'open_playtest', bindToken);
-}
-
-export async function awaitWorkspaceBind(
-  bindToken: string,
-  timeoutMs = 15000,
-  signal?: AbortSignal
-): Promise<PlaytestAwaitBindPayload> {
-  return await callPlaytestTool<PlaytestAwaitBindPayload>(
-    'playtest_await_bind',
-    { bind_token: bindToken, timeout_ms: timeoutMs },
-    signal ? { signal } : undefined
-  );
 }
 
 export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-3';
@@ -412,14 +391,14 @@ export async function saveTwoTierSettings(params: {
 }
 
 export interface InspectWorkspaceOutput extends WorkspaceInfo {
+  homeDir?: string;
   workspaceSpriteProjects?: SpriteProjectListItem[];
-  readOnlyPreview?: boolean;
+  twoTierSettings?: RawTwoTierSettingsPayload;
 }
 
 export async function inspectWorkspace(
   workspace: string,
-  pkg?: string,
-  preview = true
+  pkg?: string
 ): Promise<InspectWorkspaceOutput> {
   const trimmed = workspace.trim();
   if (!trimmed) {
@@ -427,7 +406,6 @@ export async function inspectWorkspace(
   }
   const args: Record<string, unknown> = {
     workspace: trimmed,
-    preview,
   };
   if (pkg && pkg.trim()) {
     args.pkg = pkg.trim();
@@ -541,7 +519,6 @@ export interface BuildWasmProgress {
 export async function buildWasm(params: {
   workspace: string;
   pkg?: string;
-  preview?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: BuildWasmProgress) => void;
 }): Promise<BuildWasmResult> {
@@ -569,7 +546,6 @@ export async function buildWasm(params: {
     {
       workspace,
       pkg,
-      preview: Boolean(params.preview),
     },
     callOptions
   );

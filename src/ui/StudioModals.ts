@@ -134,7 +134,7 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
   let snapshot = options.settingsSnapshot;
   let activeScope: SettingsScope = 'global';
-  let statusMessage = 'Saved';
+  let statusMessage = '';
   let modelSelector: ModelSelectorHandle | null = null;
   let toolbarLayoutSetting: ToolbarLayoutSettingHandle | null = null;
 
@@ -199,9 +199,15 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
 
   const setStatus = (msg: string) => {
     statusMessage = msg;
+    const statusWrapEl = prefsSlot.querySelector(
+      '#settings-save-status'
+    ) as HTMLElement | null;
     const statusTextEl = prefsSlot.querySelector(
       '#settings-save-status-text'
     ) as HTMLElement | null;
+    if (statusWrapEl) {
+      statusWrapEl.classList.toggle('hidden', !msg);
+    }
     if (statusTextEl) {
       statusTextEl.textContent = msg;
     }
@@ -360,7 +366,7 @@ export function openStudioSettingsDialog(options: StudioSettingsDialogOptions): 
       </section>
 
       <div class="settings-footer-row">
-        <div class="dialog-save-status" id="settings-save-status">
+        <div class="dialog-save-status${statusMessage ? '' : ' hidden'}" id="settings-save-status">
           ${ICONS.check}
           <span id="settings-save-status-text">${escapeHtml(statusMessage)}</span>
         </div>

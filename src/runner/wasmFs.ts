@@ -113,7 +113,7 @@ export function resolveVirtualPosixPathInCwd(cwd: string, rawPath: string): stri
       if (parts.length === 0) {
         throw makeErrno(
           'EACCES',
-          `path "${rawPath}" escapes workspace root; bind or preview the parent repository folder if this package reads sibling files via '../'`
+          `path "${rawPath}" escapes workspace root; open the parent repository folder in the Folder Switcher if this package reads sibling files via '../'`
         );
       }
       parts.pop();

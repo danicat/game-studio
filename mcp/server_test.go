@@ -225,7 +225,6 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 	}
 	appOnlyTools := []string{
 		"playtest_get_state",
-		"playtest_await_bind",
 		"playtest_build",
 		"playtest_inspect_workspace",
 		"playtest_get_settings",
@@ -247,6 +246,7 @@ func TestMCPServerDiscoveryAndTools(t *testing.T) {
 		"playtest_pixel_process",
 	}
 	for _, removed := range []string{
+		"playtest_await_bind",
 		"playtest_resolve_workspace",
 		"playtest_sprite_load",
 		"playtest_set_preferences",
@@ -723,7 +723,6 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		args map[string]any
 	}{
 		{name: "playtest_get_state", args: map[string]any{}},
-		{name: "playtest_await_bind", args: map[string]any{"bind_token": "tok-cli-denied-1234567890"}},
 		{name: "playtest_build", args: map[string]any{"workspace": gameWS, "pkg": "./examples/demo"}},
 		{name: "playtest_inspect_workspace", args: map[string]any{"workspace": gameWS}},
 		{name: "playtest_get_settings", args: map[string]any{}},
@@ -753,138 +752,6 @@ func TestOpenPlaytestWorkspaceDiscovery(t *testing.T) {
 		if !strings.Contains(errTxt, "io.modelcontextprotocol/ui") {
 			t.Fatalf("expected %s to require io.modelcontextprotocol/ui, got %q", tc.name, errTxt)
 		}
-	}
-}
-
-func TestOpenPlaytestBindTokenRendezvous(t *testing.T) {
-	ctx := context.Background()
-	session, _ := connectInMemoryMCP(t)
-
-	wsA := filepath.Join(t.TempDir(), "checkout-a")
-	wsB := filepath.Join(t.TempDir(), "checkout-b")
-	for _, ws := range []string{wsA, wsB} {
-		if err := os.MkdirAll(ws, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/testgame\n\ngo 1.26\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// 1. Concurrent waiters on two distinct tokens receive only their own workspace (zero cross-contamination).
-	type awaitOutcome struct {
-		out PlaytestAwaitBindOutput
-		err error
-	}
-	chA := make(chan awaitOutcome, 1)
-	chB := make(chan awaitOutcome, 1)
-
-	const (
-		tokAlpha = "bind-token-alpha-11110000"
-		tokBeta  = "bind-token-beta-222200000"
-		tokEarly = "bind-token-early-33330000"
-	)
-
-	go func() {
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{
-			Name: "playtest_await_bind",
-			Arguments: map[string]any{
-				"bind_token": tokAlpha,
-				"timeout_ms": 5000,
-			},
-		})
-		if err != nil {
-			chA <- awaitOutcome{err: err}
-			return
-		}
-		chA <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
-	}()
-	go func() {
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{
-			Name: "playtest_await_bind",
-			Arguments: map[string]any{
-				"bind_token": tokBeta,
-				"timeout_ms": 5000,
-			},
-		})
-		if err != nil {
-			chB <- awaitOutcome{err: err}
-			return
-		}
-		chB <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
-	}()
-
-	// Fulfill B first, then A.
-	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "open_playtest",
-		Arguments: map[string]any{
-			"workspace":  wsB,
-			"bind_token": tokBeta,
-		},
-	}); err != nil {
-		t.Fatalf("open_playtest(wsB) failed: %v", err)
-	}
-	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "open_playtest",
-		Arguments: map[string]any{
-			"workspace":  wsA,
-			"bind_token": tokAlpha,
-		},
-	}); err != nil {
-		t.Fatalf("open_playtest(wsA) failed: %v", err)
-	}
-
-	gotA := <-chA
-	gotB := <-chB
-	if gotA.err != nil || !gotA.out.Bound || gotA.out.Workspace != wsA {
-		t.Fatalf("token A mismatch: %+v", gotA)
-	}
-	if gotB.err != nil || !gotB.out.Bound || gotB.out.Workspace != wsB {
-		t.Fatalf("token B mismatch: %+v", gotB)
-	}
-
-	// 2. Tokens are strictly single-use: re-awaiting a consumed token times out unbound.
-	replayRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_await_bind",
-		Arguments: map[string]any{
-			"bind_token": tokAlpha,
-			"timeout_ms": 120,
-		},
-	})
-	if err != nil {
-		t.Fatalf("replay playtest_await_bind failed: %v", err)
-	}
-	replayOut := decodeStructured[PlaytestAwaitBindOutput](t, replayRes)
-	if replayOut.Bound {
-		t.Fatalf("expected consumed bind_token not to replay, got %+v", replayOut)
-	}
-
-	// 3. Fulfill-before-await race: open_playtest arrives first, waiter picks it up immediately.
-	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "open_playtest",
-		Arguments: map[string]any{
-			"workspace":  wsA,
-			"bind_token": tokEarly,
-		},
-	}); err != nil {
-		t.Fatalf("early open_playtest failed: %v", err)
-	}
-	earlyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_await_bind",
-		Arguments: map[string]any{
-			"bind_token": tokEarly,
-			"timeout_ms": 2000,
-		},
-	})
-	if err != nil {
-		t.Fatalf("early playtest_await_bind failed: %v", err)
-	}
-	earlyOut := decodeStructured[PlaytestAwaitBindOutput](t, earlyRes)
-	if !earlyOut.Bound || earlyOut.Workspace != wsA {
-		t.Fatalf("expected immediate pickup for early fulfill, got %+v", earlyOut)
 	}
 }
 
@@ -2526,84 +2393,6 @@ func TestVisualCraftEnginesAndSpriteNormalizeEndToEnd(t *testing.T) {
 	}
 }
 
-func TestOpenPlaytestBindErrorAndAwaitBindRejection(t *testing.T) {
-	ctx := context.Background()
-	session, _ := connectInMemoryMCP(t)
-
-	const (
-		tokWaiterFirst = "bind-reject-waiter-first-1111"
-		tokEarlyReject = "bind-reject-early-2222222222"
-		reasonMsg      = "No active workspace is attached to this conversation. Open a project folder or continue in unbound mode."
-	)
-
-	// 1. Waiter blocks first, then agent replies with open_playtest({bind_token, bind_error}).
-	type awaitOutcome struct {
-		out PlaytestAwaitBindOutput
-		err error
-	}
-	ch := make(chan awaitOutcome, 1)
-	go func() {
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{
-			Name: "playtest_await_bind",
-			Arguments: map[string]any{
-				"bind_token": tokWaiterFirst,
-				"timeout_ms": 5000,
-			},
-		})
-		if err != nil {
-			ch <- awaitOutcome{err: err}
-			return
-		}
-		ch <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
-	}()
-
-	openRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "open_playtest",
-		Arguments: map[string]any{
-			"bind_token": tokWaiterFirst,
-			"bind_error": reasonMsg,
-		},
-	})
-	if err != nil {
-		t.Fatalf("open_playtest(bind_error) failed: %v", err)
-	}
-	openOut := decodeStructured[OpenPlaytestOutput](t, openRes)
-	if !openOut.NeedsWorkspace || openOut.BindError != reasonMsg || openOut.Workspace != "" {
-		t.Fatalf("unexpected open_playtest(bind_error) output: %+v", openOut)
-	}
-
-	got := <-ch
-	if got.err != nil || got.out.Bound || !got.out.Rejected || got.out.Reason != reasonMsg {
-		t.Fatalf("expected immediate rejection from playtest_await_bind, got %+v", got)
-	}
-
-	// 2. Reject-before-await race: open_playtest({bind_token, bind_error}) arrives first,
-	// subsequent playtest_await_bind receives rejected=true immediately and consumes the token once.
-	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "open_playtest",
-		Arguments: map[string]any{
-			"bind_token": tokEarlyReject,
-			"bind_error": "Unbound scratch chat",
-		},
-	}); err != nil {
-		t.Fatalf("early open_playtest(bind_error) failed: %v", err)
-	}
-	earlyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "playtest_await_bind",
-		Arguments: map[string]any{
-			"bind_token": tokEarlyReject,
-			"timeout_ms": 2000,
-		},
-	})
-	if err != nil {
-		t.Fatalf("early playtest_await_bind failed: %v", err)
-	}
-	earlyOut := decodeStructured[PlaytestAwaitBindOutput](t, earlyRes)
-	if earlyOut.Bound || !earlyOut.Rejected || earlyOut.Reason != "Unbound scratch chat" {
-		t.Fatalf("expected early rejection pickup, got %+v", earlyOut)
-	}
-}
-
 func TestTwoTierSettingsMCPTools(t *testing.T) {
 	ctx := context.Background()
 	session, _ := connectInMemoryMCP(t)
@@ -2716,7 +2505,7 @@ func TestTwoTierSettingsMCPTools(t *testing.T) {
 	}
 }
 
-func TestUnboundScratchAppAIReadOnlyPreviewAndSaveLooseAsset(t *testing.T) {
+func TestFolderSwitcherHomeProjectAndSaveLooseAsset(t *testing.T) {
 	ctx := context.Background()
 	session, svc := connectInMemoryMCP(t)
 	fakeHome := os.Getenv("HOME")
@@ -2724,65 +2513,58 @@ func TestUnboundScratchAppAIReadOnlyPreviewAndSaveLooseAsset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Read-only preview under $HOME: playtest_inspect_workspace & playtest_build with preview=true.
-	previewGame := filepath.Join(fakeHome, "Games", "preview-shooter")
-	if err := os.MkdirAll(previewGame, 0o755); err != nil {
+	// 1. Direct Folder Switcher project under $HOME: playtest_inspect_workspace & playtest_build grant full access immediately.
+	localGame := filepath.Join(fakeHome, "Games", "swarm-defense")
+	if err := os.MkdirAll(localGame, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(previewGame, "go.mod"), []byte("module example.com/preview\n\ngo 1.26\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(localGame, "go.mod"), []byte("module example.com/swarm\n\ngo 1.26\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(previewGame, "main.go"), []byte("package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"preview\") }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(localGame, "main.go"), []byte("package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"swarm\") }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	inspRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "playtest_inspect_workspace",
 		Arguments: map[string]any{
-			"workspace": "~/Games/preview-shooter",
-			"preview":   true,
+			"workspace": "~/Games/swarm-defense",
 		},
 	})
 	if err != nil {
-		t.Fatalf("playtest_inspect_workspace(preview) failed: %v", err)
+		t.Fatalf("playtest_inspect_workspace failed: %v", err)
 	}
 	inspOut := decodeStructured[PlaytestInspectWorkspaceOutput](t, inspRes)
-	if !inspOut.ReadOnlyPreview || !inspOut.HasGoMod || inspOut.Pkg != "." {
-		t.Fatalf("unexpected preview inspect output: %+v", inspOut)
+	if !inspOut.HasGoMod || inspOut.Pkg != "." || inspOut.HomeDir == "" || inspOut.TwoTierSettings == nil {
+		t.Fatalf("unexpected inspect output: %+v", inspOut)
 	}
 
 	buildRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "playtest_build",
 		Arguments: map[string]any{
-			"workspace": "~/Games/preview-shooter",
-			"preview":   true,
+			"workspace": "~/Games/swarm-defense",
 		},
 	})
 	if err != nil {
-		t.Fatalf("playtest_build(preview) failed: %v", err)
+		t.Fatalf("playtest_build failed: %v", err)
 	}
 	buildOut := decodeStructured[playtest.BuildResult](t, buildRes)
 	if !buildOut.OK || buildOut.WasmBytes <= 0 {
-		t.Fatalf("unexpected preview build output: %+v", buildOut)
+		t.Fatalf("unexpected build output: %+v", buildOut)
 	}
 
-	// Preview rejects paths outside $HOME and sensitive dirs.
-	outsidePreview := filepath.Join(t.TempDir(), "outside-home-game")
-	if err := os.MkdirAll(outsidePreview, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	badPrevRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+	// Sensitive dirs under $HOME (such as ~/.ssh) are rejected.
+	badRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "playtest_inspect_workspace",
 		Arguments: map[string]any{
-			"workspace": outsidePreview,
-			"preview":   true,
+			"workspace": "~/.ssh",
 		},
 	})
 	if err != nil {
-		t.Fatalf("playtest_inspect_workspace(outside) transport error: %v", err)
+		t.Fatalf("playtest_inspect_workspace(.ssh) transport error: %v", err)
 	}
-	if errTxt := callToolErrorText(t, badPrevRes); !strings.Contains(errTxt, "escapes home") {
-		t.Fatalf("expected home escape error on outside preview, got %q", errTxt)
+	if errTxt := callToolErrorText(t, badRes); errTxt == "" {
+		t.Fatalf("expected error on sensitive ~/.ssh directory")
 	}
 
 	// 2. Unbound App AI scratch workflow: generate ref with empty workspace -> writes inside ${PLUGIN_DATA}/scratch/<id>/.
@@ -2906,7 +2688,7 @@ func TestUnboundScratchAppAIReadOnlyPreviewAndSaveLooseAsset(t *testing.T) {
 	}
 }
 
-func TestOpenPlaytestRejectsScratchWorkspaceAndFailsBindToken(t *testing.T) {
+func TestOpenPlaytestRejectsScratchWorkspace(t *testing.T) {
 	ctx := context.Background()
 	session, svc := connectInMemoryMCP(t)
 
@@ -2915,7 +2697,7 @@ func TestOpenPlaytestRejectsScratchWorkspaceAndFailsBindToken(t *testing.T) {
 		t.Fatalf("ResolveScratchDir failed: %v", err)
 	}
 
-	// 1. Direct open_playtest with scratch root or scratch session directory fails fast.
+	// Direct open_playtest with scratch root or scratch session directory fails fast.
 	for _, badWS := range []string{svc.ScratchBaseDir(), scratchSessionDir} {
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{
 			Name: "open_playtest",
@@ -2929,47 +2711,6 @@ func TestOpenPlaytestRejectsScratchWorkspaceAndFailsBindToken(t *testing.T) {
 		if errTxt := callToolErrorText(t, res); !strings.Contains(strings.ToLower(errTxt), "scratch") {
 			t.Fatalf("expected scratch rejection error for %q, got %q", badWS, errTxt)
 		}
-	}
-
-	// 2. Supplying bind_token with a scratch workspace fails open_playtest AND rejects the pending bind token immediately.
-	const tok = "reject-scratch-bind-token-1234"
-	type awaitOutcome struct {
-		out PlaytestAwaitBindOutput
-		err error
-	}
-	ch := make(chan awaitOutcome, 1)
-	go func() {
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{
-			Name: "playtest_await_bind",
-			Arguments: map[string]any{
-				"bind_token": tok,
-				"timeout_ms": 5000,
-			},
-		})
-		if err != nil {
-			ch <- awaitOutcome{err: err}
-			return
-		}
-		ch <- awaitOutcome{out: decodeStructured[PlaytestAwaitBindOutput](t, res)}
-	}()
-
-	openRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "open_playtest",
-		Arguments: map[string]any{
-			"workspace":  scratchSessionDir,
-			"bind_token": tok,
-		},
-	})
-	if err != nil {
-		t.Fatalf("open_playtest(scratch+token) transport error: %v", err)
-	}
-	if errTxt := callToolErrorText(t, openRes); !strings.Contains(strings.ToLower(errTxt), "scratch") {
-		t.Fatalf("expected scratch rejection error, got %q", errTxt)
-	}
-
-	got := <-ch
-	if got.err != nil || got.out.Bound || !got.out.Rejected || !strings.Contains(strings.ToLower(got.out.Reason), "scratch") {
-		t.Fatalf("expected playtest_await_bind to receive immediate scratch rejection, got %+v", got)
 	}
 }
 

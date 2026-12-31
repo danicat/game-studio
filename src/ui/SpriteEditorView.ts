@@ -1286,7 +1286,7 @@ export class SpriteEditorView {
     if (!this.isBoundWorkspace()) {
       if (!silent) {
         StudioNotifier.info(
-          'Bind a workspace in the top bar to save sprite projects into a repository.',
+          'Select a project folder in the top bar to save sprite projects.',
           2600
         );
       }
@@ -2126,7 +2126,7 @@ export class SpriteEditorView {
     if (this.exportingFormat) return;
     if (!this.isBoundWorkspace()) {
       StudioNotifier.info(
-        'Bind a workspace in the top bar to export directly into assets/sprites/, or use Save Copy under $HOME.',
+        'Select a project folder in the top bar to export directly into assets/sprites/, or use Save Copy under $HOME.',
         2800
       );
       return;
@@ -2403,7 +2403,7 @@ export class SpriteEditorView {
         'data-kit-tooltip',
         bound
           ? 'Save Project'
-          : 'Bind a workspace in the top bar to save projects to a repository'
+          : 'Select a project folder in the top bar to save projects'
       );
     }
     if (looseBtn) {
@@ -2688,7 +2688,7 @@ export class SpriteEditorView {
           'data-kit-tooltip',
           bound
             ? 'Export to assets/sprites/<character>/'
-            : 'Bind a workspace in the top bar to export directly to assets/sprites/'
+            : 'Select a project folder in the top bar to export directly to assets/sprites/'
         );
       }
     }

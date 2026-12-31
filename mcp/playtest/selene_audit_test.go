@@ -298,7 +298,7 @@ func TestWorkspaceDiscoveryAndValidationBoundaries(t *testing.T) {
 		}
 	}
 
-	// ValidateWorkspacePath & ValidateStandalonePreviewPath & ResolvePreviewWorkspace boundaries.
+	// ValidateWorkspacePath & ValidateHomeFolderPath & ResolveWorkspace boundaries.
 	svc, err := NewService(Config{DataDir: filepath.Join(fakeHome, "data")})
 	if err != nil {
 		t.Fatalf("NewService failed: %v", err)
@@ -307,29 +307,29 @@ func TestWorkspaceDiscoveryAndValidationBoundaries(t *testing.T) {
 	if _, err := svc.ValidateWorkspacePath("   "); err == nil {
 		t.Fatal("expected empty ValidateWorkspacePath to fail")
 	}
-	if _, err := svc.ValidateStandalonePreviewPath("   "); err == nil {
-		t.Fatal("expected empty ValidateStandalonePreviewPath to fail")
+	if _, err := svc.ValidateHomeFolderPath("   "); err == nil {
+		t.Fatal("expected empty ValidateHomeFolderPath to fail")
 	}
-	if _, err := svc.ValidateStandalonePreviewPath(fakeHome); err == nil {
-		t.Fatal("expected bare $HOME to be rejected by ValidateStandalonePreviewPath")
+	if _, err := svc.ValidateHomeFolderPath(fakeHome); err == nil {
+		t.Fatal("expected bare $HOME to be rejected by ValidateHomeFolderPath")
 	}
-	if _, err := svc.ValidateStandalonePreviewPath(filePath); err == nil {
-		t.Fatal("expected non-dir file to be rejected by ValidateStandalonePreviewPath")
+	if _, err := svc.ValidateHomeFolderPath(filePath); err == nil {
+		t.Fatal("expected non-dir file to be rejected by ValidateHomeFolderPath")
 	}
-	if _, err := svc.ValidateStandalonePreviewPath(filepath.Join(fakeHome, "nonexistent")); err == nil {
-		t.Fatal("expected missing dir to be rejected by ValidateStandalonePreviewPath")
+	if _, err := svc.ValidateHomeFolderPath(filepath.Join(fakeHome, "nonexistent")); err == nil {
+		t.Fatal("expected missing dir to be rejected by ValidateHomeFolderPath")
 	}
 
-	info, err := svc.ResolvePreviewWorkspace(ws, "")
+	info, err := svc.ResolveWorkspace(ws, "")
 	if err != nil || info.Pkg != "." || !info.HasGoMod || len(info.Packages) != 1 || info.Packages[0] != "." {
-		t.Fatalf("unexpected ResolvePreviewWorkspace result: %+v err=%v", info, err)
+		t.Fatalf("unexpected ResolveWorkspace result: %+v err=%v", info, err)
 	}
-	infoExplicit, err := svc.ResolvePreviewWorkspace(ws, "examples/demo/cmd/runner")
+	infoExplicit, err := svc.ResolveWorkspace(ws, "examples/demo/cmd/runner")
 	if err != nil || infoExplicit.Pkg != "./examples/demo/cmd/runner" || !infoExplicit.HasGoMod {
-		t.Fatalf("unexpected explicit ResolvePreviewWorkspace result: %+v err=%v", infoExplicit, err)
+		t.Fatalf("unexpected explicit ResolveWorkspace result: %+v err=%v", infoExplicit, err)
 	}
-	if _, err := svc.ResolvePreviewWorkspace(ws, "cmd/does-not-exist"); err == nil {
-		t.Fatal("expected bad requestedPkg to fail ResolvePreviewWorkspace")
+	if _, err := svc.ResolveWorkspace(ws, "cmd/does-not-exist"); err == nil {
+		t.Fatal("expected bad requestedPkg to fail ResolveWorkspace")
 	}
 	// ResolveWorkspace with subpackage-only go.mod and no root go.mod.
 	subModWS := filepath.Join(fakeHome, "submod_ws")
@@ -348,11 +348,11 @@ func TestWorkspaceDiscoveryAndValidationBoundaries(t *testing.T) {
 		t.Fatalf("expected explicit subpackage go.mod detection, got %+v err=%v", subInfo, err)
 	}
 	if runtime.GOOS != "windows" {
-		if _, err := svc.ValidateStandalonePreviewPath("file://" + ws); err != nil {
-			t.Fatalf("expected file:// URI preview path under $HOME to pass: %v", err)
+		if _, err := svc.ValidateHomeFolderPath("file://" + ws); err != nil {
+			t.Fatalf("expected file:// URI folder path under $HOME to pass: %v", err)
 		}
-		if _, err := svc.ValidateStandalonePreviewPath("file://evil.example" + ws); err == nil {
-			t.Fatal("expected remote host file:// URI to fail ValidateStandalonePreviewPath")
+		if _, err := svc.ValidateHomeFolderPath("file://evil.example" + ws); err == nil {
+			t.Fatal("expected remote host file:// URI to fail ValidateHomeFolderPath")
 		}
 	}
 }
