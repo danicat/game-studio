@@ -22,6 +22,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -220,6 +221,14 @@ func (s *Service) CaptureUploadURL() string {
 // Token returns the per-process secret required on all HTTP runner requests.
 func (s *Service) Token() string {
 	return s.token
+}
+
+// DemoRunnerURL returns the authenticated loopback URL for launching the built-in 640x360 demo scene.
+func (s *Service) DemoRunnerURL() string {
+	if s.origin == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/playtest/runner?demo=1&token=%s", s.origin, url.QueryEscape(s.token))
 }
 
 // DataDir returns the persistent data directory path.

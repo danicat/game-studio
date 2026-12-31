@@ -20,9 +20,59 @@ import {
   type DvrExportMode,
 } from './Mp4Encoder.ts';
 import { PlaytestSessionBridgeClient } from './SessionBridgeClient.ts';
-import { WasmRunner } from './WasmRunner.ts';
+import { WasmRunner, type WasmRunnerCommandResult } from './WasmRunner.ts';
 import type { PlaytestPacingMode, PlaytestRunnerAction } from '../runner/types.ts';
 import { saveCapture, setCaptureUploadConfig } from '../utils/api.ts';
+
+export interface RunnerBridgeCommandOptions {
+  wrapStepping?: (fn: () => Promise<WasmRunnerCommandResult>) => Promise<WasmRunnerCommandResult>;
+}
+
+export async function dispatchRunnerBridgeCommand(
+  runner: WasmRunner,
+  action: string,
+  params: Record<string, unknown> = {},
+  options: RunnerBridgeCommandOptions = {}
+): Promise<Record<string, unknown>> {
+  switch (action) {
+    case 'set_paused': {
+      runner.setPaused(Boolean(params.paused));
+      const res = await runner.exec('get_telemetry', { includeThumbnails: false });
+      return { telemetry: res.telemetry ?? runner.getTelemetryCache() };
+    }
+    case 'capture_screenshot':
+      return await captureRunnerScreenshot(runner, params);
+    case 'dvr_export':
+      return await exportRunnerDvrClip(runner, params);
+    default: {
+      const isSteppingAction =
+        action === 'step_frames' ||
+        action === 'rewind_frames' ||
+        action === 'snapshot_restore' ||
+        (action === 'inject_input' &&
+          typeof params.stepFrames === 'number' &&
+          params.stepFrames > 0);
+      const execFn = () =>
+        runner.exec(action as PlaytestRunnerAction, {
+          ...params,
+          includeThumbnails: false,
+        });
+      const res =
+        isSteppingAction && options.wrapStepping
+          ? await options.wrapStepping(execFn)
+          : await execFn();
+      if (!res.ok) {
+        throw new Error(res.error || `Command ${action} failed.`);
+      }
+      return {
+        ...(res.snapshot ? { snapshot: res.snapshot } : {}),
+        ...(res.snapshots ? { snapshots: res.snapshots } : {}),
+        ...(res.dvr ? { dvr: res.dvr } : {}),
+        telemetry: res.telemetry ?? runner.getTelemetryCache(),
+      };
+    }
+  }
+}
 
 export async function captureRunnerScreenshot(
   runner: WasmRunner,
@@ -170,36 +220,11 @@ export async function startHeadlessPlaytestHost(opts: HeadlessHostOptions): Prom
     buildId: opts.buildId || '',
     demo: Boolean(opts.demo),
     onCommand: async (action, params) => {
-      switch (action) {
-        case 'set_paused': {
-          runner.setPaused(Boolean(params.paused));
-          const res = await runner.exec('get_telemetry', { includeThumbnails: false });
-          return { telemetry: res.telemetry ?? runner.getTelemetryCache() };
-        }
-        case 'stop_session': {
-          runner.destroy();
-          return { stopped: true };
-        }
-        case 'capture_screenshot':
-          return await captureRunnerScreenshot(runner, params);
-        case 'dvr_export':
-          return await exportRunnerDvrClip(runner, params);
-        default: {
-          const res = await runner.exec(action as PlaytestRunnerAction, {
-            ...params,
-            includeThumbnails: false,
-          });
-          if (!res.ok) {
-            throw new Error(res.error || `Command ${action} failed.`);
-          }
-          return {
-            ...(res.snapshot ? { snapshot: res.snapshot } : {}),
-            ...(res.snapshots ? { snapshots: res.snapshots } : {}),
-            ...(res.dvr ? { dvr: res.dvr } : {}),
-            telemetry: res.telemetry ?? runner.getTelemetryCache(),
-          };
-        }
+      if (action === 'stop_session') {
+        runner.destroy();
+        return { stopped: true };
       }
+      return await dispatchRunnerBridgeCommand(runner, action, params);
     },
   });
 

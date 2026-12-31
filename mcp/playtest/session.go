@@ -676,18 +676,25 @@ func (s *Service) handleHeadlessHostHTML(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write([]byte(htmlDoc))
 }
 
-func (s *Service) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "POST, OPTIONS")
+func (s *Service) authorizeSessionRequest(w http.ResponseWriter, r *http.Request, method string) bool {
+	setLoopbackCORSHeaders(w, r, method+", OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
-		return
+		return false
 	}
-	if r.Method != http.MethodPost {
+	if r.Method != method {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
-		return
+		return false
 	}
 	if !s.hasValidToken(extractPlaytestToken(r)) {
 		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid session token")
+		return false
+	}
+	return true
+}
+
+func (s *Service) handleSessionRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeSessionRequest(w, r, http.MethodPost) {
 		return
 	}
 	var req SessionClientInfo
@@ -702,17 +709,7 @@ func (s *Service) handleSessionRegister(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Service) handleSessionUnregister(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "POST, OPTIONS")
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
-		return
-	}
-	if !s.hasValidToken(extractPlaytestToken(r)) {
-		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid session token")
+	if !s.authorizeSessionRequest(w, r, http.MethodPost) {
 		return
 	}
 	var req struct {
@@ -731,17 +728,7 @@ func (s *Service) handleSessionUnregister(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Service) handleSessionPoll(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "GET, OPTIONS")
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodGet {
-		writeJSONError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
-		return
-	}
-	if !s.hasValidToken(extractPlaytestToken(r)) {
-		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid session token")
+	if !s.authorizeSessionRequest(w, r, http.MethodGet) {
 		return
 	}
 	clientID := strings.TrimSpace(r.URL.Query().Get("clientId"))
@@ -771,17 +758,7 @@ func (s *Service) handleSessionPoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleSessionReply(w http.ResponseWriter, r *http.Request) {
-	setLoopbackCORSHeaders(w, r, "POST, OPTIONS")
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "Method Not Allowed")
-		return
-	}
-	if !s.hasValidToken(extractPlaytestToken(r)) {
-		writeJSONError(w, http.StatusForbidden, "Forbidden: invalid session token")
+	if !s.authorizeSessionRequest(w, r, http.MethodPost) {
 		return
 	}
 	var rep SessionReply

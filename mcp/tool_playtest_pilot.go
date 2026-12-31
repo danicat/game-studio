@@ -350,7 +350,9 @@ func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playte
 			}
 
 			var buildID, runnerURL, resolvedWS, resolvedPkg string
-			if !in.Demo {
+			if in.Demo {
+				runnerURL = svc.DemoRunnerURL()
+			} else {
 				if strings.TrimSpace(in.Workspace) == "" {
 					return nil, PlaytestSessionOutput{}, fmt.Errorf("workspace is required for playtest_session start unless demo=true")
 				}

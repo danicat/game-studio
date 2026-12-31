@@ -1151,6 +1151,8 @@ function bootRunner(): void {
   let isStepping = false;
   let isDispatchingSyntheticInput = false;
   let lastLiveStepWallMs = 0;
+  let liveLoopAccumulatorMs = 0;
+  let execQueue: Promise<void> = Promise.resolve();
   let lastHumanMouseMoveFrame = -1;
   let lastHumanMouseX = -1;
   let lastHumanMouseY = -1;
@@ -1537,19 +1539,50 @@ function bootRunner(): void {
       if (tornDown || window.__PLAYTEST_PAUSED__ || isStepping) {
         return;
       }
-      const targetIntervalMs = pacingMode === 'copilot' ? NOMINAL_FRAME_MS / Math.max(0.1, pace) : 0;
-      if (
-        targetIntervalMs > NOMINAL_FRAME_MS + 1 &&
-        lastLiveStepWallMs > 0 &&
-        wallMs - lastLiveStepWallMs < targetIntervalMs - 1
-      ) {
-        if (pendingRafCallbacks.length > 0) {
-          scheduleLiveLoop();
+      if (pacingMode === 'headless') {
+        lastLiveStepWallMs = wallMs;
+        liveLoopAccumulatorMs = 0;
+        const burstStart = origPerfNow();
+        const maxStepsPerTick = 8;
+        const timeBudgetMs = 12;
+        for (let step = 0; step < maxStepsPerTick; step++) {
+          if (
+            tornDown ||
+            window.__PLAYTEST_PAUSED__ ||
+            isStepping ||
+            pendingRafCallbacks.length === 0
+          ) {
+            break;
+          }
+          executePendingRafBatch(simTimeMs + NOMINAL_FRAME_MS);
+          if (origPerfNow() - burstStart >= timeBudgetMs) {
+            break;
+          }
         }
-        return;
+      } else {
+        const dtWall =
+          lastLiveStepWallMs > 0 ? Math.max(0, Math.min(wallMs - lastLiveStepWallMs, 100)) : NOMINAL_FRAME_MS;
+        lastLiveStepWallMs = wallMs;
+        const effectivePace = Math.max(0.1, Math.min(4.0, pace));
+        liveLoopAccumulatorMs = Math.min(
+          liveLoopAccumulatorMs + dtWall * effectivePace,
+          NOMINAL_FRAME_MS * 8
+        );
+        let stepsRun = 0;
+        const maxStepsPerTick = Math.max(1, Math.ceil(effectivePace * 2));
+        while (
+          liveLoopAccumulatorMs >= NOMINAL_FRAME_MS - 0.5 &&
+          stepsRun < maxStepsPerTick &&
+          pendingRafCallbacks.length > 0 &&
+          !tornDown &&
+          !window.__PLAYTEST_PAUSED__ &&
+          !isStepping
+        ) {
+          executePendingRafBatch(simTimeMs + NOMINAL_FRAME_MS);
+          liveLoopAccumulatorMs -= NOMINAL_FRAME_MS;
+          stepsRun++;
+        }
       }
-      lastLiveStepWallMs = wallMs;
-      executePendingRafBatch(simTimeMs + NOMINAL_FRAME_MS);
       if (pendingRafCallbacks.length > 0 && !window.__PLAYTEST_PAUSED__ && !isStepping) {
         scheduleLiveLoop();
       }
@@ -2028,9 +2061,11 @@ function bootRunner(): void {
         if (nextPaused && !wasPaused) {
           releaseHeldInputs();
           if (lastCapturedRafMs >= 0 && dvrRecording) {
-            captureLiveVideoFrame(simTimeMs || performance.now(), true);
+            captureLiveVideoFrame(simTimeMs, true);
           }
           lastCapturedRafMs = -1;
+          lastLiveStepWallMs = 0;
+          liveLoopAccumulatorMs = 0;
           forceNextKeyFrame = true;
           void sendDvrSyncToParent(msg.requestId || 0);
         }
@@ -2038,6 +2073,7 @@ function bootRunner(): void {
           lastCapturedRafMs = -1;
           forceNextKeyFrame = true;
           lastLiveStepWallMs = 0;
+          liveLoopAccumulatorMs = 0;
           if (pendingRafCallbacks.length > 0) {
             scheduleLiveLoop();
           }
@@ -2055,7 +2091,7 @@ function bootRunner(): void {
       case 'CAPTURE_NOW':
       case 'REQUEST_DVR_SYNC': {
         if (!window.__PLAYTEST_PAUSED__ && dvrRecording) {
-          captureLiveVideoFrame(simTimeMs || performance.now(), true);
+          captureLiveVideoFrame(simTimeMs, true);
         }
         void sendDvrSyncToParent(msg.requestId || 0);
         return;
@@ -2095,29 +2131,37 @@ function bootRunner(): void {
         const params = (msg.params || {}) as Record<string, unknown>;
         const includeThumbnails = Boolean(params.includeThumbnails);
 
-        void (async () => {
-          try {
-            switch (action) {
-              case 'get_telemetry': {
-                replyCommand(reqId, {
-                  ok: true,
-                  telemetry: buildTelemetry(includeThumbnails),
-                });
-                return;
-              }
+        execQueue = execQueue
+          .catch(() => {})
+          .then(async () => {
+            if (tornDown) {
+              replyCommand(reqId, { ok: false, error: 'Playtest runner was torn down.' });
+              return;
+            }
+            try {
+              switch (action) {
+                case 'get_telemetry': {
+                  replyCommand(reqId, {
+                    ok: true,
+                    telemetry: buildTelemetry(includeThumbnails),
+                  });
+                  return;
+                }
 
-              case 'set_pacing': {
-                if (params.pacingMode === 'headless' || params.pacingMode === 'copilot') {
-                  pacingMode = params.pacingMode;
+                case 'set_pacing': {
+                  if (params.pacingMode === 'headless' || params.pacingMode === 'copilot') {
+                    pacingMode = params.pacingMode;
+                  }
+                  if (typeof params.pace === 'number' && Number.isFinite(params.pace)) {
+                    pace = Math.max(0.1, Math.min(4.0, params.pace));
+                  }
+                  lastLiveStepWallMs = 0;
+                  liveLoopAccumulatorMs = 0;
+                  const tel = buildTelemetry(includeThumbnails);
+                  postToParent({ type: 'TELEMETRY', telemetry: tel });
+                  replyCommand(reqId, { ok: true, telemetry: tel });
+                  return;
                 }
-                if (typeof params.pace === 'number' && Number.isFinite(params.pace)) {
-                  pace = Math.max(0.1, Math.min(4.0, params.pace));
-                }
-                const tel = buildTelemetry(includeThumbnails);
-                postToParent({ type: 'TELEMETRY', telemetry: tel });
-                replyCommand(reqId, { ok: true, telemetry: tel });
-                return;
-              }
 
               case 'step_frames': {
                 const frames = typeof params.frames === 'number' ? params.frames : 1;
@@ -2259,13 +2303,27 @@ function bootRunner(): void {
               }
 
               case 'dvr_start': {
+                await flushLiveEncoder();
                 dvrRecording = true;
                 dvrStartFrame = simFrameIndex;
                 dvrEndFrame = simFrameIndex;
                 dvrStartChunkIndex = countDvrChunks();
                 dvrEndChunkIndex = -1;
+                lastCapturedRafMs = -1;
                 forceNextKeyFrame = true;
-                captureLiveVideoFrame(simTimeMs || origPerfNow(), true);
+                const activeCanvas = window.__ACTIVE_GAME_CANVAS__ || document.querySelector('canvas');
+                if (activeCanvas && activeCanvas.width >= 16 && activeCanvas.height >= 16) {
+                  const { crop } = ensureActiveCrop(activeCanvas, true);
+                  ensureLiveEncoder(crop.width, crop.height);
+                  if (encoderInitPromise) {
+                    try {
+                      await encoderInitPromise;
+                    } catch {
+                      // Ignore encoder init error
+                    }
+                  }
+                }
+                captureLiveVideoFrame(simTimeMs, true);
                 const tel = buildTelemetry(includeThumbnails);
                 postToParent({ type: 'TELEMETRY', telemetry: tel });
                 replyCommand(reqId, { ok: true, dvr: tel.dvr, telemetry: tel });
@@ -2274,12 +2332,13 @@ function bootRunner(): void {
 
               case 'dvr_stop': {
                 if (dvrRecording) {
-                  captureLiveVideoFrame(simTimeMs || origPerfNow(), true);
+                  captureLiveVideoFrame(simTimeMs, true);
                   await flushLiveEncoder();
                 }
                 dvrRecording = false;
                 dvrEndFrame = simFrameIndex;
-                dvrEndChunkIndex = Math.max(0, countDvrChunks() - 1);
+                const totalChunks = countDvrChunks();
+                dvrEndChunkIndex = totalChunks > 0 ? totalChunks - 1 : -1;
                 const tel = buildTelemetry(includeThumbnails);
                 postToParent({ type: 'TELEMETRY', telemetry: tel });
                 replyCommand(reqId, { ok: true, dvr: tel.dvr, telemetry: tel });
@@ -2331,7 +2390,7 @@ function bootRunner(): void {
               error: err instanceof Error ? err.message : String(err),
             });
           }
-        })();
+        });
         return;
       }
     }

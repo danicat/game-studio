@@ -109,10 +109,12 @@ import {
 } from '../engine/BugAnnotator.ts';
 import { WasmRunner } from '../engine/WasmRunner.ts';
 import { PlaytestSessionBridgeClient } from '../engine/SessionBridgeClient.ts';
-import { captureRunnerScreenshot, exportRunnerDvrClip } from '../engine/HeadlessHost.ts';
+import {
+  captureRunnerScreenshot,
+  dispatchRunnerBridgeCommand,
+} from '../engine/HeadlessHost.ts';
 import type {
   PlaytestPacingMode,
-  PlaytestRunnerAction,
   PlaytestSnapshotSummary,
   PlaytestTelemetry,
 } from '../runner/types.ts';
@@ -4383,8 +4385,22 @@ export class PlaytestStudioUI {
     }
 
     if (Array.isArray(telemetry.snapshots)) {
-      this.latestSnapshots = telemetry.snapshots;
-      this.renderSnapshotList(telemetry.snapshots);
+      const prevThumbs = new Map<string, string>();
+      for (const prev of this.latestSnapshots) {
+        if (prev.thumbnailDataUrl) {
+          prevThumbs.set(prev.id, prev.thumbnailDataUrl);
+        }
+      }
+      const mergedSnapshots = telemetry.snapshots.map((snap) =>
+        snap.thumbnailDataUrl
+          ? snap
+          : {
+              ...snap,
+              thumbnailDataUrl: prevThumbs.get(snap.id),
+            }
+      );
+      this.latestSnapshots = mergedSnapshots;
+      this.renderSnapshotList(mergedSnapshots);
     }
   }
 
@@ -4487,40 +4503,6 @@ export class PlaytestStudioUI {
     });
   }
 
-  public async startCopilotTestHost(opts: {
-    origin: string;
-    token: string;
-    buildId?: string;
-    demo?: boolean;
-    pacingMode?: PlaytestPacingMode;
-    pace?: number;
-    initialPaused?: boolean;
-  }): Promise<void> {
-    const cleanOrigin = opts.origin.trim();
-    const cleanToken = opts.token.trim();
-    setCaptureUploadConfig(`${cleanOrigin}/playtest/captures`, cleanToken);
-    this.runner.setTrustedRunnerOrigin(cleanOrigin);
-    this.showActiveGameStage();
-
-    const runnerUrl = opts.demo
-      ? `${cleanOrigin}/playtest/runner?demo=1&token=${encodeURIComponent(cleanToken)}`
-      : `${cleanOrigin}/playtest/runner?buildId=${encodeURIComponent(opts.buildId || '')}&token=${encodeURIComponent(cleanToken)}`;
-
-    this.isDemoRunning = Boolean(opts.demo);
-    await this.runner.launchBuild(opts.demo ? 'demo' : opts.buildId || 'copilot', runnerUrl, {
-      initialPaused: opts.initialPaused ?? false,
-      pacingMode: opts.pacingMode ?? 'copilot',
-      pace: opts.pace ?? 1.0,
-    });
-    const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
-    if (pauseBtn) {
-      pauseBtn.disabled = false;
-    }
-    this.setSimulationControlsEnabled(true);
-    this.syncContextualStripUI();
-    this.startLiveSessionBridge(cleanOrigin, cleanToken);
-  }
-
   private async handleBridgeCommand(
     action: string,
     params: Record<string, unknown>
@@ -4569,43 +4551,10 @@ export class PlaytestStudioUI {
         return { stopped: true };
       }
 
-      case 'set_paused': {
-        this.runner.setPaused(Boolean(params.paused));
-        const res = await this.runner.exec('get_telemetry', { includeThumbnails: false });
-        return { telemetry: res.telemetry ?? this.runner.getTelemetryCache() };
-      }
-
-      case 'capture_screenshot':
-        return await captureRunnerScreenshot(this.runner, params);
-
-      case 'dvr_export':
-        return await exportRunnerDvrClip(this.runner, params);
-
-      default: {
-        const isSteppingAction =
-          action === 'step_frames' ||
-          action === 'rewind_frames' ||
-          action === 'snapshot_restore' ||
-          (action === 'inject_input' &&
-            typeof params.stepFrames === 'number' &&
-            params.stepFrames > 0);
-
-        const execFn = () =>
-          this.runner.exec(action as PlaytestRunnerAction, {
-            ...params,
-            includeThumbnails: false,
-          });
-        const res = isSteppingAction ? await this.runSteppingAction(execFn) : await execFn();
-        if (!res.ok) {
-          throw new Error(res.error || `Command ${action} failed.`);
-        }
-        return {
-          ...(res.snapshot ? { snapshot: res.snapshot } : {}),
-          ...(res.snapshots ? { snapshots: res.snapshots } : {}),
-          ...(res.dvr ? { dvr: res.dvr } : {}),
-          telemetry: res.telemetry ?? this.runner.getTelemetryCache(),
-        };
-      }
+      default:
+        return await dispatchRunnerBridgeCommand(this.runner, action, params, {
+          wrapStepping: (fn) => this.runSteppingAction(fn),
+        });
     }
   }
 
