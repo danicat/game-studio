@@ -18,6 +18,30 @@ import type { DvrInputEvent } from '../engine/Mp4Encoder.ts';
 
 export type PlaytestPacingMode = 'headless' | 'copilot';
 
+export type PlaytestRunnerAction =
+  | 'get_telemetry'
+  | 'set_pacing'
+  | 'step_frames'
+  | 'rewind_frames'
+  | 'inject_input'
+  | 'snapshot_save'
+  | 'snapshot_list'
+  | 'snapshot_restore'
+  | 'snapshot_delete'
+  | 'dvr_start'
+  | 'dvr_stop'
+  | 'capture_screenshot'
+  | 'replay_timeline';
+
+export interface RunnerReloadReplayPlan {
+  targetFrame: number;
+  timeline: Array<{ frameIndex: number; action: PlaytestInputAction }>;
+  snapshots: { seq: number; snapshots: unknown[] };
+  pacingMode: PlaytestPacingMode;
+  pace: number;
+  dvrRecording: boolean;
+}
+
 export interface PlaytestInputAction {
   kind: 'key' | 'mouse' | 'gamepad' | 'clear';
   action?: string;
@@ -185,6 +209,7 @@ export interface RunnerChildMessage {
   snapshots?: PlaytestSnapshotSummary[];
   screenshotDataUrl?: string;
   dvr?: PlaytestDvrStatus;
+  needsReloadReplay?: RunnerReloadReplayPlan;
   liveFrame?: RunnerTransferredFrame | null;
   videoTrack?: RunnerTransferredVideoTrack | null;
   audio?: RunnerTransferredAudioTrack | null;
@@ -207,34 +232,15 @@ export interface RunnerParentMessage {
     | 'DISPATCH_KEY'
     | 'FOCUS_GAME'
     | 'TEARDOWN'
-    | 'STEP_FRAMES'
-    | 'REWIND_FRAMES'
-    | 'INJECT_INPUT'
-    | 'SET_PACING'
-    | 'SNAPSHOT_SAVE'
-    | 'SNAPSHOT_LIST'
-    | 'SNAPSHOT_RESTORE'
-    | 'SNAPSHOT_DELETE'
-    | 'DVR_START'
-    | 'DVR_STOP'
-    | 'GET_TELEMETRY'
-    | 'CAPTURE_SCREENSHOT';
+    | 'EXEC';
   paused?: boolean;
   muted?: boolean;
   requestId?: number;
   code?: string;
   key?: string;
   keyEventType?: 'keydown' | 'keyup';
-  frames?: number;
-  targetFrame?: number;
-  inputs?: PlaytestInputAction[];
-  events?: PlaytestInputAction[];
-  stepFrames?: number;
-  pacingMode?: PlaytestPacingMode;
-  pace?: number;
-  name?: string;
-  nameOrId?: string;
-  notes?: string;
+  action?: PlaytestRunnerAction;
+  params?: Record<string, unknown>;
 }
 
 export function parseRunnerBootstrapConfig(rawJson: string): RunnerBootstrapConfig {

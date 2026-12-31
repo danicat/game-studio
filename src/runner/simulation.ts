@@ -443,6 +443,28 @@ export class SnapshotStore {
   public clear(): void {
     this.snapshots.clear();
   }
+
+  public exportAll(): { seq: number; snapshots: StoredSnapshot[] } {
+    return {
+      seq: this.seq,
+      snapshots: deepClone(Array.from(this.snapshots.values())),
+    };
+  }
+
+  public importAll(data: { seq?: number; snapshots?: StoredSnapshot[] } | null | undefined): void {
+    this.snapshots.clear();
+    if (!data || typeof data !== 'object') return;
+    if (typeof data.seq === 'number' && Number.isFinite(data.seq) && data.seq >= 0) {
+      this.seq = Math.floor(data.seq);
+    }
+    if (Array.isArray(data.snapshots)) {
+      for (const raw of data.snapshots) {
+        if (raw && raw.summary && typeof raw.summary.id === 'string' && raw.summary.id) {
+          this.snapshots.set(raw.summary.id, deepClone(raw));
+        }
+      }
+    }
+  }
 }
 
 export class FrameHistoryBuffer {

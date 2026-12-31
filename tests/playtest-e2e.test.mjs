@@ -222,7 +222,7 @@ function startMockPlaytestServer() {
   });
 }
 
-test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity controls, branching snapshots, PNG capture, and MP4 export', async (t) => {
+test('Playwright E2E: lightweight headless host skips full PlaytestStudioUI and supports stepping, snapshots, and captures', async (t) => {
   const executablePath = findChromiumExecutable();
   if (!executablePath) {
     t.skip('No local Chromium binary found for Playwright E2E test');
@@ -236,7 +236,50 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     const url =
       `${srv.origin}/playtest/headless?headless=1&demo=1&paused=1&pacingMode=headless&pace=1` +
-      `&clientId=pw-e2e-1&token=${TOKEN}`;
+      `&clientId=pw-headless-1&token=${TOKEN}`;
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+    for (let i = 0; i < 60 && !srv.hasClient(); i++) {
+      await page.waitForTimeout(100);
+    }
+    assert.equal(srv.hasClient(), true, 'Headless bridge client should register');
+
+    // Confirm full PlaytestStudioUI chrome was NOT instantiated in headless mode
+    const hasUiReadout = await page.evaluate(() => Boolean(document.querySelector('#playtest-frame-readout')));
+    assert.equal(hasUiReadout, false, 'Headless mode should skip instantiating PlaytestStudioUI');
+
+    const stepRes = await srv.dispatch('step_frames', {
+      frames: 10,
+      pacingMode: 'headless',
+      inputs: [{ kind: 'key', action: 'hold', code: 'ArrowRight', frame: 0, durationFrames: 10 }],
+    });
+    assert.equal(stepRes.telemetry.frameIndex, 10);
+
+    // Screenshot uploads directly through /playtest/captures (not base64 JSON)
+    const capRes = await srv.dispatch('capture_screenshot', { filename: 'headless_check.png' });
+    assert.ok(capRes.capture?.filePath, 'capture_screenshot should return staged capture metadata');
+    assert.equal(capRes.screenshotDataUrl, undefined, 'capture_screenshot should not return base64 JSON');
+  } finally {
+    await browser.close();
+    await srv.close();
+  }
+});
+
+test('Playwright E2E: copilot UI parity, unobstructed live playback, paused step refresh, branching snapshots, PNG capture, and MP4 export', async (t) => {
+  const executablePath = findChromiumExecutable();
+  if (!executablePath) {
+    t.skip('No local Chromium binary found for Playwright E2E test');
+    return;
+  }
+
+  const srv = await startMockPlaytestServer();
+  const browser = await chromium.launch({ executablePath, headless: true });
+
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    const url =
+      `${srv.origin}/playtest/headless?copilot=1&demo=1&paused=1&pacingMode=headless&pace=1` +
+      `&token=${TOKEN}`;
     await page.goto(url, { waitUntil: 'domcontentloaded' });
 
     // Wait for PlaytestStudioUI + WasmRunner + SessionBridgeClient to register
@@ -246,7 +289,7 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
     }
     assert.equal(srv.hasClient(), true, 'Playtest UI bridge client should register');
 
-    // 1. Verify headless fast stepping is unthrottled (< 400ms for 15 frames)
+    // 1. Verify headless fast stepping is unthrottled (< 2000ms for 15 frames)
     await srv.dispatch('dvr_start');
     const fastStart = Date.now();
     const fastRes = await srv.dispatch('step_frames', {
@@ -258,14 +301,21 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
     assert.equal(fastRes.telemetry.frameIndex, 15);
     assert.ok(fastElapsed < 2000, `headless 15-frame step should be fast, took ${fastElapsed}ms`);
 
-    // 2. Verify human-paced copilot stepping at 0.5x takes real watchable time (~33ms * 10 = ~330ms)
+    // 2. Verify human-paced copilot stepping at 0.5x takes real watchable time AND hides .annotation-stage while stepping
     const copilotStart = Date.now();
-    const copilotRes = await srv.dispatch('step_frames', {
+    const copilotPromise = srv.dispatch('step_frames', {
       frames: 10,
       pacingMode: 'copilot',
       pace: 0.5,
       inputs: [{ kind: 'key', action: 'hold', code: 'Space', frame: 0, durationFrames: 4 }],
     });
+    // Wait briefly so stepping is actively in flight and confirm annotation overlay is hidden
+    await page.waitForTimeout(120);
+    const hiddenDuringCopilot = await page.evaluate(() =>
+      document.querySelector('#annotation-stage')?.classList.contains('hidden')
+    );
+    assert.equal(hiddenDuringCopilot, true, 'annotation-stage must be hidden during active copilot playback');
+    const copilotRes = await copilotPromise;
     const copilotElapsed = Date.now() - copilotStart;
     assert.equal(copilotRes.telemetry.frameIndex, 25);
     assert.ok(
@@ -278,6 +328,12 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
       () => document.querySelector('#playtest-frame-readout')?.textContent === 'F 25'
     );
 
+    const readAnnotatorDataUrl = () =>
+      page.evaluate(() => {
+        const c = document.querySelector('#annotation-base-canvas');
+        return c ? c.toDataURL('image/png') : '';
+      });
+
     // Open Snapshots drawer via UI button & save named snapshot "branch-root"
     await page.click('#btn-snapshots-toggle');
     await page.fill('#snapshot-name-input', 'branch-root');
@@ -286,17 +342,30 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
     const savedLabel = await page.textContent('.snapshot-row .snapshot-name');
     assert.equal(savedLabel?.trim(), 'branch-root');
 
-    // Branch A via UI Step button (Shift+Click steps 10 frames -> F 35)
+    const waitForRefreshedAnnotator = async () => {
+      await page.waitForFunction(
+        () => !document.querySelector('#annotation-stage')?.classList.contains('hidden')
+      );
+      return await readAnnotatorDataUrl();
+    };
+
+    const beforeStepCanvas = await waitForRefreshedAnnotator();
+
+    // Branch A via UI Step button (Shift+Click steps 10 frames -> F 35) and verify annotator canvas refreshed
     await page.click('#btn-step-frame', { modifiers: ['Shift'] });
     await page.waitForFunction(
       () => document.querySelector('#playtest-frame-readout')?.textContent === 'F 35'
     );
+    const afterStepCanvas = await waitForRefreshedAnnotator();
+    assert.notEqual(afterStepCanvas, beforeStepCanvas, 'annotator canvas must refresh after UI Step while paused');
 
-    // Restore snapshot via UI Restore button -> jumps back to F 25
+    // Restore snapshot via UI Restore button -> jumps back to F 25 and refreshes annotator canvas
     await page.click('button[data-snap-action="restore"]');
     await page.waitForFunction(
       () => document.querySelector('#playtest-frame-readout')?.textContent === 'F 25'
     );
+    const afterRestoreCanvas = await waitForRefreshedAnnotator();
+    assert.equal(afterRestoreCanvas, beforeStepCanvas, 'annotator canvas must match checkpoint after UI Restore');
 
     // Branch B via AI scripted step (ArrowLeft) + UI Rewind button
     await srv.dispatch('step_frames', {
@@ -307,10 +376,13 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
     await page.waitForFunction(
       () => document.querySelector('#playtest-frame-readout')?.textContent === 'F 33'
     );
+    const beforeRewindCanvas = await waitForRefreshedAnnotator();
     await page.click('#btn-rewind-frame');
     await page.waitForFunction(
       () => document.querySelector('#playtest-frame-readout')?.textContent === 'F 32'
     );
+    const afterRewindCanvas = await waitForRefreshedAnnotator();
+    assert.notEqual(afterRewindCanvas, beforeRewindCanvas, 'annotator canvas must refresh after UI Rewind while paused');
 
     // Switch pacing selector via UI
     await page.selectOption('#playtest-pace-select', 'copilot:0.5');
@@ -320,7 +392,6 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
 
     // Capture on-demand PNG screenshot via UI button
     await page.click('#btn-screenshot-now');
-    await page.waitForFunction(() => true);
     for (let i = 0; i < 30 && srv.captures.length === 0; i++) {
       await page.waitForTimeout(100);
     }
@@ -342,6 +413,16 @@ test('Playwright E2E: headless stepping, human-paced copilot playback, UI parity
     // Delete snapshot via UI button
     await page.click('button[data-snap-action="delete"]');
     await page.waitForSelector('.snapshots-empty');
+
+    // Stop copilot session via bridge and verify Ready state resets simulation controls & frame readout
+    await srv.dispatch('stop_session');
+    await page.waitForFunction(
+      () => document.querySelector('#playtest-frame-readout')?.textContent === 'F 0'
+    );
+    const stepDisabled = await page.evaluate(
+      () => document.querySelector('#btn-step-frame')?.disabled === true
+    );
+    assert.equal(stepDisabled, true, 'showReadyStateView should disable simulation controls');
   } finally {
     await browser.close();
     await srv.close();

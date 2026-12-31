@@ -15,6 +15,7 @@
 package playtest
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -91,13 +92,46 @@ type headlessProcess struct {
 	cancel   context.CancelFunc
 	tempDir  string
 	doneCh   chan struct{}
+	exitErr  error
+	stderr   *boundedBuffer
+}
+
+type boundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.max - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
+}
+
+type pendingCommand struct {
+	clientID string
+	ch       chan SessionReply
 }
 
 // SessionBridge coordinates command routing between MCP tools and live/headless browser clients.
 type SessionBridge struct {
 	mu           sync.Mutex
 	clients      map[string]*sessionClientSlot
-	pending      map[string]chan SessionReply
+	pending      map[string]pendingCommand
 	waiters      map[string][]chan struct{}
 	headlessProc *headlessProcess
 }
@@ -106,7 +140,7 @@ type SessionBridge struct {
 func NewSessionBridge() *SessionBridge {
 	return &SessionBridge{
 		clients: make(map[string]*sessionClientSlot),
-		pending: make(map[string]chan SessionReply),
+		pending: make(map[string]pendingCommand),
 		waiters: make(map[string][]chan struct{}),
 	}
 }
@@ -164,25 +198,22 @@ func (b *SessionBridge) Register(info SessionClientInfo) SessionClientInfo {
 	return slot.info
 }
 
-// Unregister removes a client and fails any in-flight commands queued for it.
+// Unregister removes a client and fails all queued and already-dequeued in-flight commands for it.
 func (b *SessionBridge) Unregister(clientID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	slot, ok := b.clients[clientID]
-	if !ok {
-		return
-	}
-	for _, cmd := range slot.queue {
-		if ch, has := b.pending[cmd.ID]; has {
-			delete(b.pending, cmd.ID)
-			select {
-			case ch <- SessionReply{ID: cmd.ID, OK: false, Error: "Playtest session client disconnected."}:
-			default:
-			}
+	delete(b.clients, clientID)
+	for cmdID, p := range b.pending {
+		if p.clientID != clientID {
+			continue
+		}
+		delete(b.pending, cmdID)
+		select {
+		case p.ch <- SessionReply{ID: cmdID, OK: false, Error: "Playtest session client disconnected."}:
+		default:
 		}
 	}
-	delete(b.clients, clientID)
 }
 
 // ListClients returns all non-stale registered clients sorted newest-first.
@@ -255,6 +286,21 @@ func (b *SessionBridge) WaitForClient(ctx context.Context, clientID string) erro
 	case <-ch:
 		return nil
 	case <-ctx.Done():
+		b.mu.Lock()
+		if list, ok := b.waiters[clientID]; ok {
+			filtered := list[:0]
+			for _, w := range list {
+				if w != ch {
+					filtered = append(filtered, w)
+				}
+			}
+			if len(filtered) == 0 {
+				delete(b.waiters, clientID)
+			} else {
+				b.waiters[clientID] = filtered
+			}
+		}
+		b.mu.Unlock()
 		return ctx.Err()
 	}
 }
@@ -317,7 +363,7 @@ func (b *SessionBridge) Poll(ctx context.Context, clientID string, timeout time.
 // Reply resolves a pending command dispatched via Dispatch.
 func (b *SessionBridge) Reply(reply SessionReply) bool {
 	b.mu.Lock()
-	ch, ok := b.pending[reply.ID]
+	p, ok := b.pending[reply.ID]
 	if ok {
 		delete(b.pending, reply.ID)
 	}
@@ -326,7 +372,7 @@ func (b *SessionBridge) Reply(reply SessionReply) bool {
 		return false
 	}
 	select {
-	case ch <- reply:
+	case p.ch <- reply:
 	default:
 	}
 	return true
@@ -347,7 +393,7 @@ func (b *SessionBridge) Dispatch(ctx context.Context, clientID, action string, p
 		b.mu.Unlock()
 		return SessionReply{}, fmt.Errorf("playtest session client %q is not connected", clientID)
 	}
-	b.pending[cmd.ID] = replyCh
+	b.pending[cmd.ID] = pendingCommand{clientID: clientID, ch: replyCh}
 	slot.queue = append(slot.queue, cmd)
 	select {
 	case slot.notifyCh <- struct{}{}:
@@ -533,33 +579,59 @@ func (s *Service) StartHeadlessSession(ctx context.Context, opts HeadlessStartOp
 	args = append(args, targetURL)
 
 	cmd := exec.CommandContext(procCtx, binPath, args...)
+	stderrBuf := &boundedBuffer{max: 4096}
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		cancel()
 		_ = os.RemoveAll(tempDir)
 		return SessionClientInfo{}, fmt.Errorf("launch headless browser %q: %w", binPath, err)
 	}
 
-	doneCh := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(doneCh)
-	}()
-
-	s.sessionBridge.mu.Lock()
-	s.sessionBridge.headlessProc = &headlessProcess{
+	proc := &headlessProcess{
 		clientID: clientID,
 		cmd:      cmd,
 		cancel:   cancel,
 		tempDir:  tempDir,
-		doneCh:   doneCh,
+		doneCh:   make(chan struct{}),
+		stderr:   stderrBuf,
 	}
+	go func() {
+		proc.exitErr = cmd.Wait()
+		close(proc.doneCh)
+	}()
+
+	s.sessionBridge.mu.Lock()
+	s.sessionBridge.headlessProc = proc
 	s.sessionBridge.mu.Unlock()
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, defaultHeadlessBootWait)
 	defer waitCancel()
 
+	// Fail fast if headless Chromium exits before registering on the session bridge.
+	exitedEarly := make(chan struct{}, 1)
+	go func() {
+		select {
+		case <-proc.doneCh:
+			select {
+			case exitedEarly <- struct{}{}:
+			default:
+			}
+			waitCancel()
+		case <-waitCtx.Done():
+		}
+	}()
+
 	if err := s.sessionBridge.WaitForClient(waitCtx, clientID); err != nil {
 		s.sessionBridge.StopHeadless()
+		select {
+		case <-exitedEarly:
+			detail := proc.stderr.String()
+			if detail != "" {
+				return SessionClientInfo{}, fmt.Errorf("headless playtest browser exited before registering (%v): %s", proc.exitErr, detail)
+			}
+			return SessionClientInfo{}, fmt.Errorf("headless playtest browser exited before registering (%v)", proc.exitErr)
+		default:
+		}
 		return SessionClientInfo{}, fmt.Errorf("headless playtest browser failed to register within %s: %w", defaultHeadlessBootWait, err)
 	}
 

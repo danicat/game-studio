@@ -16,7 +16,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -219,20 +218,6 @@ func registerPlaytestPilotTools(server *mcp.Server, playtestSvc *playtest.Servic
 	}, makePlaytestDvrHandler(playtestSvc))
 }
 
-func decodeDataURLBytes(dataURL string) ([]byte, error) {
-	trimmed := strings.TrimSpace(dataURL)
-	idx := strings.Index(trimmed, ",")
-	if idx < 0 {
-		return nil, fmt.Errorf("invalid data URL: missing comma separator")
-	}
-	b64 := strings.TrimSpace(trimmed[idx+1:])
-	decoded, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		return nil, fmt.Errorf("decode base64 data URL: %w", err)
-	}
-	return decoded, nil
-}
-
 func stripSnapshotThumbnails(tel *PlaytestTelemetryPayload) {
 	if tel == nil {
 		return
@@ -272,17 +257,16 @@ func sanitizeCaptureFilename(raw, fallback, ext string) string {
 }
 
 type bridgeTelemetryEnvelope struct {
-	Telemetry         *PlaytestTelemetryPayload `json:"telemetry,omitempty"`
-	Snapshot          *PlaytestSnapshotSummary  `json:"snapshot,omitempty"`
-	Snapshots         []PlaytestSnapshotSummary `json:"snapshots,omitempty"`
-	ScreenshotDataURL string                    `json:"screenshotDataUrl,omitempty"`
-	Capture           *playtest.SaveCaptureOutput `json:"capture,omitempty"`
-	ExportMode        string                    `json:"exportMode,omitempty"`
-	DurationSec       float64                   `json:"durationSec,omitempty"`
-	RealtimeDurationSec float64                 `json:"realtimeDurationSec,omitempty"`
-	FrameCount        int                       `json:"frameCount,omitempty"`
-	Width             int                       `json:"width,omitempty"`
-	Height            int                       `json:"height,omitempty"`
+	Telemetry           *PlaytestTelemetryPayload   `json:"telemetry,omitempty"`
+	Snapshot            *PlaytestSnapshotSummary    `json:"snapshot,omitempty"`
+	Snapshots           []PlaytestSnapshotSummary   `json:"snapshots,omitempty"`
+	Capture             *playtest.SaveCaptureOutput `json:"capture,omitempty"`
+	ExportMode          string                      `json:"exportMode,omitempty"`
+	DurationSec         float64                     `json:"durationSec,omitempty"`
+	RealtimeDurationSec float64                     `json:"realtimeDurationSec,omitempty"`
+	FrameCount          int                         `json:"frameCount,omitempty"`
+	Width               int                         `json:"width,omitempty"`
+	Height              int                         `json:"height,omitempty"`
 }
 
 func decodeBridgeEnvelope(raw json.RawMessage) (bridgeTelemetryEnvelope, error) {
@@ -301,6 +285,50 @@ func decodeBridgeEnvelope(raw json.RawMessage) (bridgeTelemetryEnvelope, error) 
 		env.Snapshots[i].ThumbnailDataUrl = ""
 	}
 	return env, nil
+}
+
+func dispatchPlaytestBridge(
+	ctx context.Context,
+	svc *playtest.Service,
+	mode, action string,
+	params map[string]any,
+) (playtest.SessionClientInfo, bridgeTelemetryEnvelope, error) {
+	client, rep, err := svc.DispatchSessionCommand(ctx, mode, action, params)
+	if err != nil {
+		return playtest.SessionClientInfo{}, bridgeTelemetryEnvelope{}, err
+	}
+	if !rep.OK {
+		return playtest.SessionClientInfo{}, bridgeTelemetryEnvelope{}, fmt.Errorf("%s failed: %s", action, rep.Error)
+	}
+	env, err := decodeBridgeEnvelope(rep.Result)
+	if err != nil {
+		return playtest.SessionClientInfo{}, bridgeTelemetryEnvelope{}, err
+	}
+	return client, env, nil
+}
+
+// buildCaptureToolContent formats staged capture tool replies according to the T-0332
+// canonical file pointer standard: emit only `File: <path>` when a local path exists,
+// falling back to `Resource:` + ResourceLink only when no local file path is present.
+func buildCaptureToolContent(headline string, cap *playtest.SaveCaptureOutput) []mcp.Content {
+	if cap != nil && strings.TrimSpace(cap.FilePath) != "" {
+		return []mcp.Content{
+			&mcp.TextContent{Text: fmt.Sprintf("%s\nFile: %s", headline, strings.TrimSpace(cap.FilePath))},
+		}
+	}
+	if cap != nil && strings.TrimSpace(cap.ResourceURI) != "" {
+		return []mcp.Content{
+			&mcp.TextContent{Text: fmt.Sprintf("%s\nResource: %s", headline, strings.TrimSpace(cap.ResourceURI))},
+			&mcp.ResourceLink{
+				URI:      cap.ResourceURI,
+				Name:     cap.Filename,
+				MIMEType: cap.MimeType,
+			},
+		}
+	}
+	return []mcp.Content{
+		&mcp.TextContent{Text: headline},
+	}
 }
 
 func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestSessionInput, PlaytestSessionOutput] {
@@ -353,7 +381,7 @@ func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playte
 			}
 
 			if mode == "copilot" {
-				client, rep, err := svc.DispatchSessionCommand(ctx, "copilot", "launch_session", map[string]any{
+				client, env, err := dispatchPlaytestBridge(ctx, svc, "copilot", "launch_session", map[string]any{
 					"demo":          in.Demo,
 					"buildId":       buildID,
 					"runnerUrl":     runnerURL,
@@ -363,13 +391,6 @@ func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playte
 					"pacingMode":    pacingMode,
 					"pace":          pace,
 				})
-				if err != nil {
-					return nil, PlaytestSessionOutput{}, err
-				}
-				if !rep.OK {
-					return nil, PlaytestSessionOutput{}, fmt.Errorf("copilot session launch failed: %s", rep.Error)
-				}
-				env, err := decodeBridgeEnvelope(rep.Result)
 				if err != nil {
 					return nil, PlaytestSessionOutput{}, err
 				}
@@ -401,14 +422,7 @@ func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playte
 			if err != nil {
 				return nil, PlaytestSessionOutput{}, err
 			}
-			_, rep, err := svc.DispatchSessionCommand(ctx, "headless", "get_telemetry", nil)
-			if err != nil {
-				return nil, PlaytestSessionOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestSessionOutput{}, fmt.Errorf("headless session telemetry failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
+			_, env, err := dispatchPlaytestBridge(ctx, svc, "headless", "get_telemetry", nil)
 			if err != nil {
 				return nil, PlaytestSessionOutput{}, err
 			}
@@ -427,26 +441,40 @@ func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playte
 			}, out, nil
 
 		case "stop":
-			svc.SessionBridge().StopHeadless()
+			mode := strings.ToLower(strings.TrimSpace(in.Mode))
+			var stoppedParts []string
+			if mode == "copilot" || mode == "ui" || mode == "" {
+				if _, hasUI := svc.SessionBridge().ResolveClient("copilot"); hasUI {
+					if _, _, err := dispatchPlaytestBridge(ctx, svc, "copilot", "stop_session", nil); err != nil {
+						if mode == "copilot" || mode == "ui" {
+							return nil, PlaytestSessionOutput{}, err
+						}
+					} else {
+						stoppedParts = append(stoppedParts, "copilot")
+					}
+				} else if mode == "copilot" || mode == "ui" {
+					return nil, PlaytestSessionOutput{}, fmt.Errorf("no live Playtest side panel is connected to stop")
+				}
+			}
+			if mode == "headless" || mode == "" {
+				svc.SessionBridge().StopHeadless()
+				stoppedParts = append(stoppedParts, "headless")
+			}
+			if len(stoppedParts) == 0 {
+				stoppedParts = append(stoppedParts, "Playtest")
+			}
 			out := PlaytestSessionOutput{
 				Action: "stop",
-				Mode:   strings.TrimSpace(in.Mode),
+				Mode:   mode,
 			}
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{
-					&mcp.TextContent{Text: "Stopped headless Playtest session."},
+					&mcp.TextContent{Text: fmt.Sprintf("Stopped %s Playtest session.", strings.Join(stoppedParts, " and "))},
 				},
 			}, out, nil
 
 		case "status":
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "get_telemetry", nil)
-			if err != nil {
-				return nil, PlaytestSessionOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestSessionOutput{}, fmt.Errorf("status failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
+			client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "get_telemetry", nil)
 			if err != nil {
 				return nil, PlaytestSessionOutput{}, err
 			}
@@ -471,17 +499,9 @@ func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playte
 			}, out, nil
 
 		case "pause", "resume":
-			paused := action == "pause"
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "set_paused", map[string]any{
-				"paused": paused,
+			client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "set_paused", map[string]any{
+				"paused": action == "pause",
 			})
-			if err != nil {
-				return nil, PlaytestSessionOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestSessionOutput{}, fmt.Errorf("%s failed: %s", action, rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
 			if err != nil {
 				return nil, PlaytestSessionOutput{}, err
 			}
@@ -506,14 +526,7 @@ func makePlaytestSessionHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playte
 			if in.Pace != nil {
 				params["pace"] = *in.Pace
 			}
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "set_pacing", params)
-			if err != nil {
-				return nil, PlaytestSessionOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestSessionOutput{}, fmt.Errorf("set_pacing failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
+			client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "set_pacing", params)
 			if err != nil {
 				return nil, PlaytestSessionOutput{}, err
 			}
@@ -541,17 +554,10 @@ func makePlaytestInputHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playtest
 		if len(in.Events) == 0 {
 			return nil, PlaytestInputOutput{}, fmt.Errorf("playtest_input requires at least one input event")
 		}
-		client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "inject_input", map[string]any{
+		client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "inject_input", map[string]any{
 			"events":     in.Events,
 			"stepFrames": in.StepFrames,
 		})
-		if err != nil {
-			return nil, PlaytestInputOutput{}, err
-		}
-		if !rep.OK {
-			return nil, PlaytestInputOutput{}, fmt.Errorf("inject_input failed: %s", rep.Error)
-		}
-		env, err := decodeBridgeEnvelope(rep.Result)
 		if err != nil {
 			return nil, PlaytestInputOutput{}, err
 		}
@@ -596,14 +602,7 @@ func makePlaytestStepHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestS
 			if in.Pace != nil {
 				params["pace"] = *in.Pace
 			}
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "step_frames", params)
-			if err != nil {
-				return nil, PlaytestStepOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestStepOutput{}, fmt.Errorf("step_frames failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
+			client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "step_frames", params)
 			if err != nil {
 				return nil, PlaytestStepOutput{}, err
 			}
@@ -633,14 +632,7 @@ func makePlaytestStepHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestS
 				}
 				params["frames"] = frames
 			}
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "rewind_frames", params)
-			if err != nil {
-				return nil, PlaytestStepOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestStepOutput{}, fmt.Errorf("rewind_frames failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
+			client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "rewind_frames", params)
 			if err != nil {
 				return nil, PlaytestStepOutput{}, err
 			}
@@ -699,14 +691,7 @@ func makePlaytestSnapshotHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playt
 			return nil, PlaytestSnapshotOutput{}, fmt.Errorf("unsupported playtest_snapshot action %q (expected save, list, restore, or delete)", in.Action)
 		}
 
-		client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, bridgeAction, params)
-		if err != nil {
-			return nil, PlaytestSnapshotOutput{}, err
-		}
-		if !rep.OK {
-			return nil, PlaytestSnapshotOutput{}, fmt.Errorf("%s failed: %s", bridgeAction, rep.Error)
-		}
-		env, err := decodeBridgeEnvelope(rep.Result)
+		client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, bridgeAction, params)
 		if err != nil {
 			return nil, PlaytestSnapshotOutput{}, err
 		}
@@ -750,49 +735,30 @@ func makePlaytestSnapshotHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playt
 
 func makePlaytestCaptureHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestCaptureInput, PlaytestCaptureOutput] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in PlaytestCaptureInput) (*mcp.CallToolResult, PlaytestCaptureOutput, error) {
-		client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "capture_screenshot", nil)
+		params := map[string]any{}
+		if strings.TrimSpace(in.Filename) != "" {
+			params["filename"] = sanitizeCaptureFilename(in.Filename, "playtest_frame.png", ".png")
+		}
+		client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "capture_screenshot", params)
 		if err != nil {
 			return nil, PlaytestCaptureOutput{}, err
 		}
-		if !rep.OK {
-			return nil, PlaytestCaptureOutput{}, fmt.Errorf("capture_screenshot failed: %s", rep.Error)
-		}
-		env, err := decodeBridgeEnvelope(rep.Result)
-		if err != nil {
-			return nil, PlaytestCaptureOutput{}, err
-		}
-		if strings.TrimSpace(env.ScreenshotDataURL) == "" {
-			return nil, PlaytestCaptureOutput{}, fmt.Errorf("playtest client returned empty screenshot payload")
-		}
-		pngBytes, err := decodeDataURLBytes(env.ScreenshotDataURL)
-		if err != nil {
-			return nil, PlaytestCaptureOutput{}, err
+		if env.Capture == nil {
+			return nil, PlaytestCaptureOutput{}, fmt.Errorf("capture_screenshot succeeded without staged capture metadata")
 		}
 		frameIdx := 0
 		if env.Telemetry != nil {
 			frameIdx = env.Telemetry.FrameIndex
 		}
-		filename := sanitizeCaptureFilename(in.Filename, fmt.Sprintf("playtest_frame_%d.png", frameIdx), ".png")
-		saved, err := svc.SaveCaptureBytes(filename, "image/png", pngBytes)
-		if err != nil {
-			return nil, PlaytestCaptureOutput{}, err
-		}
 
 		out := PlaytestCaptureOutput{
 			ClientKind: client.ClientKind,
-			Capture:    &saved,
+			Capture:    env.Capture,
 			Telemetry:  env.Telemetry,
 		}
-		text := fmt.Sprintf("Captured Playtest screenshot at frame %d.\nFile: %s\nResource: %s", frameIdx, saved.FilePath, saved.ResourceURI)
+		headline := fmt.Sprintf("Captured Playtest screenshot at frame %d.", frameIdx)
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{Text: text},
-				&mcp.ResourceLink{
-					URI:      saved.ResourceURI,
-					Name:     saved.Filename,
-					MIMEType: saved.MimeType,
-				},
-			},
+			Content: buildCaptureToolContent(headline, env.Capture),
 		}, out, nil
 	}
 }
@@ -805,72 +771,28 @@ func makePlaytestDvrHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestDv
 		}
 
 		switch action {
-		case "start":
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "dvr_start", nil)
-			if err != nil {
-				return nil, PlaytestDvrOutput{}, err
+		case "start", "stop", "status":
+			bridgeAction := "get_telemetry"
+			summary := "Fetched Playtest DVR status."
+			if action == "start" {
+				bridgeAction = "dvr_start"
+				summary = "Started Playtest DVR recording."
+			} else if action == "stop" {
+				bridgeAction = "dvr_stop"
+				summary = "Stopped Playtest DVR recording."
 			}
-			if !rep.OK {
-				return nil, PlaytestDvrOutput{}, fmt.Errorf("dvr_start failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
+			client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, bridgeAction, nil)
 			if err != nil {
 				return nil, PlaytestDvrOutput{}, err
 			}
 			out := PlaytestDvrOutput{
-				Action:     "start",
+				Action:     action,
 				ClientKind: client.ClientKind,
 				Telemetry:  env.Telemetry,
 			}
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{
-					&mcp.TextContent{Text: "Started Playtest DVR recording."},
-				},
-			}, out, nil
-
-		case "stop":
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "dvr_stop", nil)
-			if err != nil {
-				return nil, PlaytestDvrOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestDvrOutput{}, fmt.Errorf("dvr_stop failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
-			if err != nil {
-				return nil, PlaytestDvrOutput{}, err
-			}
-			out := PlaytestDvrOutput{
-				Action:     "stop",
-				ClientKind: client.ClientKind,
-				Telemetry:  env.Telemetry,
-			}
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					&mcp.TextContent{Text: "Stopped Playtest DVR recording."},
-				},
-			}, out, nil
-
-		case "status":
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "get_telemetry", nil)
-			if err != nil {
-				return nil, PlaytestDvrOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestDvrOutput{}, fmt.Errorf("dvr status failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
-			if err != nil {
-				return nil, PlaytestDvrOutput{}, err
-			}
-			out := PlaytestDvrOutput{
-				Action:     "status",
-				ClientKind: client.ClientKind,
-				Telemetry:  env.Telemetry,
-			}
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					&mcp.TextContent{Text: "Fetched Playtest DVR status."},
+					&mcp.TextContent{Text: summary},
 				},
 			}, out, nil
 
@@ -890,14 +812,7 @@ func makePlaytestDvrHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestDv
 			if in.EndFrame != nil {
 				params["endFrame"] = *in.EndFrame
 			}
-			client, rep, err := svc.DispatchSessionCommand(ctx, in.Mode, "dvr_export", params)
-			if err != nil {
-				return nil, PlaytestDvrOutput{}, err
-			}
-			if !rep.OK {
-				return nil, PlaytestDvrOutput{}, fmt.Errorf("dvr_export failed: %s", rep.Error)
-			}
-			env, err := decodeBridgeEnvelope(rep.Result)
+			client, env, err := dispatchPlaytestBridge(ctx, svc, in.Mode, "dvr_export", params)
 			if err != nil {
 				return nil, PlaytestDvrOutput{}, err
 			}
@@ -916,23 +831,14 @@ func makePlaytestDvrHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestDv
 				Height:              env.Height,
 				Telemetry:           env.Telemetry,
 			}
-			text := fmt.Sprintf(
-				"Exported Playtest DVR MP4 (%s, %d frames, %.2fs).\nFile: %s\nResource: %s",
+			headline := fmt.Sprintf(
+				"Exported Playtest DVR MP4 (%s, %d frames, %.2fs).",
 				exportMode,
 				env.FrameCount,
 				env.DurationSec,
-				env.Capture.FilePath,
-				env.Capture.ResourceURI,
 			)
 			return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					&mcp.TextContent{Text: text},
-					&mcp.ResourceLink{
-						URI:      env.Capture.ResourceURI,
-						Name:     env.Capture.Filename,
-						MIMEType: env.Capture.MimeType,
-					},
-				},
+				Content: buildCaptureToolContent(headline, env.Capture),
 			}, out, nil
 
 		default:

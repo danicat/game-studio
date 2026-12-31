@@ -17,6 +17,7 @@
 import '@danicat/mcp-app-kit-ui/tokens.css';
 import '@danicat/mcp-app-kit-ui/primitives.css';
 import './style.css';
+import { startHeadlessPlaytestHost } from './engine/HeadlessHost.ts';
 import { PlaytestStudioUI, StudioNotifier } from './ui/PlaytestStudioUI.ts';
 import {
   connectMcpApp,
@@ -60,14 +61,6 @@ async function initGameStudio(): Promise<void> {
       );
     }
 
-    const ui = new PlaytestStudioUI({
-      appRootEl,
-      headerEl,
-      annotationBarEl,
-      viewportEl,
-      bugBarEl,
-    });
-
     const params = new URLSearchParams(window.location.search);
     if (params.get('headless') === '1') {
       const token = (params.get('token') || '').trim();
@@ -80,7 +73,8 @@ async function initGameStudio(): Promise<void> {
       const initialPaused = params.get('paused') === '1' || params.get('paused') === 'true';
       const workspace = (params.get('workspace') || '').trim();
       const pkg = (params.get('pkg') || '').trim();
-      await ui.startHeadlessHost({
+      await startHeadlessPlaytestHost({
+        container: viewportEl,
         origin: window.location.origin,
         token,
         clientId,
@@ -91,6 +85,34 @@ async function initGameStudio(): Promise<void> {
         initialPaused,
         workspace,
         pkg,
+      });
+      return;
+    }
+
+    const ui = new PlaytestStudioUI({
+      appRootEl,
+      headerEl,
+      annotationBarEl,
+      viewportEl,
+      bugBarEl,
+    });
+
+    if (params.get('copilot') === '1') {
+      const token = (params.get('token') || '').trim();
+      const demo = params.get('demo') === '1' || params.get('demo') === 'true';
+      const buildId = (params.get('buildId') || '').trim();
+      const pacingMode = params.get('pacingMode') === 'headless' ? 'headless' : 'copilot';
+      const rawPace = Number.parseFloat(params.get('pace') || '1');
+      const pace = Number.isFinite(rawPace) && rawPace >= 0.1 && rawPace <= 4.0 ? rawPace : 1.0;
+      const initialPaused = params.get('paused') === '1' || params.get('paused') === 'true';
+      await ui.startCopilotTestHost({
+        origin: window.location.origin,
+        token,
+        buildId,
+        demo,
+        pacingMode,
+        pace,
+        initialPaused,
       });
       return;
     }

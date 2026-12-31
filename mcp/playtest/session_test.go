@@ -84,6 +84,62 @@ func TestSessionBridgeRoutingAndDispatch(t *testing.T) {
 	}
 }
 
+func TestSessionBridgeUnregisterFailsDequeuedInFlightAndCleansWaiters(t *testing.T) {
+	bridge := NewSessionBridge()
+	bridge.Register(SessionClientInfo{
+		ClientID:   "ui-inflight",
+		ClientKind: "ui",
+		Mode:       "copilot",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Start Dispatch in background; poll (dequeue) the command, then Unregister BEFORE replying.
+	errCh := make(chan error, 1)
+	repCh := make(chan SessionReply, 1)
+	go func() {
+		rep, err := bridge.Dispatch(ctx, "ui-inflight", "step_frames", map[string]any{"frames": 1})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		repCh <- rep
+	}()
+
+	cmd, exists := bridge.Poll(ctx, "ui-inflight", 2*time.Second)
+	if !exists || cmd == nil {
+		t.Fatalf("expected dequeued command, got exists=%t cmd=%v", exists, cmd)
+	}
+
+	// Disconnect while command is already dequeued and in-flight
+	bridge.Unregister("ui-inflight")
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("unexpected Dispatch transport error: %v", err)
+	case rep := <-repCh:
+		if rep.OK || !strings.Contains(rep.Error, "disconnected") {
+			t.Fatalf("expected disconnected failure reply for dequeued command, got %+v", rep)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Dispatch hung instead of failing when client unregistered mid-command")
+	}
+
+	// Verify WaitForClient cleans up its waiter slice on timeout
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer waitCancel()
+	if err := bridge.WaitForClient(waitCtx, "never-registers"); err == nil {
+		t.Fatalf("expected timeout error from WaitForClient")
+	}
+	bridge.mu.Lock()
+	remaining := len(bridge.waiters["never-registers"])
+	bridge.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 leaked waiters after WaitForClient timeout, got %d", remaining)
+	}
+}
+
 func TestSessionBridgeHTTPEndpointsAndRunnerBootstrapParams(t *testing.T) {
 	svc, err := NewService(Config{DataDir: t.TempDir()})
 	if err != nil {

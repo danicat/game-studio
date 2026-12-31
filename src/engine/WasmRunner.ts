@@ -17,12 +17,13 @@
 import type { CapturedAudioTrack, DvrInputEvent, DvrVideoTrack, RawMuxVideoChunk } from './Mp4Encoder.ts';
 import type {
   PlaytestDvrStatus,
-  PlaytestInputAction,
   PlaytestPacingMode,
+  PlaytestRunnerAction,
   PlaytestSnapshotSummary,
   PlaytestTelemetry,
   RunnerChildMessage,
   RunnerParentMessage,
+  RunnerReloadReplayPlan,
 } from '../runner/types.ts';
 
 export interface WasmRunnerCallbacks {
@@ -43,6 +44,7 @@ export interface WasmRunnerCommandResult {
   snapshots?: PlaytestSnapshotSummary[];
   screenshotDataUrl?: string;
   dvr?: PlaytestDvrStatus;
+  needsReloadReplay?: RunnerReloadReplayPlan;
 }
 
 export interface WasmRunnerLaunchOptions {
@@ -93,6 +95,8 @@ export class WasmRunner {
   private activeMessageHandler: ((e: MessageEvent) => void) | null = null;
   private trustedRunnerOrigin = '';
   private activeRunnerOrigin = '';
+  private lastBuildId = '';
+  private lastRunnerUrl = '';
 
   private lastFrozenCanvas: HTMLCanvasElement | null = null;
   private dvrVideoTrack: DvrVideoTrack | null = null;
@@ -190,6 +194,8 @@ export class WasmRunner {
     }
 
     this.destroy();
+    this.lastBuildId = buildId;
+    this.lastRunnerUrl = runnerUrl;
     this.dvrVideoTrack = null;
     this.dvrEncoderError = '';
     this.dvrAudio = null;
@@ -444,6 +450,7 @@ export class WasmRunner {
                   snapshots: data.snapshots,
                   screenshotDataUrl: data.screenshotDataUrl,
                   dvr: data.dvr,
+                  needsReloadReplay: data.needsReloadReplay,
                 });
               }
             }
@@ -587,8 +594,9 @@ export class WasmRunner {
     });
   }
 
-  private sendCommand(
-    payload: Omit<RunnerParentMessage, 'source' | 'runnerId' | 'requestId'>,
+  private sendExec(
+    action: PlaytestRunnerAction,
+    params: Record<string, unknown> = {},
     timeoutMs = COMMAND_TIMEOUT_MS
   ): Promise<WasmRunnerCommandResult> {
     if (!this.running || !this.iframe?.contentWindow) {
@@ -600,7 +608,7 @@ export class WasmRunner {
         this.pendingCommandResolvers.delete(requestId);
         resolve({
           ok: false,
-          error: `Playtest command ${payload.type} timed out after ${timeoutMs}ms.`,
+          error: `Playtest command ${action} timed out after ${timeoutMs}ms.`,
         });
       }, timeoutMs);
 
@@ -609,98 +617,42 @@ export class WasmRunner {
         resolve(res);
       });
 
-      this.postToChild({ ...payload, requestId });
+      this.postToChild({ type: 'EXEC', action, params, requestId });
     });
   }
 
-  public async getTelemetry(): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({ type: 'GET_TELEMETRY' });
-  }
-
-  public async stepFrames(params: {
-    frames?: number;
-    inputs?: PlaytestInputAction[];
-    pacingMode?: PlaytestPacingMode;
-    pace?: number;
-  }): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({
-      type: 'STEP_FRAMES',
-      frames: params.frames ?? 1,
-      inputs: params.inputs,
-      pacingMode: params.pacingMode,
-      pace: params.pace,
-    });
-  }
-
-  public async rewindFrames(params: {
-    targetFrame?: number;
-    frames?: number;
-  }): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({
-      type: 'REWIND_FRAMES',
-      targetFrame: params.targetFrame,
-      frames: params.frames,
-    });
-  }
-
-  public async injectInput(
-    events: PlaytestInputAction[],
-    stepFrames = 0
+  /**
+   * Executes a simulation, input, snapshot, DVR, or screenshot command on the active runner.
+   * When a real WASM game without a native state hook needs deterministic rewind/snapshot
+   * restoration, cleanly reloads the runner iframe and replays the input timeline.
+   */
+  public async exec(
+    action: PlaytestRunnerAction,
+    params: Record<string, unknown> = {}
   ): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({
-      type: 'INJECT_INPUT',
-      events,
-      stepFrames,
+    const res = await this.sendExec(action, params);
+    if (!res.ok || !res.needsReloadReplay) {
+      return res;
+    }
+
+    const plan = res.needsReloadReplay;
+    const buildId = this.lastBuildId;
+    const runnerUrl = this.lastRunnerUrl;
+    if (!buildId || !runnerUrl) {
+      return { ok: false, error: 'Cannot reload runner for replay: missing build launch metadata.' };
+    }
+
+    // Tear down the old iframe completely (destroying the old Go runtime, WebGL, and audio)
+    // and boot a clean runner iframe paused at frame 0 before replaying the input timeline.
+    await this.launchBuild(buildId, runnerUrl, {
+      initialPaused: true,
+      pacingMode: plan.pacingMode,
+      pace: plan.pace,
     });
-  }
-
-  public async setPacing(params: {
-    pacingMode?: PlaytestPacingMode;
-    pace?: number;
-  }): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({
-      type: 'SET_PACING',
-      pacingMode: params.pacingMode,
-      pace: params.pace,
+    return await this.sendExec('replay_timeline', {
+      plan,
+      includeThumbnails: Boolean(params.includeThumbnails),
     });
-  }
-
-  public async saveSnapshot(name: string, notes?: string): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({
-      type: 'SNAPSHOT_SAVE',
-      name,
-      notes,
-    });
-  }
-
-  public async listSnapshots(): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({ type: 'SNAPSHOT_LIST' });
-  }
-
-  public async restoreSnapshot(nameOrId: string): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({
-      type: 'SNAPSHOT_RESTORE',
-      nameOrId,
-    });
-  }
-
-  public async deleteSnapshot(nameOrId: string): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({
-      type: 'SNAPSHOT_DELETE',
-      nameOrId,
-    });
-  }
-
-  public async startDvr(): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({ type: 'DVR_START' });
-  }
-
-  public async stopDvr(): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({ type: 'DVR_STOP' });
-  }
-
-  public async captureScreenshotDataUrl(): Promise<WasmRunnerCommandResult> {
-    return await this.sendCommand({ type: 'CAPTURE_SCREENSHOT' });
   }
 
   public destroy(): void {
