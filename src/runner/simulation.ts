@@ -400,7 +400,7 @@ export class SnapshotStore {
     const stored: StoredSnapshot = {
       summary,
       stateData: deepClone(params.stateData),
-      inputHistory: deepClone(params.inputHistory),
+      inputHistory: params.hasStateHook ? [] : deepClone(params.inputHistory),
       activeInputs: deepClone(params.activeInputs),
     };
 

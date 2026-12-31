@@ -197,3 +197,78 @@ func TestSessionBridgeHTTPEndpointsAndRunnerBootstrapParams(t *testing.T) {
 		t.Fatalf("expected 204 from empty poll, got %d", pollResp.StatusCode)
 	}
 }
+
+func TestSessionBridgeReplyRefreshesLastSeenPendingSkipsEvictionAndUnregisterWakesPoll(t *testing.T) {
+	bridge := NewSessionBridge()
+	bridge.Register(SessionClientInfo{
+		ClientID:   "c-long",
+		ClientKind: "ui",
+		Mode:       "copilot",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Dispatch a command and dequeue it
+	repCh := make(chan SessionReply, 1)
+	go func() {
+		rep, err := bridge.Dispatch(ctx, "c-long", "step_frames", map[string]any{"frames": 10})
+		if err == nil {
+			repCh <- rep
+		}
+	}()
+
+	cmd, exists := bridge.Poll(ctx, "c-long", 2*time.Second)
+	if !exists || cmd == nil {
+		t.Fatalf("expected command, got exists=%t cmd=%v", exists, cmd)
+	}
+
+	// Age LastSeen past sessionClientStaleAfter while command is still pending
+	staleTime := time.Now().UTC().Add(-sessionClientStaleAfter - 10*time.Second)
+	bridge.mu.Lock()
+	bridge.clients["c-long"].info.LastSeen = staleTime
+	bridge.mu.Unlock()
+
+	// ListClients must NOT evict c-long because it has an in-flight pending command
+	clients := bridge.ListClients()
+	if len(clients) != 1 || clients[0].ClientID != "c-long" {
+		t.Fatalf("expected c-long with in-flight pending command to stay registered, got %+v", clients)
+	}
+
+	// Reply must refresh LastSeen so c-long remains healthy after completing the command
+	if !bridge.Reply(SessionReply{ID: cmd.ID, OK: true}) {
+		t.Fatalf("expected Reply to match pending command %s", cmd.ID)
+	}
+	<-repCh
+
+	bridge.mu.Lock()
+	refreshedLastSeen := bridge.clients["c-long"].info.LastSeen
+	bridge.mu.Unlock()
+	if !refreshedLastSeen.After(staleTime) {
+		t.Fatalf("expected Reply to refresh LastSeen past %v, got %v", staleTime, refreshedLastSeen)
+	}
+
+	// Active long Poll (15s) must exit immediately when Unregister is called
+	pollDone := make(chan bool, 1)
+	go func() {
+		c, ok := bridge.Poll(context.Background(), "c-long", 15*time.Second)
+		pollDone <- (c == nil && !ok)
+	}()
+
+	// Wait briefly so Poll enters its select wait
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	bridge.Unregister("c-long")
+
+	select {
+	case exitedCleanly := <-pollDone:
+		if !exitedCleanly {
+			t.Fatalf("expected Poll to return (nil, false) after Unregister")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("expected Unregister to wake Poll immediately, took %v", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("Poll hung instead of exiting immediately on Unregister")
+	}
+}

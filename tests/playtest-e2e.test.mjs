@@ -364,6 +364,9 @@ test('Playwright E2E: copilot UI parity via real MCP App host, dark mode backdro
 
   try {
     const page = await browser.newPage({ viewport: { width: 460, height: 820 } });
+    // Explicitly emulate OS Light Mode while the Playtest app runs in Dark Mode to
+    // catch any iframe color-scheme mismatch that would paint an opaque white backdrop.
+    await page.emulateMedia({ colorScheme: 'light' });
     await page.goto(`${srv.origin}/test-mcp-host?theme=dark`, { waitUntil: 'domcontentloaded' });
 
     const studioFrame = page.frameLocator('#studio-frame');
@@ -384,7 +387,14 @@ test('Playwright E2E: copilot UI parity via real MCP App host, dark mode backdro
     });
     await studioFrame.locator('#playtest-frame-readout').waitFor({ state: 'visible' });
 
-    // 0. Verify Dark Mode runner iframe declares matching color-scheme and transparent background (no white bars)
+    // 0. Verify Dark Mode runner iframe and parent .wasm-runner-iframe lock to matching
+    // color-scheme: dark with transparent background, and assert actual unpaused pixels
+    // above/below the game canvas are dark (never an opaque white backdrop under OS Light Mode).
+    const iframeColorScheme = await studioFrame
+      .locator('iframe.wasm-runner-iframe')
+      .evaluate((el) => getComputedStyle(el).colorScheme);
+    assert.equal(iframeColorScheme, 'dark', `.wasm-runner-iframe must lock color-scheme to dark, got "${iframeColorScheme}"`);
+
     const runnerStyle = await studioFrame
       .frameLocator('iframe.wasm-runner-iframe')
       .locator('html')
@@ -395,11 +405,51 @@ test('Playwright E2E: copilot UI parity via real MCP App host, dark mode backdro
           backgroundColor: cs.backgroundColor,
         };
       });
-    assert.ok(
-      runnerStyle.colorScheme.includes('dark'),
-      `runner.html must support dark color-scheme, got "${runnerStyle.colorScheme}"`
+    assert.equal(
+      runnerStyle.colorScheme,
+      'dark',
+      `runner.html must lock color-scheme to dark, got "${runnerStyle.colorScheme}"`
     );
     assert.equal(runnerStyle.backgroundColor, 'rgba(0, 0, 0, 0)', 'runner.html root background must be transparent');
+
+    // Unpause briefly so .annotation-stage hides and the live runner iframe is directly visible,
+    // then sample real composited pixels in the letterbox margin above the 16:9 canvas.
+    await srv.dispatch('set_paused', { paused: false });
+    await page.waitForTimeout(100);
+    const liveIframePng = await studioFrame.locator('iframe.wasm-runner-iframe').screenshot();
+    const topMarginPixel = await page.evaluate(async (b64) => {
+      const res = await fetch(`data:image/png;base64,${b64}`);
+      const bmp = await createImageBitmap(await res.blob());
+      const c = document.createElement('canvas');
+      c.width = bmp.width;
+      c.height = bmp.height;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(bmp, 0, 0);
+      const top = ctx.getImageData(Math.floor(bmp.width / 2), 4, 1, 1).data;
+      const bottom = ctx.getImageData(Math.floor(bmp.width / 2), Math.max(0, bmp.height - 5), 1, 1).data;
+      return {
+        top: [top[0], top[1], top[2]],
+        bottom: [bottom[0], bottom[1], bottom[2]],
+      };
+    }, liveIframePng.toString('base64'));
+    assert.ok(
+      topMarginPixel.top[0] < 80 && topMarginPixel.top[1] < 80 && topMarginPixel.top[2] < 80,
+      `Unpaused Dark Mode top iframe letterbox must be dark under OS Light Mode, got RGB(${topMarginPixel.top.join(',')})`
+    );
+    assert.ok(
+      topMarginPixel.bottom[0] < 80 && topMarginPixel.bottom[1] < 80 && topMarginPixel.bottom[2] < 80,
+      `Unpaused Dark Mode bottom iframe letterbox must be dark under OS Light Mode, got RGB(${topMarginPixel.bottom.join(',')})`
+    );
+    await srv.dispatch('set_paused', { paused: true });
+    // Re-launch cleanly at frame 0 so downstream frame assertions start from 0
+    await srv.dispatch('launch_session', {
+      demo: true,
+      runnerUrl: `${srv.origin}/playtest/runner?demo=1&token=${TOKEN}`,
+      initialPaused: true,
+      pacingMode: 'headless',
+      pace: 1,
+    });
+    await studioFrame.locator('#playtest-frame-readout').waitFor({ state: 'visible' });
 
     // 1. Verify dvr_start at frame 0 (simTimeMs === 0) does NOT drop frames & headless fast stepping is unthrottled
     await srv.dispatch('dvr_start');

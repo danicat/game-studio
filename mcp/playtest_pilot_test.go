@@ -28,6 +28,28 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func TestSanitizeCaptureFilename(t *testing.T) {
+	cases := []struct {
+		raw      string
+		fallback string
+		ext      string
+		want     string
+	}{
+		{"Shot.PNG", "playtest_frame.png", ".png", "Shot.png"},
+		{"my.clip.MP4", "playtest_dvr.mp4", ".mp4", "my_clip.mp4"},
+		{"frame", "playtest_frame.png", ".png", "frame.png"},
+		{"  weird name!.Png ", "playtest_frame.png", ".png", "weird_name.png"},
+		{"...", "playtest_frame.png", ".png", "playtest_frame.png"},
+		{"", "playtest_frame.png", ".png", "playtest_frame.png"},
+	}
+	for _, tc := range cases {
+		got := sanitizeCaptureFilename(tc.raw, tc.fallback, tc.ext)
+		if got != tc.want {
+			t.Errorf("sanitizeCaptureFilename(%q, %q, %q) = %q, want %q", tc.raw, tc.fallback, tc.ext, got, tc.want)
+		}
+	}
+}
+
 func TestBuildCaptureToolContentT0332(t *testing.T) {
 	// Local FilePath present -> emit ONLY File: <path>, no Resource: and no ResourceLink
 	local := buildCaptureToolContent("Captured frame.", &playtest.SaveCaptureOutput{

@@ -1427,6 +1427,7 @@ body {
   height: 100%;
   border: none;
   display: block;
+  color-scheme: dark;
   background-color: transparent;
 }
 

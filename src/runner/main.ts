@@ -1159,7 +1159,14 @@ function bootRunner(): void {
 
   const virtualGamepad = createVirtualGamepadState();
   const mouseState = { x: 0, y: 0, buttons: 0 };
+  const MAX_INPUT_TIMELINE = 10_000;
   let inputTimeline: TimelineEntry[] = [];
+  function pushInputTimeline(entry: TimelineEntry): void {
+    inputTimeline.push(entry);
+    if (inputTimeline.length > MAX_INPUT_TIMELINE) {
+      inputTimeline.splice(0, inputTimeline.length - MAX_INPUT_TIMELINE);
+    }
+  }
   const snapshotStore = new SnapshotStore();
   const frameHistory = new FrameHistoryBuffer(600);
 
@@ -1305,7 +1312,7 @@ function bootRunner(): void {
   function dispatchInputAction(action: PlaytestInputAction, recordToTimeline = true): void {
     if (!action || typeof action !== 'object') return;
     if (recordToTimeline) {
-      inputTimeline.push({
+      pushInputTimeline({
         frameIndex: simFrameIndex,
         action: JSON.parse(JSON.stringify(action)) as PlaytestInputAction,
       });
@@ -1809,7 +1816,10 @@ function bootRunner(): void {
       window.__PLAYTEST_LOAD_STATE__(JSON.parse(JSON.stringify(snap.stateData)));
       simFrameIndex = snap.summary.frameIndex;
       simTimeMs = snap.summary.simTimeMs;
-      inputTimeline = JSON.parse(JSON.stringify(snap.inputHistory)) as TimelineEntry[];
+      inputTimeline =
+        snap.inputHistory.length > 0
+          ? (JSON.parse(JSON.stringify(snap.inputHistory)) as TimelineEntry[])
+          : [];
       frameHistory.truncateAfter(simFrameIndex);
       restoreActiveInputsState(snap.activeInputs);
       if (typeof window.__PLAYTEST_RENDER_FRAME__ === 'function') {
@@ -1895,7 +1905,7 @@ function bootRunner(): void {
         if (!window.__PLAYTEST_PAUSED__ && control) {
           heldKeys.add(control);
           if (!isDispatchingSyntheticInput && !tornDown) {
-            inputTimeline.push({
+            pushInputTimeline({
               frameIndex: simFrameIndex,
               action: {
                 kind: 'key',
@@ -1935,7 +1945,7 @@ function bootRunner(): void {
       const control = e.code || e.key;
       heldKeys.delete(control);
       if (!isDispatchingSyntheticInput && !tornDown && !window.__PLAYTEST_PAUSED__ && control) {
-        inputTimeline.push({
+        pushInputTimeline({
           frameIndex: simFrameIndex,
           action: {
             kind: 'key',
@@ -1958,7 +1968,7 @@ function bootRunner(): void {
       mouseState.x = x;
       mouseState.y = y;
       mouseState.buttons |= mouseButtonBitmask(e.button);
-      inputTimeline.push({
+      pushInputTimeline({
         frameIndex: simFrameIndex,
         action: { kind: 'mouse', action: 'down', x, y, button: e.button },
       });
@@ -1975,7 +1985,7 @@ function bootRunner(): void {
       mouseState.x = x;
       mouseState.y = y;
       mouseState.buttons &= ~mouseButtonBitmask(e.button);
-      inputTimeline.push({
+      pushInputTimeline({
         frameIndex: simFrameIndex,
         action: { kind: 'mouse', action: 'up', x, y, button: e.button },
       });
@@ -1995,7 +2005,7 @@ function bootRunner(): void {
         lastHumanMouseMoveFrame = simFrameIndex;
         lastHumanMouseX = x;
         lastHumanMouseY = y;
-        inputTimeline.push({
+        pushInputTimeline({
           frameIndex: simFrameIndex,
           action: { kind: 'mouse', action: 'move', x, y },
         });
@@ -2236,7 +2246,7 @@ function bootRunner(): void {
                   thumbnailDataUrl: captureCanvasDataUrl(240),
                   stateData,
                   hasStateHook,
-                  inputHistory: inputTimeline,
+                  inputHistory: hasStateHook ? [] : inputTimeline,
                   activeInputs: getActiveInputsSnapshot(),
                 });
                 const summary = includeThumbnails

@@ -203,7 +203,10 @@ func (b *SessionBridge) Unregister(clientID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	delete(b.clients, clientID)
+	if slot, ok := b.clients[clientID]; ok {
+		delete(b.clients, clientID)
+		close(slot.notifyCh)
+	}
 	for cmdID, p := range b.pending {
 		if p.clientID != clientID {
 			continue
@@ -225,8 +228,18 @@ func (b *SessionBridge) ListClients() []SessionClientInfo {
 	var out []SessionClientInfo
 	for id, slot := range b.clients {
 		if slot.info.LastSeen.Before(cutoff) {
-			delete(b.clients, id)
-			continue
+			hasPending := false
+			for _, p := range b.pending {
+				if p.clientID == id {
+					hasPending = true
+					break
+				}
+			}
+			if !hasPending {
+				delete(b.clients, id)
+				close(slot.notifyCh)
+				continue
+			}
 		}
 		out = append(out, slot.info)
 	}
@@ -366,6 +379,9 @@ func (b *SessionBridge) Reply(reply SessionReply) bool {
 	p, ok := b.pending[reply.ID]
 	if ok {
 		delete(b.pending, reply.ID)
+		if slot, exists := b.clients[p.clientID]; exists {
+			slot.info.LastSeen = time.Now().UTC()
+		}
 	}
 	b.mu.Unlock()
 	if !ok {

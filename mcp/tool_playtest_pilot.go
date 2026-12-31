@@ -228,6 +228,7 @@ func stripSnapshotThumbnails(tel *PlaytestTelemetryPayload) {
 }
 
 func sanitizeCaptureFilename(raw, fallback, ext string) string {
+	lowerExt := strings.ToLower(ext)
 	name := strings.TrimSpace(raw)
 	if name == "" {
 		name = fallback
@@ -242,18 +243,21 @@ func sanitizeCaptureFilename(raw, fallback, ext string) string {
 	}
 	clean := strings.Trim(b.String(), "._-")
 	if clean == "" {
-		clean = strings.TrimSuffix(fallback, ext)
+		clean = fallback
 	}
-	if !strings.HasSuffix(strings.ToLower(clean), ext) {
-		clean += ext
+	var stem string
+	if strings.HasSuffix(strings.ToLower(clean), lowerExt) {
+		stem = clean[:len(clean)-len(lowerExt)]
+	} else {
+		stem = clean
 	}
 	// Ensure no extra dots before extension so it matches captureFilenameRegex
-	stem := strings.TrimSuffix(clean, ext)
 	stem = strings.ReplaceAll(stem, ".", "_")
+	stem = strings.Trim(stem, "_-")
 	if stem == "" {
 		stem = "capture"
 	}
-	return stem + ext
+	return stem + lowerExt
 }
 
 type bridgeTelemetryEnvelope struct {
