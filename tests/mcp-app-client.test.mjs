@@ -344,7 +344,7 @@ test('uploadCaptureToUrl streams binary MP4 and base64 PNG with X-Playtest-Token
         },
         'wrong-tok'
       ),
-      /Capture upload failed:.*HTTP 403.*Verify the active workspace binding and session token/
+      /Capture upload failed:.*HTTP 403.*Verify the active folder and session token/
     );
   } finally {
     clearCaptureUploadConfig();
@@ -415,9 +415,7 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
     formatCaptureMessage,
     formatBuildErrorMessage,
     formatStudioErrorMessage,
-    formatConnectWorkspaceMessage,
   } = await import('../src/utils/api.ts');
-  const { generateBindToken, isValidBindToken } = await import('@danicat/mcp-app-kit-ui/bind');
   const mp4Msg = formatCaptureMessage(
     {
       captureId: '0123456789abcdef0123456789abcdef',
@@ -518,19 +516,6 @@ test('formatCaptureMessage, formatBuildErrorMessage, and formatStudioErrorMessag
   assert.ok(studioMsg.startsWith('[Game Studio · Studio Error]\nAudio Error\n\nWorkspace: /tmp/mygame'));
   assert.ok(studioMsg.includes('Context:\nAudioContext failed to resume'));
   assert.doesNotMatch(studioMsg, /^###|\*\*|```|`/m, 'Plain-text studio error must not contain raw Markdown syntax');
-
-  const tok = generateBindToken();
-  assert.match(tok, /^[A-Za-z0-9_-]{24,64}$/, 'generateBindToken must emit a 24..64 char URL-safe bind token');
-  assert.equal(isValidBindToken(tok), true, 'isValidBindToken must accept generated tokens');
-  const connectMsg = formatConnectWorkspaceMessage(tok);
-  assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
-  assert.ok(connectMsg.includes(`bind_token "${tok}"`));
-  assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m, 'Connect Workspace message must not contain raw Markdown syntax');
-  assert.throws(
-    () => formatConnectWorkspaceMessage(''),
-    /token must be 24 to 64/,
-    'formatConnectWorkspaceMessage must fail fast without a valid bind token'
-  );
 });
 
 test('Studio theme preference decoupling maps host vs user theme overrides accurately', async () => {
@@ -656,11 +641,6 @@ test('Sprite Studio playback sequence and context envelope', async () => {
   });
   assert.ok(wtSpriteMsg.includes('Worktree: feat-pixel-art (linked)'));
   assert.ok(!spriteMsg.includes('Worktree:'), 'Primary checkout envelope must omit Worktree line');
-
-  const { generateBindToken } = await import('@danicat/mcp-app-kit-ui/bind');
-  const connectMsg = formatConnectWorkspaceMessage(generateBindToken());
-  assert.ok(connectMsg.startsWith('[Game Studio · Connect Workspace]\n'));
-  assert.doesNotMatch(connectMsg, /^###|\*\*|```|`/m);
 });
 
 test('Playtest handoffs omit misleading unbound-project warning in unbound mode and in bundled app.html', async () => {
@@ -853,9 +833,9 @@ test('fetchSpriteImageBlobUrl rebases stale loopback origins and retries once on
 });
 
 test('v0.3.0 scratch-path guard blocks ephemeral scratch directories and sanitizes two-tier settings', async () => {
-  const { isScratchWorkspacePath } = await import('@danicat/mcp-app-kit-ui/bind');
   const {
     getWorkspacePath,
+    isScratchWorkspacePath,
     isWorkspaceBound,
     normalizeTwoTierSettingsResponse,
     setWorkspaceBound,
@@ -966,6 +946,9 @@ test('Playtest UX copy, Dark Mode tokens, dead shell removal, and plain-English 
 
   const playtestUi = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
   assert.doesNotMatch(playtestUi, /Read-Only Preview/, 'Playtest UI must not display "Read-Only Preview" meta-commentary');
+  assert.doesNotMatch(playtestUi, /Bind to Workspace/, 'Playtest UI must not display retired "Bind to Workspace" chrome');
+  assert.doesNotMatch(playtestUi, /ready-preview-badge/, 'Playtest UI must not display retired "Preview" badge');
+  assert.match(playtestUi, /createFolderSwitcher/, 'Playtest UI must wire shared Folder Switcher');
   assert.doesNotMatch(playtestUi, /downloadCaptureFile/, 'Playtest capture Save must use $HOME MCP save instead of host ui/download-file');
   assert.match(playtestUi, /saveLooseAsset/, 'Playtest capture Save must call saveLooseAsset for $HOME writes');
 
@@ -1284,4 +1267,167 @@ test('Canonical file pointer standard: user-owned files, plugin-owned scratch li
     setWorkspacePath('');
     setWorkspaceBound(false);
   }
+});
+
+test('installReadOnlyWasmFS bridges stat, readdir, open, read, pread, sibling ../ inside workspace, and rejects escapes/writes', async () => {
+  const { installReadOnlyWasmFS, resolveVirtualPosixPath, resolveVirtualPosixPathInCwd } = await import(
+    '../src/runner/wasmFs.ts'
+  );
+  const { formatRunnerBootTimeoutMessage } = await import('../src/engine/WasmRunner.ts');
+
+  assert.equal(resolveVirtualPosixPath('data', 'HERO.CPK'), '/data/HERO.CPK');
+  assert.equal(resolveVirtualPosixPath('/data/./sub/../HERO.CPK'), '/data/HERO.CPK');
+  assert.equal(resolveVirtualPosixPathInCwd('/game', 'data/HERO.CPK'), '/game/data/HERO.CPK');
+  assert.equal(resolveVirtualPosixPathInCwd('/game', '../extracted/cdda/t38.wav'), '/extracted/cdda/t38.wav');
+  assert.throws(
+    () => resolveVirtualPosixPathInCwd('/game', '../../outside.txt'),
+    (err) => err && err.code === 'EACCES' && /escapes workspace root/i.test(err.message)
+  );
+
+  assert.match(
+    formatRunnerBootTimeoutMessage({
+      timeoutMs: 30_000,
+      origin: 'http://127.0.0.1:41234',
+      buildId: 'b1',
+      iframeLoaded: false,
+      lastStage: null,
+    }),
+    /did not finish loading/i
+  );
+  assert.match(
+    formatRunnerBootTimeoutMessage({
+      timeoutMs: 30_000,
+      origin: 'http://127.0.0.1:41234',
+      buildId: 'b1',
+      iframeLoaded: true,
+      lastStage: null,
+    }),
+    /no startup handshake/i
+  );
+  assert.match(
+    formatRunnerBootTimeoutMessage({
+      timeoutMs: 30_000,
+      origin: 'http://127.0.0.1:41234',
+      buildId: 'b1',
+      iframeLoaded: true,
+      lastStage: 'instantiating_wasm',
+      lastLog: '[LOG] loading...',
+    }),
+    /instantiating the compiled WASM module.*loading\.\.\./i
+  );
+
+  const payload = new TextEncoder().encode('HELLO-VALIS-3');
+  const wavPayload = new TextEncoder().encode('RIFF-TRACK-38');
+  const seenHeaders = [];
+  const fakeFetch = async (url, init) => {
+    seenHeaders.push(init?.headers);
+    const u = new URL(url, 'http://127.0.0.1:9999');
+    const op = u.searchParams.get('op');
+    const p = u.searchParams.get('path');
+    if (op === 'stat' && p === '/game/data/HERO.CPK') {
+      return new Response(
+        JSON.stringify({ isDir: false, size: payload.length, mode: 0o100444, mtimeMs: 1700000000000 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (op === 'stat' && p === '/extracted/cdda/t38.wav') {
+      return new Response(
+        JSON.stringify({ isDir: false, size: wavPayload.length, mode: 0o100444, mtimeMs: 1700000000000 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (op === 'stat' && p === '/game/data') {
+      return new Response(
+        JSON.stringify({ isDir: true, size: 0, mode: 0o040555, mtimeMs: 1700000000000 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (op === 'readdir' && p === '/game/data') {
+      return new Response(JSON.stringify({ entries: ['HERO.CPK', 'SFX.PCM'] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (op === 'read' && p === '/game/data/HERO.CPK') {
+      return new Response(payload, { status: 200 });
+    }
+    if (op === 'read' && p === '/extracted/cdda/t38.wav') {
+      return new Response(wavPayload, { status: 200 });
+    }
+    return new Response(JSON.stringify({ code: 'ENOENT', error: 'not found' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const stdoutChunks = [];
+  const fakeGlobal = {
+    fs: {
+      writeSync(_fd, buf) {
+        stdoutChunks.push(new TextDecoder().decode(buf));
+        return buf.length;
+      },
+    },
+  };
+
+  installReadOnlyWasmFS({
+    fsBaseUrl: '/playtest/fs?buildId=abc',
+    fsCwd: '/game',
+    wasmToken: 'tok-xyz',
+    fetchImpl: fakeFetch,
+    targetGlobal: fakeGlobal,
+  });
+
+  const fsShim = fakeGlobal.fs;
+  assert.equal(fakeGlobal.process.cwd(), '/game');
+  assert.equal(fakeGlobal.path.resolve('data', 'HERO.CPK'), '/game/data/HERO.CPK');
+  assert.equal(fakeGlobal.path.resolve('../extracted/cdda/t38.wav'), '/extracted/cdda/t38.wav');
+
+  fsShim.writeSync(1, new TextEncoder().encode('boot ok\n'));
+  assert.deepEqual(stdoutChunks, ['boot ok\n']);
+
+  const callCb = (fn, ...args) =>
+    new Promise((resolve, reject) => {
+      fn(...args, (err, val) => (err ? reject(err) : resolve(val)));
+    });
+
+  await assert.rejects(
+    callCb(fsShim.open, 'data/HERO.CPK', fsShim.constants.O_WRONLY, 0),
+    (err) => err && err.code === 'EROFS'
+  );
+  await assert.rejects(
+    callCb(fsShim.stat, '../../outside.txt'),
+    (err) => err && err.code === 'EACCES'
+  );
+
+  const fd = await callCb(fsShim.open, 'data/HERO.CPK', 0, 0);
+  const st = await callCb(fsShim.fstat, fd);
+  assert.equal(st.isDirectory(), false);
+  assert.equal(st.size, payload.length);
+
+  const buf1 = new Uint8Array(5);
+  const n1 = await callCb(fsShim.read, fd, buf1, 0, 5, null);
+  assert.equal(n1, 5);
+  assert.equal(new TextDecoder().decode(buf1), 'HELLO');
+
+  const buf2 = new Uint8Array(7);
+  const n2 = await callCb(fsShim.read, fd, buf2, 0, 7, 6);
+  assert.equal(n2, 7);
+  assert.equal(new TextDecoder().decode(buf2), 'VALIS-3');
+  await callCb(fsShim.close, fd);
+
+  const wavFd = await callCb(fsShim.open, '../extracted/cdda/t38.wav', 0, 0);
+  const wavBuf = new Uint8Array(wavPayload.length);
+  const wn = await callCb(fsShim.read, wavFd, wavBuf, 0, wavPayload.length, null);
+  assert.equal(wn, wavPayload.length);
+  assert.equal(new TextDecoder().decode(wavBuf), 'RIFF-TRACK-38');
+  await callCb(fsShim.close, wavFd);
+
+  const entries = await callCb(fsShim.readdir, 'data');
+  assert.deepEqual(entries, ['HERO.CPK', 'SFX.PCM']);
+  await assert.rejects(
+    callCb(fsShim.stat, 'data/NOPE.CPK'),
+    (err) => err && err.code === 'ENOENT'
+  );
+  assert.ok(seenHeaders.every((h) => h && h['X-Playtest-Token'] === 'tok-xyz'));
 });

@@ -32,7 +32,7 @@ import (
 
 	"github.com/danicat/mcp-app-kit/auth"
 	"github.com/danicat/mcp-app-kit/auth/gemini"
-	"github.com/danicat/mcp-app-kit/bind"
+	"github.com/danicat/mcp-app-kit/scratch"
 	"github.com/danicat/mcp-app-kit/settings"
 	"google.golang.org/genai"
 )
@@ -62,6 +62,9 @@ func isolatePlaytestTestEnv(t *testing.T) string {
 	t.Setenv("HOME", cleanHome)
 	t.Setenv("USERPROFILE", cleanHome)
 	t.Setenv("GOTELEMETRY", "off")
+	telemetryDir := filepath.Join(cleanHome, "Library", "Application Support", "go", "telemetry")
+	_ = os.MkdirAll(telemetryDir, 0o755)
+	_ = os.WriteFile(filepath.Join(telemetryDir, "mode"), []byte("off\n"), 0o644)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(cleanHome, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(cleanHome, ".cache"))
 	t.Setenv("APPDATA", filepath.Join(cleanHome, "AppData", "Roaming"))
@@ -101,8 +104,12 @@ func TestWorkspaceAndPackageDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverMainPackage failed: %v", err)
 	}
-	if pkg != "./cmd/game" {
-		t.Fatalf("expected ./cmd/game, got %q", pkg)
+	if pkg != "." {
+		t.Fatalf("expected root '.', got %q", pkg)
+	}
+	explicitPkg, err := DiscoverMainPackage(ws, "cmd/game")
+	if err != nil || explicitPkg != "./cmd/game" {
+		t.Fatalf("expected explicit ./cmd/game, got (%q, %v)", explicitPkg, err)
 	}
 
 	// Traversal & absolute package rejection
@@ -937,7 +944,7 @@ func TestLoopbackBearerAuthPNACORSAndScratchIsolation(t *testing.T) {
 	}
 }
 
-func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
+func TestTwoTierSettingsServiceMethods(t *testing.T) {
 	isolatePlaytestTestEnv(t)
 	dataDir := filepath.Join(t.TempDir(), "settings-data")
 	wsDir := filepath.Join(t.TempDir(), "bound-game")
@@ -949,20 +956,6 @@ func TestTwoTierSettingsAndFailBindServiceMethods(t *testing.T) {
 		t.Fatalf("NewService failed: %v", err)
 	}
 	defer func() { _ = svc.Close() }()
-
-	// FailBind wakes waiter with *bind.RejectedError wrapping bind.ErrRejected.
-	const tok = "reject-token-service-1234567890"
-	if err := svc.FailBind(tok, "No folder open."); err != nil {
-		t.Fatalf("FailBind failed: %v", err)
-	}
-	_, bound, err := svc.AwaitBind(context.Background(), tok, 200*time.Millisecond)
-	if bound || !errors.Is(err, bind.ErrRejected) {
-		t.Fatalf("expected bind.ErrRejected from AwaitBind after FailBind, got bound=%v err=%v", bound, err)
-	}
-	var rej *bind.RejectedError
-	if !errors.As(err, &rej) || rej.Reason != "No folder open." {
-		t.Fatalf("expected RejectedError reason %q, got %v", "No folder open.", err)
-	}
 
 	// Two-tier settings: global save writes settings.json (no preferences.json); workspace overrides overlay cleanly; reset restores global.
 	snap, err := svc.SaveTwoTierSettings(settings.ScopeGlobal, "", map[string]any{
@@ -1038,31 +1031,18 @@ func TestScratchPathMechanicalGuard(t *testing.T) {
 
 	// 1. ValidateWorkspacePath and ResolveWorkspace must reject both scratch root and session subdir.
 	for _, forbidden := range []string{svc.ScratchBaseDir(), scratchSessionDir} {
-		if _, err := svc.ValidateWorkspacePath(forbidden); !errors.Is(err, bind.ErrScratchWorkspace) {
-			t.Fatalf("ValidateWorkspacePath(%q) = %v, want errors.Is(_, bind.ErrScratchWorkspace)", forbidden, err)
+		if _, err := svc.ValidateWorkspacePath(forbidden); !errors.Is(err, scratch.ErrScratchPath) {
+			t.Fatalf("ValidateWorkspacePath(%q) = %v, want errors.Is(_, scratch.ErrScratchPath)", forbidden, err)
 		}
-		if _, err := svc.ResolveWorkspace(forbidden, ""); !errors.Is(err, bind.ErrScratchWorkspace) {
-			t.Fatalf("ResolveWorkspace(%q) = %v, want errors.Is(_, bind.ErrScratchWorkspace)", forbidden, err)
+		if _, err := svc.ResolveWorkspace(forbidden, ""); !errors.Is(err, scratch.ErrScratchPath) {
+			t.Fatalf("ResolveWorkspace(%q) = %v, want errors.Is(_, scratch.ErrScratchPath)", forbidden, err)
 		}
 	}
 
-	// 2. bind.Store validator mechanically refuses Fulfill with any scratch workspace path.
-	const tokScratch = "scratch-guard-token-1111111111"
-	if err := svc.binds.Fulfill(tokScratch, BindResult{Workspace: scratchSessionDir}); !errors.Is(err, bind.ErrScratchWorkspace) {
-		t.Fatalf("binds.Fulfill(scratch) = %v, want bind.ErrScratchWorkspace", err)
-	}
-	if ok := svc.FulfillBind(tokScratch, BindResult{Workspace: scratchSessionDir}); ok {
-		t.Fatalf("FulfillBind(scratch) returned true, want false")
-	}
-
-	// 3. Valid workspace still fulfills cleanly.
-	const tokValid = "scratch-guard-token-2222222222"
-	if ok := svc.FulfillBind(tokValid, BindResult{Workspace: validWS, Pkg: "."}); !ok {
-		t.Fatalf("FulfillBind(validWS) returned false, want true")
-	}
-	res, bound, err := svc.AwaitBind(context.Background(), tokValid, 200*time.Millisecond)
-	if err != nil || !bound || res.Workspace != validWS {
-		t.Fatalf("AwaitBind(validWS) = (%+v, %v, %v), want bound=%v", res, bound, err, true)
+	// 2. Valid workspace still resolves cleanly.
+	info, err := svc.ResolveWorkspace(validWS, "")
+	if err != nil || info.Workspace != validWS {
+		t.Fatalf("ResolveWorkspace(validWS) = (%+v, %v), want %q", info, err, validWS)
 	}
 }
 
@@ -1228,5 +1208,175 @@ func TestListCapturesNewestFirstAndSkipsInvalidEntries(t *testing.T) {
 	limited, err := svc.ListCaptures(1)
 	if err != nil || len(limited) != 1 || limited[0].ResourceURI != second.ResourceURI {
 		t.Fatalf("expected limit=1 to return newest capture only, got %+v err=%v", limited, err)
+	}
+}
+
+func TestNestedGameModuleDiscoveryAndPlaytestFSBridge(t *testing.T) {
+	home := isolatePlaytestTestEnv(t)
+	repoRoot := filepath.Join(home, "projects", "valis-port")
+	gameDir := filepath.Join(repoRoot, "game")
+	dataDir := filepath.Join(gameDir, "data")
+	audioDir := filepath.Join(repoRoot, "extracted", "cdda")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(audioDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoRoot, "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gameDir, "go.mod"), []byte("module example.com/valis\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gameDir, "chibiten.toml"), []byte("title = \"VALIS III\"\ntarget = \"segacd\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gameDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "HERO.CPK"), []byte("CPK-DATA-1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(audioDir, "t38.wav"), []byte("RIFF-WAV-DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gameDir, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, ".env"), []byte("ROOT_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero magic discovery: opening the parent repo root defaults strictly to ".",
+	// while explicit pkg="./game" validates cleanly inside the workspace.
+	pkgs := DiscoverRunnableGoPackages(repoRoot)
+	if len(pkgs) != 1 || pkgs[0] != "." {
+		t.Fatalf("expected [\".\"] with zero magic discovery, got %v", pkgs)
+	}
+	pkg, err := DiscoverMainPackage(repoRoot, "")
+	if err != nil || pkg != "." {
+		t.Fatalf("DiscoverMainPackage(repoRoot, \"\") = (%q, %v), want (\".\", nil)", pkg, err)
+	}
+	explicitGamePkg, err := DiscoverMainPackage(repoRoot, "./game")
+	if err != nil || explicitGamePkg != "./game" {
+		t.Fatalf("DiscoverMainPackage(repoRoot, \"./game\") = (%q, %v), want (\"./game\", nil)", explicitGamePkg, err)
+	}
+
+	svc, err := NewService(Config{DataDir: filepath.Join(t.TempDir(), "fs-data")})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// Register a synthetic build record whose workspace is repoRoot and buildCwd is gameDir.
+	buildID := "11111111-2222-4333-8444-555555555555"
+	wasmStub := filepath.Join(svc.DataDir(), "wasm-cache", buildID+".wasm")
+	if err := os.MkdirAll(filepath.Dir(wasmStub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wasmStub, []byte{0x00, 0x61, 0x73, 0x6d}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc.buildsMu.Lock()
+	svc.builds[buildID] = wasmBuildRecord{
+		buildID:   buildID,
+		workspace: repoRoot,
+		buildCwd:  gameDir,
+		pkg:       "./game",
+		wasmPath:  wasmStub,
+		wasmBytes: 4,
+		createdAt: time.Now(),
+	}
+	svc.buildsMu.Unlock()
+
+	handler := svc.httpHandler()
+	doFS := func(query string, withToken bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/fs?"+query, nil)
+		if withToken {
+			req.Header.Set("X-Playtest-Token", svc.Token())
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Runner HTML must embed fsCwd="/game" for nested ./game builds.
+	runnerReq := httptest.NewRequest(http.MethodGet, svc.Origin()+"/playtest/runner?buildId="+buildID+"&token="+svc.Token(), nil)
+	runnerRec := httptest.NewRecorder()
+	handler.ServeHTTP(runnerRec, runnerReq)
+	if runnerRec.Code != http.StatusOK || !strings.Contains(runnerRec.Body.String(), `"fsCwd":"/game"`) {
+		t.Fatalf("expected 200 runner HTML with fsCwd \"/game\", got %d", runnerRec.Code)
+	}
+
+	// Missing token -> 403
+	if rec := doFS("buildId="+buildID+"&op=stat&path=data/HERO.CPK", false); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without token, got %d", rec.Code)
+	}
+
+	// Stat existing file relative to package cwd -> 200
+	recStat := doFS("buildId="+buildID+"&op=stat&path=data/HERO.CPK", true)
+	if recStat.Code != http.StatusOK {
+		t.Fatalf("expected 200 on stat, got %d: %s", recStat.Code, recStat.Body.String())
+	}
+	var st struct {
+		IsDir bool  `json:"isDir"`
+		Size  int64 `json:"size"`
+	}
+	if err := json.Unmarshal(recStat.Body.Bytes(), &st); err != nil || st.IsDir || st.Size != 13 {
+		t.Fatalf("unexpected stat payload: %+v err=%v", st, err)
+	}
+
+	// Read sibling asset inside bound workspace via ../ from ./game -> 200
+	recSibling := doFS("buildId="+buildID+"&op=read&path=../extracted/cdda/t38.wav", true)
+	if recSibling.Code != http.StatusOK || recSibling.Body.String() != "RIFF-WAV-DATA" {
+		t.Fatalf("expected 200 on sibling workspace asset, got %d: %s", recSibling.Code, recSibling.Body.String())
+	}
+
+	// Virtual workspace-absolute path also works -> 200
+	recAbsSibling := doFS("buildId="+buildID+"&op=read&path=/extracted/cdda/t38.wav", true)
+	if recAbsSibling.Code != http.StatusOK || recAbsSibling.Body.String() != "RIFF-WAV-DATA" {
+		t.Fatalf("expected 200 on workspace-absolute sibling path, got %d: %s", recAbsSibling.Code, recAbsSibling.Body.String())
+	}
+
+	// Stat missing file -> 404 with ENOENT
+	recMissing := doFS("buildId="+buildID+"&op=stat&path=data/MISSING.CPK", true)
+	if recMissing.Code != http.StatusNotFound || !strings.Contains(recMissing.Body.String(), `"ENOENT"`) {
+		t.Fatalf("expected 404 ENOENT for missing file, got %d: %s", recMissing.Code, recMissing.Body.String())
+	}
+
+	// Readdir package cwd hides dotfiles (.env) and lists data/
+	recDir := doFS("buildId="+buildID+"&op=readdir&path=.", true)
+	if recDir.Code != http.StatusOK {
+		t.Fatalf("expected 200 on readdir, got %d: %s", recDir.Code, recDir.Body.String())
+	}
+	var dirOut struct {
+		Entries []string `json:"entries"`
+	}
+	if err := json.Unmarshal(recDir.Body.Bytes(), &dirOut); err != nil {
+		t.Fatalf("unmarshal readdir: %v", err)
+	}
+	for _, name := range dirOut.Entries {
+		if name == ".env" {
+			t.Fatalf("readdir must not expose hidden .env file: %v", dirOut.Entries)
+		}
+	}
+
+	// Read existing data file -> 200 exact bytes
+	recRead := doFS("buildId="+buildID+"&op=read&path=data/HERO.CPK", true)
+	if recRead.Code != http.StatusOK || recRead.Body.String() != "CPK-DATA-1234" {
+		t.Fatalf("expected exact file bytes, got %d %q", recRead.Code, recRead.Body.String())
+	}
+
+	// Escape above bound workspace root -> 403 with actionable message
+	recEscape := doFS("buildId="+buildID+"&op=read&path=../../outside.txt", true)
+	if recEscape.Code != http.StatusForbidden || !strings.Contains(recEscape.Body.String(), "escapes workspace root") {
+		t.Fatalf("expected 403 workspace escape error, got %d: %s", recEscape.Code, recEscape.Body.String())
+	}
+	if rec := doFS("buildId="+buildID+"&op=read&path=.env", true); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on .env read, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doFS("buildId="+buildID+"&op=read&path=../.env", true); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on ../.env read, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

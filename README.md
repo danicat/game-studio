@@ -32,10 +32,10 @@ When `bin/game-studio-mcp` is built locally inside the plugin folder, `bin/launc
 
 ### AI sprite and art setup
 
-Pixel extraction, sprite normalization, and WASM playtest run offline. To use `image_generate` (Nano Banana 3) and `sprite_animate` (Gemini Omni 1.2 Flash), Game Studio shows a centered 2-tab **Configure AI support** screen on first launch (and anytime under **Settings (`⌘,`) -> AI -> Configure AI support**):
+Pixel extraction, sprite normalization, and WASM playtest run offline. To use `image_generate` (Nano Banana 3) and `sprite_animate` (Gemini Omni 1.2 Flash), Game Studio opens a 2-tab **Configure App AI** screen lazily when you trigger an App AI feature (and anytime under **Settings (`⌘,`) -> App AI Authentication -> Configure App AI**):
 
 - **Enterprise / ADC**: Run `gcloud auth application-default login`, enter your Google Cloud Project ID and Location (`global`), click **Save**, click **Test**, and click **Continue**.
-- **API Key**: Open Tab 2 of **Configure AI support** (or print the `.env` path with `node bin/launch.mjs setup auth --path`), add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY="your-api-key"` to that `.env` file, click **Refresh**, and click **Continue**.
+- **API Key**: Open Tab 2 of **Configure App AI** (or print the `.env` path with `node bin/launch.mjs setup auth --path`), add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY="your-api-key"` to that `.env` file, click **Refresh**, and click **Continue**.
 
 For terminal setup on macOS, Linux, or Windows:
 
@@ -54,11 +54,11 @@ Run `./scripts/check_env.sh` to verify Go, `wasm_exec.js`, and optional tools.
 
 The side pane compiles your Go game to WebAssembly and runs it live inside four compact zones:
 
-- **Header (Zone 1)**: App home, bound checkout pill (with monochrome branch icon on linked Git worktrees), **Playtest** and **Sprites** mode switch, and Settings (`⌘,`).
+- **Header (Zone 1)**: App home, **Folder Switcher** (`Browse…` + Recent projects under `$HOME`, with a monochrome branch icon on linked Git worktrees), **Playtest** and **Sprites** mode switch, and Settings (`⌘,`).
 - **Contextual strip (Zone 2)**: Build and run, pause (`F8` or `` ` ``), mute audio, toggle console logs, show the on-screen gamepad, and while paused scrub frame by frame through a rolling 2-minute replay buffer and mark up frames with boxes (`B`), arrows (`A`), freehand strokes (`P`), or text callouts (`T`).
 - **Sprite Studio (`Sprites` tab)**: Build Character References, generate motion videos with Gemini Omni 1.2 Flash, extract frames with native-pitch Pixel Process (optional Mega Drive RGB333 snap and Bayer dithering), inspect Gait QC status pills, paint binary mask fixes on chroma sheets, pack Master Sheets, and export `.aseprite`, PNG + JSON, or GIF files.
 - **Bottom Agent Dock (Zone 4)**: Choose **Frame** (PNG screenshot) or **Clip** (`10s`, `30s`, `60s`, or `120s` H.264 MP4 with audio), toggle **Logs**, or send build error logs. Click **Attach** (`⇧⌘↵`) to queue items for your next message, or **Send** (`⌘↵`) to post a plain-text report right away.
-- **Settings (`⌘,`)**: Three tabs: **General** (active Go package, replay clip length, start muted, and theme), **AI** (active backend status and **Configure AI support**), and **Compiler** (Go WebAssembly toolchain status).
+- **Settings (`⌘,`)**: Two-tier **General** and **This Workspace** scopes for active Go package, toolbar layout, App AI image model, start muted, and **System | Light | Dark** theme, plus **App AI Authentication** (**Configure App AI**).
 
 ## Bundled skills
 

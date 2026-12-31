@@ -21,6 +21,7 @@ import type {
   PlaytestRunnerAction,
   PlaytestSnapshotSummary,
   PlaytestTelemetry,
+  RunnerBootStage,
   RunnerChildMessage,
   RunnerParentMessage,
   RunnerReloadReplayPlan,
@@ -56,9 +57,33 @@ export interface WasmRunnerLaunchOptions {
 type ChildMessage = RunnerChildMessage;
 
 const MAX_LOG_LINES = 200;
-const BOOT_TIMEOUT_MS = 15_000;
+const BOOT_TIMEOUT_MS = 30_000;
 const DVR_SYNC_TIMEOUT_MS = 5_000;
 const COMMAND_TIMEOUT_MS = 60_000;
+
+export function formatRunnerBootTimeoutMessage(params: {
+  timeoutMs: number;
+  origin: string;
+  buildId: string;
+  iframeLoaded: boolean;
+  lastStage: RunnerBootStage | null;
+  lastLog?: string;
+}): string {
+  const sec = Math.round(params.timeoutMs / 1000);
+  const logSuffix = params.lastLog ? ` Last console output: ${params.lastLog}` : '';
+  if (!params.iframeLoaded) {
+    return `[WasmRunner] Playtest runner iframe did not finish loading from ${params.origin} within ${sec}s. Verify the Game Studio MCP server is running (reload the plugin if it recently restarted).${logSuffix}`;
+  }
+  if (!params.lastStage) {
+    return `[WasmRunner] Playtest runner iframe loaded from ${params.origin} but sent no startup handshake within ${sec}s. The runner endpoint may have returned an HTTP error or been blocked by host CSP.${logSuffix}`;
+  }
+  const stageLabel: Record<RunnerBootStage, string> = {
+    runner_loaded: 'runner bootstrap',
+    fetching_wasm: 'fetching the compiled WASM binary',
+    instantiating_wasm: 'instantiating the compiled WASM module',
+  };
+  return `[WasmRunner] Timed out after ${sec}s while ${stageLabel[params.lastStage]} (build ${params.buildId}).${logSuffix}`;
+}
 
 export function normalizeRunnerOrigin(rawOriginOrUrl: string): string {
   const trimmed = rawOriginOrUrl.trim();
@@ -371,14 +396,41 @@ export class WasmRunner {
       iframe.src = targetUrl.toString();
 
       this.activeRunnerOrigin = expectedOrigin;
+      let iframeLoaded = false;
+      let lastBootStage: RunnerBootStage | null = null;
+
+      iframe.addEventListener('load', () => {
+        iframeLoaded = true;
+      });
+      iframe.addEventListener('error', () => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(bootTimer);
+          this.callbacks.onStateChange?.('error');
+          reject(
+            new Error(
+              `[WasmRunner] Failed to load Playtest runner iframe from ${expectedOrigin}. Verify the Game Studio MCP server is running.`
+            )
+          );
+        }
+      });
 
       const bootTimer = window.setTimeout(() => {
         if (!settled) {
           settled = true;
           this.callbacks.onStateChange?.('error');
+          const lastLog =
+            this.consoleLogs.length > 0 ? this.consoleLogs[this.consoleLogs.length - 1] : undefined;
           reject(
             new Error(
-              `[WasmRunner] Timed out after ${BOOT_TIMEOUT_MS}ms waiting for runner iframe to initialize.`
+              formatRunnerBootTimeoutMessage({
+                timeoutMs: BOOT_TIMEOUT_MS,
+                origin: expectedOrigin,
+                buildId: options.buildId,
+                iframeLoaded,
+                lastStage: lastBootStage,
+                lastLog,
+              })
             )
           );
         }
@@ -394,6 +446,13 @@ export class WasmRunner {
         }
 
         switch (data.type) {
+          case 'BOOT_STATUS': {
+            if (data.stage) {
+              lastBootStage = data.stage;
+            }
+            break;
+          }
+
           case 'READY': {
             this.running = true;
             if (data.telemetry) {

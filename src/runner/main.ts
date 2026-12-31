@@ -16,6 +16,7 @@
 
 import { detectActiveViewportBounds, type ViewportCropBounds } from '../engine/ViewportBounds.ts';
 import { getH264CodecCandidates, LIVE_H264_PROFILES } from '../engine/H264Profiles.ts';
+import { installReadOnlyWasmFS } from './wasmFs.ts';
 import {
   computeIntegerScaleFactor,
   MAX_DVR_CAPTURE_SEC,
@@ -183,6 +184,8 @@ function bootRunner(): void {
       }
     }
   }
+
+  postToParent({ type: 'BOOT_STATUS', stage: 'runner_loaded' });
 
   // 1. WebGL preserveDrawingBuffer: true Shim
   const origGetContext = HTMLCanvasElement.prototype.getContext;
@@ -2451,16 +2454,32 @@ function bootRunner(): void {
     }
 
     try {
+      if (cfg.fsBaseUrl && cfg.wasmToken) {
+        installReadOnlyWasmFS({
+          fsBaseUrl: cfg.fsBaseUrl,
+          fsCwd: cfg.fsCwd,
+          wasmToken: cfg.wasmToken,
+        });
+      }
       const go = new window.Go();
       const wasmFetchOpts = buildWasmFetchInit(cfg);
+      postToParent({ type: 'BOOT_STATUS', stage: 'fetching_wasm' });
       const res = await fetch(cfg.wasmBinaryUrl, wasmFetchOpts);
       if (!res.ok) {
-        throw new Error(`Failed to fetch WASM binary (HTTP ${res.status})`);
+        const detail = (await res.text().catch(() => '')).trim();
+        throw new Error(
+          `Failed to fetch WASM binary (HTTP ${res.status}${detail ? `: ${detail.slice(0, 180)}` : ''})`
+        );
       }
-      const wasmBytes = await res.arrayBuffer();
-      const compiled = await WebAssembly.compile(wasmBytes);
-      const instance = await WebAssembly.instantiate(compiled, go.importObject);
-      const goRunPromise = go.run(instance);
+      postToParent({ type: 'BOOT_STATUS', stage: 'instantiating_wasm' });
+      let result: WebAssembly.WebAssemblyInstantiatedSource;
+      if (typeof WebAssembly.instantiateStreaming === 'function') {
+        result = await WebAssembly.instantiateStreaming(Promise.resolve(res), go.importObject);
+      } else {
+        const wasmBytes = await res.arrayBuffer();
+        result = await WebAssembly.instantiate(wasmBytes, go.importObject);
+      }
+      const goRunPromise = go.run(result.instance);
       void goRunPromise.catch((err) => {
         const errMsg = err instanceof Error ? err.stack || err.message : String(err);
         postToParent({
@@ -2489,4 +2508,21 @@ function bootRunner(): void {
   })();
 }
 
-bootRunner();
+try {
+  bootRunner();
+} catch (err) {
+  const errMsg = err instanceof Error ? err.stack || err.message : String(err);
+  if (window.parent && window.parent !== window) {
+    const params = new URLSearchParams(window.location.search);
+    const runnerId = Number.parseInt(params.get('runnerId') || '1', 10) || 1;
+    window.parent.postMessage(
+      {
+        source: 'playtest-runner-child',
+        runnerId,
+        type: 'PANIC',
+        message: 'Runner failed during startup: ' + errMsg,
+      },
+      '*'
+    );
+  }
+}

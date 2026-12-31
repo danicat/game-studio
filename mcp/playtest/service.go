@@ -30,7 +30,6 @@ import (
 
 	"github.com/danicat/mcp-app-kit/auth"
 	"github.com/danicat/mcp-app-kit/auth/gemini"
-	"github.com/danicat/mcp-app-kit/bind"
 	"github.com/danicat/mcp-app-kit/pathguard"
 	"github.com/danicat/mcp-app-kit/scratch"
 	"github.com/danicat/mcp-app-kit/settings"
@@ -62,13 +61,6 @@ func NewAuthStore(dataDir string) (*auth.Store, error) {
 	})
 }
 
-// BindResult carries the workspace coordinates delivered by open_playtest for a single-use bind_token.
-type BindResult struct {
-	Workspace string
-	Pkg       string
-	AutoBuild bool
-}
-
 // Config configures the Playtest backend service and its ephemeral loopback WASM runner.
 type Config struct {
 	DataDir             string
@@ -89,7 +81,6 @@ type Service struct {
 	geminiProvider *gemini.Provider
 	settingsStore  *settings.Store
 	scratchStore   *scratch.Store
-	binds          *bind.Store[BindResult]
 	sessionBridge  *SessionBridge
 
 	toolchainMu sync.Mutex
@@ -189,17 +180,8 @@ func NewService(cfg Config) (*Service, error) {
 		geminiProvider:      geminiProvider,
 		settingsStore:       settingsStore,
 		scratchStore:        scratchStore,
-		binds: bind.NewStoreWithValidator[BindResult](
-			bind.Options{
-				TTL:        bind.DefaultTTL,
-				MaxEntries: bind.DefaultMaxEntries,
-			},
-			bind.RejectScratchWorkspace[BindResult](scratchStore.BaseDir(), func(r BindResult) string {
-				return r.Workspace
-			}),
-		),
-		builds:        make(map[string]wasmBuildRecord),
-		sessionBridge: NewSessionBridge(),
+		builds:              make(map[string]wasmBuildRecord),
+		sessionBridge:       NewSessionBridge(),
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -383,33 +365,6 @@ func (s *Service) GoToolchainStatus(ctx context.Context) (string, bool) {
 		s.wasmReady = true
 	}
 	return goVer, wasmReady
-}
-
-// FulfillBind delivers a resolved workspace binding to the single-use bind_token slot and wakes any waiting tab.
-// Invalid tokens or empty workspaces are ignored safely.
-func (s *Service) FulfillBind(token string, res BindResult) bool {
-	if s == nil || s.binds == nil || strings.TrimSpace(res.Workspace) == "" {
-		return false
-	}
-	return s.binds.Fulfill(strings.TrimSpace(token), res) == nil
-}
-
-// FailBind explicitly rejects a pending single-use bind_token with a plain-English reason
-// so any waiting tab unlocks immediately instead of spinning until timeout.
-func (s *Service) FailBind(token, reason string) error {
-	if s == nil || s.binds == nil {
-		return fmt.Errorf("playtest service is not initialized")
-	}
-	return bind.FailBind(s.binds, strings.TrimSpace(token), reason)
-}
-
-// AwaitBind waits up to timeout for open_playtest to fulfill the matching single-use bind_token.
-// Once fulfilled, the slot is deleted immediately so the token cannot be replayed or read by another tab.
-func (s *Service) AwaitBind(ctx context.Context, token string, timeout time.Duration) (BindResult, bool, error) {
-	if s == nil || s.binds == nil {
-		return BindResult{}, false, fmt.Errorf("playtest service is not initialized")
-	}
-	return s.binds.Wait(ctx, strings.TrimSpace(token), timeout)
 }
 
 // LogFilePath returns the persistent Playtest diagnostic log path inside dataDir when configured.

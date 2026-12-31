@@ -55,6 +55,7 @@ type BuildResult struct {
 type wasmBuildRecord struct {
 	buildID   string
 	workspace string
+	buildCwd  string
 	pkg       string
 	wasmPath  string
 	wasmBytes int64
@@ -107,16 +108,6 @@ func (s *Service) CompileGoWasm(ctx context.Context, workspace, pkg string) (Bui
 	return s.compileGoWasmResolved(ctx, resolvedWorkspace, pkg)
 }
 
-// CompileGoWasmPreview compiles a read-only preview Go workspace under $HOME into dataDir/wasm-cache
-// without mutating the previewed repository.
-func (s *Service) CompileGoWasmPreview(ctx context.Context, workspace, pkg string) (BuildResult, error) {
-	resolvedWorkspace, err := s.ValidateStandalonePreviewPath(workspace)
-	if err != nil {
-		return BuildResult{}, err
-	}
-	return s.compileGoWasmResolved(ctx, resolvedWorkspace, pkg)
-}
-
 func (s *Service) compileGoWasmResolved(ctx context.Context, resolvedWorkspace, pkg string) (BuildResult, error) {
 	resolvedPkg, err := DiscoverMainPackage(resolvedWorkspace, pkg)
 	if err != nil {
@@ -126,11 +117,22 @@ func (s *Service) compileGoWasmResolved(ctx context.Context, resolvedWorkspace, 
 	buildCwd := resolvedWorkspace
 	buildTargetPkg := resolvedPkg
 	if resolvedPkg != "." {
-		if _, err := os.Stat(filepath.Join(resolvedWorkspace, "go.mod")); os.IsNotExist(err) {
-			candidateModDir := filepath.Join(resolvedWorkspace, filepath.FromSlash(resolvedPkg))
-			if _, subErr := os.Stat(filepath.Join(candidateModDir, "go.mod")); subErr == nil {
-				buildCwd = candidateModDir
-				buildTargetPkg = "."
+		candidateDir := filepath.Join(resolvedWorkspace, filepath.FromSlash(resolvedPkg))
+		for cur := candidateDir; ; cur = filepath.Dir(cur) {
+			if _, subErr := os.Stat(filepath.Join(cur, "go.mod")); subErr == nil {
+				if relPkg, relErr := filepath.Rel(cur, candidateDir); relErr == nil {
+					buildCwd = cur
+					relSlash := filepath.ToSlash(relPkg)
+					if relSlash == "." {
+						buildTargetPkg = "."
+					} else {
+						buildTargetPkg = "./" + relSlash
+					}
+				}
+				break
+			}
+			if cur == resolvedWorkspace || filepath.Dir(cur) == cur {
+				break
 			}
 		}
 	}
@@ -205,6 +207,7 @@ func (s *Service) compileGoWasmResolved(ctx context.Context, resolvedWorkspace, 
 	rec := wasmBuildRecord{
 		buildID:   buildID,
 		workspace: resolvedWorkspace,
+		buildCwd:  buildCwd,
 		pkg:       resolvedPkg,
 		wasmPath:  outputWasmPath,
 		wasmBytes: st.Size(),

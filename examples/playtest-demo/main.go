@@ -96,11 +96,34 @@ type FloatingText struct {
 	Color color.RGBA
 }
 
+type Shockwave struct {
+	X, Y        float64
+	Radius      float32
+	MaxRadius   float32
+	Life        float64
+	MaxLife     float64
+	StrokeWidth float32
+	Color       color.RGBA
+}
+
+type ShipShard struct {
+	X, Y      float64
+	VX, VY    float64
+	Angle     float64
+	Spin      float64
+	Size      float32
+	Life      float64
+	MaxLife   float64
+	FillColor color.RGBA
+	RimColor  color.RGBA
+}
+
 type SoundBank struct {
 	ctx        *audio.Context
 	sfxShoot   []byte
 	sfxHit     []byte
 	sfxExplode []byte
+	sfxDeath   []byte
 	sfxGem     []byte
 	sfxLevelUp []byte
 	sfxHurt    []byte
@@ -116,6 +139,7 @@ func newSoundBank() *SoundBank {
 		sfxShoot:   synthTone(880, 260, 0.07, 0.22, false),
 		sfxHit:     synthTone(420, 180, 0.05, 0.20, true),
 		sfxExplode: synthTone(190, 45, 0.22, 0.32, true),
+		sfxDeath:   synthTone(220, 28, 0.72, 0.44, true),
 		sfxGem:     synthArp([]float64{587.33, 880.0}, 0.08, 0.20),
 		sfxLevelUp: synthArp([]float64{523.25, 659.25, 783.99, 1046.50}, 0.28, 0.26),
 		sfxHurt:    synthTone(160, 70, 0.25, 0.35, true),
@@ -190,8 +214,14 @@ type Game struct {
 	sfx   *SoundBank
 	stars []Star
 
-	tick     int
-	gameOver bool
+	tick           int
+	dying          bool
+	deathTimer     float64
+	deathStage     int
+	deathFlash     float64
+	hitstopTimer   float64
+	gameOver       bool
+	gameOverFade   float64
 
 	// Player state
 	playerX       float64
@@ -219,11 +249,13 @@ type Game struct {
 	shakeTimer    float64
 	shakeStrength float64
 
-	bullets   []Bullet
-	enemies   []Enemy
-	gems      []Gem
-	particles []Particle
-	popups    []FloatingText
+	bullets    []Bullet
+	enemies    []Enemy
+	gems       []Gem
+	particles  []Particle
+	shockwaves []Shockwave
+	shards     []ShipShard
+	popups     []FloatingText
 }
 
 func NewGame() *Game {
@@ -250,7 +282,13 @@ func NewGame() *Game {
 
 func (g *Game) resetSession() {
 	g.tick = 0
+	g.dying = false
+	g.deathTimer = 0
+	g.deathStage = 0
+	g.deathFlash = 0
+	g.hitstopTimer = 0
 	g.gameOver = false
+	g.gameOverFade = 0
 	g.playerX = screenW / 2
 	g.playerY = screenH / 2
 	g.playerVX = 0
@@ -266,7 +304,7 @@ func (g *Game) resetSession() {
 	g.kills = 0
 	g.wave = 1
 	g.waveTimer = 0
-	g.spawnTimer = 0.6
+	g.spawnTimer = 0.35
 	g.xp = 0
 	g.xpNext = 6
 	g.level = 1
@@ -277,10 +315,12 @@ func (g *Game) resetSession() {
 	g.enemies = g.enemies[:0]
 	g.gems = g.gems[:0]
 	g.particles = g.particles[:0]
+	g.shockwaves = g.shockwaves[:0]
+	g.shards = g.shards[:0]
 	g.popups = g.popups[:0]
 
 	// Spawn initial wave of enemies around the perimeter so the arena is immediately active
-	g.spawnWaveCluster(4)
+	g.spawnWaveCluster(6)
 	g.addPopup(screenW/2-40, screenH/2-44, "WAVE 1 START!", color.RGBA{56, 189, 248, 255})
 	fmt.Printf("[NeonBastion] Session started: Wave 1, Player HP=%d/%d\n", g.hp, g.maxHP)
 }
@@ -288,10 +328,14 @@ func (g *Game) resetSession() {
 func (g *Game) Update() error {
 	g.tick++
 
-	// Update starfield parallax
+	// Update starfield parallax (slows smoothly during death sequence)
+	starScale := float32(1.0)
+	if g.dying {
+		starScale = 0.25
+	}
 	for i := range g.stars {
 		s := &g.stars[i]
-		s.X -= s.Speed * float32(dt) * 0.4
+		s.X -= s.Speed * float32(dt) * 0.4 * starScale
 		if s.X < 0 {
 			s.X += screenW
 			s.Y = g.rng.Float32() * screenH
@@ -301,9 +345,22 @@ func (g *Game) Update() error {
 	if g.shakeTimer > 0 {
 		g.shakeTimer = math.Max(0, g.shakeTimer-dt)
 	}
+	if g.deathFlash > 0 {
+		g.deathFlash = math.Max(0, g.deathFlash-dt*2.6)
+	}
+
+	if g.dying {
+		g.updateDeathSequence()
+		return nil
+	}
 
 	if g.gameOver {
+		if g.gameOverFade < 1 {
+			g.gameOverFade = math.Min(1, g.gameOverFade+dt*3.8)
+		}
 		g.updateParticles()
+		g.updateShockwaves()
+		g.updateShards()
 		g.updatePopups()
 		if inpututil.IsKeyJustPressed(ebiten.KeyR) ||
 			inpututil.IsKeyJustPressed(ebiten.KeyEnter) ||
@@ -421,17 +478,26 @@ func (g *Game) Update() error {
 	if g.waveTimer >= 18.0 {
 		g.waveTimer = 0
 		g.wave++
-		g.spawnWaveCluster(3 + g.wave)
+		g.spawnWaveCluster(5 + g.wave*2)
 		g.addPopup(screenW/2-36, 68, fmt.Sprintf("WAVE %d!", g.wave), color.RGBA{250, 204, 21, 255})
 		fmt.Printf("[NeonBastion] Wave %d started! Score=%d Level=%d\n", g.wave, g.score, g.level)
 	}
 
-	g.spawnTimer -= dt
+	// Keep arena pressure lively: accelerate next spawn when the screen gets too sparse
+	minActive := 4 + g.wave
+	spawnRate := 1.0
+	if len(g.enemies) < minActive {
+		spawnRate = 1.8
+	}
+	g.spawnTimer -= dt * spawnRate
 	if g.spawnTimer <= 0 {
-		interval := math.Max(0.55, 1.75-float64(g.wave)*0.14)
+		interval := math.Max(0.28, 0.92-float64(g.wave-1)*0.10)
 		g.spawnTimer = interval
-		if len(g.enemies) < 26 {
+		if len(g.enemies) < 38 {
 			g.spawnSingleEnemy()
+			if g.wave >= 2 && len(g.enemies) < 38 && g.rng.Float64() < 0.35+float64(g.wave)*0.08 {
+				g.spawnSingleEnemy()
+			}
 		}
 	}
 
@@ -549,6 +615,8 @@ func (g *Game) Update() error {
 	g.gems = aliveGems
 
 	g.updateParticles()
+	g.updateShockwaves()
+	g.updateShards()
 	g.updatePopups()
 
 	return nil
@@ -732,17 +800,175 @@ func (g *Game) collectGem(gem Gem) {
 func (g *Game) damagePlayer(e Enemy) {
 	g.hp--
 	g.invulnTimer = 1.05
-	g.sfx.play(g.sfx.sfxHurt)
-	g.triggerShake(0.28, 6.5)
-	g.spawnBurst(g.playerX, g.playerY, 18, color.RGBA{239, 68, 68, 255}, 160)
-	g.addPopup(g.playerX-22, g.playerY-20, "-1 SHIELD!", color.RGBA{239, 68, 68, 255})
 	fmt.Printf("[NeonBastion] Player hit by enemy kind=%d at (%.1f, %.1f)! Remaining HP=%d/%d\n", e.Kind, g.playerX, g.playerY, g.hp, g.maxHP)
 
 	if g.hp <= 0 {
 		g.hp = 0
-		g.gameOver = true
-		fmt.Printf("[NeonBastion] GAME OVER at Wave %d! Final Score=%d Kills=%d\n", g.wave, g.score, g.kills)
+		g.startDeathSequence()
+		return
 	}
+
+	g.sfx.play(g.sfx.sfxHurt)
+	g.triggerShake(0.28, 6.5)
+	g.spawnBurst(g.playerX, g.playerY, 18, color.RGBA{239, 68, 68, 255}, 160)
+	g.addPopup(g.playerX-22, g.playerY-20, "-1 SHIELD!", color.RGBA{239, 68, 68, 255})
+}
+
+func (g *Game) startDeathSequence() {
+	g.dying = true
+	g.deathTimer = 0
+	g.deathStage = 0
+	g.hitstopTimer = 0.09
+	g.deathFlash = 0.85
+	g.sfx.play(g.sfx.sfxDeath)
+	g.triggerShake(0.68, 10.5)
+
+	// Clear active player bullets and emit an unmistakable shield-breach popup
+	g.bullets = g.bullets[:0]
+	g.addPopup(g.playerX-44, g.playerY-24, "HULL BREACHED!", color.RGBA{244, 63, 94, 255})
+
+	// Stage 0 core white-hot + cyan shield shatter shockwaves & sparks
+	g.spawnShockwave(g.playerX, g.playerY, 56, 0.34, 4.0, color.RGBA{255, 255, 255, 255})
+	g.spawnShockwave(g.playerX, g.playerY, 92, 0.56, 3.0, color.RGBA{56, 189, 248, 235})
+	g.spawnBurst(g.playerX, g.playerY, 26, color.RGBA{255, 245, 214, 255}, 240)
+	g.spawnBurst(g.playerX, g.playerY, 22, color.RGBA{56, 189, 248, 255}, 190)
+
+	// Shatter the starfighter hull into 6 spinning emerald/mint fragments
+	for i := 0; i < 6; i++ {
+		ang := g.aimAngle + float64(i)*math.Pi/3.0 + (g.rng.Float64()*0.35 - 0.175)
+		spd := 75 + g.rng.Float64()*145
+		life := 0.85 + g.rng.Float64()*0.45
+		g.shards = append(g.shards, ShipShard{
+			X:         g.playerX + math.Cos(ang)*4,
+			Y:         g.playerY + math.Sin(ang)*4,
+			VX:        math.Cos(ang) * spd,
+			VY:        math.Sin(ang) * spd,
+			Angle:     ang,
+			Spin:      (g.rng.Float64()*14 - 7),
+			Size:      5.5 + g.rng.Float32()*3.8,
+			Life:      life,
+			MaxLife:   life,
+			FillColor: color.RGBA{16, 185, 129, 255},
+			RimColor:  color.RGBA{209, 250, 229, 255},
+		})
+	}
+
+	fmt.Printf("[NeonBastion] GAME OVER at Wave %d! Final Score=%d Kills=%d\n", g.wave, g.score, g.kills)
+}
+
+func (g *Game) updateDeathSequence() {
+	if g.hitstopTimer > 0 {
+		g.hitstopTimer = math.Max(0, g.hitstopTimer-dt)
+		return
+	}
+
+	g.deathTimer += dt
+
+	// Slow-motion enemy drift so the explosion reads clearly across the arena
+	for i := range g.enemies {
+		e := &g.enemies[i]
+		e.X += e.VX * dt * 0.22
+		e.Y += e.VY * dt * 0.22
+	}
+
+	// Stage 1: crimson core overload ring + radial fireball
+	if g.deathStage < 1 && g.deathTimer >= 0.16 {
+		g.deathStage = 1
+		g.sfx.play(g.sfx.sfxExplode)
+		g.triggerShake(0.45, 8.0)
+		g.spawnShockwave(g.playerX, g.playerY, 130, 0.72, 2.8, color.RGBA{244, 63, 94, 235})
+		g.spawnBurst(g.playerX, g.playerY, 34, color.RGBA{244, 63, 94, 255}, 220)
+		g.spawnBurst(g.playerX, g.playerY, 20, color.RGBA{250, 204, 21, 255}, 175)
+	}
+
+	// Stage 2: secondary staggered micro-detonations around the wreckage
+	if g.deathStage < 2 && g.deathTimer >= 0.36 {
+		g.deathStage = 2
+		g.sfx.play(g.sfx.sfxExplode)
+		for i := 0; i < 3; i++ {
+			ang := float64(i)*(2*math.Pi/3.0) + 0.4
+			dist := 18.0 + g.rng.Float64()*14.0
+			bx := g.playerX + math.Cos(ang)*dist
+			by := g.playerY + math.Sin(ang)*dist
+			g.spawnShockwave(bx, by, 42, 0.36, 2.0, color.RGBA{251, 146, 60, 220})
+			g.spawnBurst(bx, by, 14, color.RGBA{251, 146, 60, 255}, 135)
+		}
+	}
+
+	// Stage 3: final plasma dissipation ring before Game Over panel reveals
+	if g.deathStage < 3 && g.deathTimer >= 0.62 {
+		g.deathStage = 3
+		g.spawnShockwave(g.playerX, g.playerY, 160, 0.65, 1.8, color.RGBA{168, 85, 247, 170})
+		g.spawnBurst(g.playerX, g.playerY, 18, color.RGBA{244, 63, 94, 220}, 110)
+	}
+
+	g.updateParticles()
+	g.updateShockwaves()
+	g.updateShards()
+	g.updatePopups()
+
+	if g.deathTimer >= 1.15 {
+		g.dying = false
+		g.gameOver = true
+		g.gameOverFade = 0
+	}
+}
+
+func (g *Game) spawnShockwave(x, y float64, maxRadius float32, duration float64, strokeWidth float32, col color.RGBA) {
+	g.shockwaves = append(g.shockwaves, Shockwave{
+		X:           x,
+		Y:           y,
+		Radius:      4,
+		MaxRadius:   maxRadius,
+		Life:        duration,
+		MaxLife:     duration,
+		StrokeWidth: strokeWidth,
+		Color:       col,
+	})
+}
+
+func (g *Game) updateShockwaves() {
+	alive := g.shockwaves[:0]
+	for _, sw := range g.shockwaves {
+		sw.Life -= dt
+		if sw.Life > 0 {
+			progress := 1.0 - sw.Life/sw.MaxLife
+			// Cubic ease-out expansion for crisp arcade shockwave pop
+			eased := 1.0 - math.Pow(1.0-progress, 3)
+			sw.Radius = 4 + (sw.MaxRadius-4)*float32(eased)
+			alive = append(alive, sw)
+		}
+	}
+	g.shockwaves = alive
+}
+
+func (g *Game) updateShards() {
+	alive := g.shards[:0]
+	for _, sh := range g.shards {
+		sh.X += sh.VX * dt
+		sh.Y += sh.VY * dt
+		sh.VX *= 0.965
+		sh.VY *= 0.965
+		sh.Angle += sh.Spin * dt
+		sh.Life -= dt
+		if sh.Life > 0 {
+			// Emit ember trail from spinning hull shards
+			if g.tick%3 == 0 {
+				g.particles = append(g.particles, Particle{
+					X:       sh.X,
+					Y:       sh.Y,
+					VX:      -sh.VX * 0.15,
+					VY:      -sh.VY * 0.15,
+					Life:    0.22,
+					MaxLife: 0.22,
+					Size:    2.2,
+					Color:   color.RGBA{251, 146, 60, 210},
+				})
+			}
+			alive = append(alive, sh)
+		}
+	}
+	g.shards = alive
 }
 
 func (g *Game) triggerShake(duration, strength float64) {
@@ -844,12 +1070,29 @@ func (g *Game) Draw(screen *ebiten.Image) {
 		vector.StrokeCircle(screen, gx, gy, r+2, 1.2, color.RGBA{224, 242, 254, 180}, true)
 	}
 
-	// 3. Particles
+	// 3. Particles, Shockwaves & Shattered Ship Shards
 	for _, p := range g.particles {
 		alpha := float32(p.Life / p.MaxLife)
 		col := p.Color
 		col.A = uint8(float32(col.A) * alpha)
 		vector.DrawFilledCircle(screen, float32(p.X)+shakeX, float32(p.Y)+shakeY, p.Size*alpha+0.8, col, true)
+	}
+
+	for _, sw := range g.shockwaves {
+		alpha := float32(sw.Life / sw.MaxLife)
+		col := sw.Color
+		col.A = uint8(float32(col.A) * alpha)
+		strokeW := sw.StrokeWidth*alpha + 0.6
+		vector.StrokeCircle(screen, float32(sw.X)+shakeX, float32(sw.Y)+shakeY, sw.Radius, strokeW, col, true)
+	}
+
+	for _, sh := range g.shards {
+		alpha := float32(sh.Life / sh.MaxLife)
+		fill := sh.FillColor
+		rim := sh.RimColor
+		fill.A = uint8(float32(fill.A) * alpha)
+		rim.A = uint8(float32(rim.A) * alpha)
+		drawPolygon(screen, float32(sh.X)+shakeX, float32(sh.Y)+shakeY, sh.Size, 3, float32(sh.Angle), fill, rim)
 	}
 
 	// 4. Bullets
@@ -897,8 +1140,13 @@ func (g *Game) Draw(screen *ebiten.Image) {
 		}
 	}
 
-	// 6. Player Starfighter
-	if !g.gameOver {
+	// 6. Player Starfighter (bright core flash during death hitstop, hidden once shattered)
+	if g.dying && g.hitstopTimer > 0 {
+		px := float32(g.playerX) + shakeX
+		py := float32(g.playerY) + shakeY
+		vector.DrawFilledCircle(screen, px, py, 20, color.RGBA{255, 255, 255, 235}, true)
+		vector.StrokeCircle(screen, px, py, 26, 2.5, color.RGBA{244, 63, 94, 240}, true)
+	} else if !g.gameOver && !g.dying {
 		px := float32(g.playerX) + shakeX
 		py := float32(g.playerY) + shakeY
 
@@ -971,13 +1219,23 @@ func (g *Game) Draw(screen *ebiten.Image) {
 	// Bottom Controls Hint
 	ebitenutil.DebugPrintAt(screen, "Move: WASD/Arrows | Fire: SPACE/Z/Click | Dash: X | Pause & Annotate: ` or F8", 12, screenH-18)
 
-	// 9. Game Over Overlay
+	// 9. Death Impact Flash & Game Over Overlay
+	if g.deathFlash > 0 {
+		flashAlpha := uint8(g.deathFlash * 115)
+		vector.DrawFilledRect(screen, 0, 32, screenW, screenH-32, color.RGBA{255, 240, 245, flashAlpha}, false)
+	}
+
 	if g.gameOver {
-		vector.DrawFilledRect(screen, 140, 110, 360, 130, color.RGBA{15, 23, 42, 240}, false)
-		vector.StrokeRect(screen, 140, 110, 360, 130, 2, color.RGBA{244, 63, 94, 255}, false)
-		ebitenutil.DebugPrintAt(screen, "=== NEON BASTION: SHIELD DEPLETED ===", 194, 130)
-		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("Survived to Wave %d  |  Final Score: %d  |  Kills: %d", g.wave, g.score, g.kills), 165, 162)
-		ebitenutil.DebugPrintAt(screen, "Press SPACE, ENTER, or R to Launch Again", 195, 198)
+		fade := float32(g.gameOverFade)
+		bgAlpha := uint8(240 * fade)
+		borderAlpha := uint8(255 * fade)
+		vector.DrawFilledRect(screen, 140, 110, 360, 130, color.RGBA{15, 23, 42, bgAlpha}, false)
+		vector.StrokeRect(screen, 140, 110, 360, 130, 2, color.RGBA{244, 63, 94, borderAlpha}, false)
+		if g.gameOverFade >= 0.35 {
+			ebitenutil.DebugPrintAt(screen, "=== NEON BASTION: SHIELD DEPLETED ===", 194, 130)
+			ebitenutil.DebugPrintAt(screen, fmt.Sprintf("Survived to Wave %d  |  Final Score: %d  |  Kills: %d", g.wave, g.score, g.kills), 165, 162)
+			ebitenutil.DebugPrintAt(screen, "Press SPACE, ENTER, or R to Launch Again", 195, 198)
+		}
 	}
 }
 

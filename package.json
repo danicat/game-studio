@@ -36,7 +36,7 @@
   "author": "Daniela Petruzalek <daniela@danicat.dev> (https://danicat.dev)",
   "license": "Apache-2.0",
   "devDependencies": {
-    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.5.1/mcp-app-kit-ui-0.5.1.tgz",
+    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.6.0/mcp-app-kit-ui-0.6.0.tgz",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "mp4-muxer": "^5.2.2",
     "playwright-core": "^1.53.1",

@@ -21,12 +21,11 @@ import {
   type ConfigureAISupportDialogHandle,
 } from '@danicat/mcp-app-kit-ui/auth-setup';
 import {
-  createWorkspaceBindControl,
-  DEFAULT_BIND_REJECT_REASON,
-  isScratchWorkspacePath,
-  type BindWaitBurstResult,
-  type WorkspaceBindControlHandle,
-} from '@danicat/mcp-app-kit-ui/bind';
+  createFolderSwitcher,
+  formatFolderDisplayName,
+  type FolderState,
+  type FolderSwitcherHandle,
+} from '@danicat/mcp-app-kit-ui/folder-switcher';
 import {
   createToastRegion,
   dismissKitTooltips,
@@ -56,6 +55,7 @@ import {
 import {
   DEFAULT_GAME_STUDIO_PREFERENCES,
   getWorkspacePath,
+  isScratchWorkspacePath,
   isWorkspaceBound,
   setWorkspaceBound,
   setWorkspacePath,
@@ -75,7 +75,6 @@ import {
   attachBuildErrorToChat,
   sendStudioErrorToChat,
   sendSpriteContextToChat,
-  awaitWorkspaceBind,
   fetchTwoTierSettings,
   normalizeTwoTierSettingsResponse,
   saveTwoTierSettings,
@@ -89,7 +88,6 @@ import {
   type GameStudioPreferences,
   type GitWorkspaceMeta,
   type OpenPlaytestPayload,
-  type PlaytestAwaitBindPayload,
   type PlaytestStatePayload,
   type SpriteProjectListItem,
   type WorkspaceInfo,
@@ -397,7 +395,7 @@ export class PlaytestStudioUI {
   private readonly tooltips: KitTooltipsHandle;
   private playtestPrimaryToolbar!: ResponsiveToolbarHandle;
   private playtestAnnotationToolbar!: ResponsiveToolbarHandle;
-  private previewFolderPicker!: FilePickerDialogHandle;
+  private folderPicker!: FilePickerDialogHandle;
   private captureSavePicker!: FilePickerDialogHandle;
   private pendingCaptureSave: {
     sourcePath: string;
@@ -413,7 +411,7 @@ export class PlaytestStudioUI {
   private activePkg = '.';
   private discoveredPackages: string[] = ['.'];
   private activeGitMeta: GitWorkspaceMeta | null = null;
-  private previewWorkspacePath = '';
+  private homeDir = '';
   private isDemoRunning = false;
   private workspaceSpriteProjects: SpriteProjectListItem[] = [];
   private checkoutDrawerOpen = false;
@@ -439,7 +437,7 @@ export class PlaytestStudioUI {
     resolveEffectiveSettings(DEFAULT_GAME_STUDIO_PREFERENCES, {}, {}, { workspaceBound: false });
   private authSetupController!: AuthSetupController;
   private authSetupDialog!: ConfigureAISupportDialogHandle;
-  private bindControl!: WorkspaceBindControlHandle<PlaytestAwaitBindPayload>;
+  private folderSwitcher!: FolderSwitcherHandle;
   private studioMode: 'playtest' | 'sprites' = 'playtest';
   private lastPlaytestPanel: 'ready' | 'building' | 'game' | 'error' = 'ready';
   private spriteEditor!: SpriteEditorView;
@@ -513,10 +511,10 @@ export class PlaytestStudioUI {
     });
 
     this.renderHeader();
-    this.mountWorkspaceBindControl();
+    this.mountFolderSwitcher();
     this.renderAnnotationBar();
     this.renderViewport();
-    this.mountPreviewFolderPicker();
+    this.mountFolderPicker();
     this.mountCaptureSavePicker();
     this.renderAgentDock();
 
@@ -620,7 +618,6 @@ export class PlaytestStudioUI {
 
   public setHostCapabilities(caps: PlaytestHostCapabilities): void {
     this.hostCaps = caps;
-    this.bindControl?.setCanSendMessage(caps.canMessage);
     this.updateChatCapabilitiesUI();
   }
 
@@ -829,11 +826,10 @@ export class PlaytestStudioUI {
     const workspaceChanged = nextWS !== prevWS || (Boolean(nextWS) && !isWorkspaceBound());
 
     if (nextWS) {
-      this.previewWorkspacePath = '';
       this.isDemoRunning = false;
     } else if (isWorkspaceBound() || isScratchWorkspacePath(rawWS)) {
       setWorkspaceBound(false);
-      this.bindControl?.setState({ bound: false });
+      this.folderSwitcher?.setFolder(null, { recordRecent: false });
     }
 
     if (workspaceChanged || forceReset) {
@@ -890,18 +886,10 @@ export class PlaytestStudioUI {
     }
     if (nextWS && !isScratchWorkspacePath(nextWS)) {
       setWorkspaceBound(true);
-      const repoName =
-        this.activeGitMeta?.repoName || nextWS.split('/').filter(Boolean).pop() || nextWS;
-      this.bindControl?.setState({
-        bound: true,
-        workspace: nextWS,
-        repoName,
-        branch: this.activeGitMeta?.branch,
-        isLinkedWorktree: Boolean(this.activeGitMeta?.isWorktree),
-      });
+      this.folderSwitcher?.setFolder(this.buildFolderState(nextWS, this.activeGitMeta));
     } else {
       setWorkspaceBound(false);
-      this.bindControl?.setState({ bound: false });
+      this.folderSwitcher?.setFolder(null, { recordRecent: false });
     }
 
     if (workspaceChanged || forceReset) {
@@ -921,12 +909,9 @@ export class PlaytestStudioUI {
   }
 
   public applyOpenPlaytestPayload(payload: OpenPlaytestPayload): void {
-    const bindErr = (payload.bindError ?? payload.bind_error ?? '').trim();
-    if (bindErr) {
-      this.bindControl?.notifyExternalBindFailed(bindErr);
-      return;
+    if (typeof payload.homeDir === 'string' && payload.homeDir.trim()) {
+      this.homeDir = payload.homeDir.trim();
     }
-
     if (typeof payload.runnerOrigin === 'string' && payload.runnerOrigin.trim()) {
       this.runner.setTrustedRunnerOrigin(payload.runnerOrigin);
     }
@@ -945,15 +930,6 @@ export class PlaytestStudioUI {
       this.applyTwoTierSettingsSnapshot(
         normalizeTwoTierSettingsResponse(payload.twoTierSettings, Boolean(ws))
       );
-    }
-
-    if (ws && this.bindControl?.isBinding()) {
-      this.bindControl.notifyExternalBound({
-        bound: true,
-        ...payload,
-        workspace: ws,
-      });
-      return;
     }
 
     const info: WorkspaceInfo | null = ws
@@ -977,6 +953,9 @@ export class PlaytestStudioUI {
   }
 
   public applyPlaytestState(state: PlaytestStatePayload): void {
+    if (typeof state.homeDir === 'string' && state.homeDir.trim()) {
+      this.homeDir = state.homeDir.trim();
+    }
     if (typeof state.captureUploadUrl === 'string' && typeof state.uploadToken === 'string') {
       setCaptureUploadConfig(state.captureUploadUrl, state.uploadToken);
     }
@@ -1096,7 +1075,6 @@ export class PlaytestStudioUI {
   }
 
   public resetStudioState(): void {
-    this.cancelPendingBind();
     this.isBuilding = false;
     this.isDockBusy = false;
     this.pauseSyncPromise = null;
@@ -1118,10 +1096,9 @@ export class PlaytestStudioUI {
   public teardown(): void {
     this.sessionBridgeClient?.stop();
     this.sessionBridgeClient = null;
-    this.cancelPendingBind();
-    this.bindControl?.destroy();
+    this.folderSwitcher?.destroy();
     this.authSetupDialog?.destroy();
-    this.previewFolderPicker?.destroy();
+    this.folderPicker?.destroy();
     this.captureSavePicker?.destroy();
     this.pendingCaptureSave = null;
     this.tooltips?.destroy();
@@ -1137,7 +1114,24 @@ export class PlaytestStudioUI {
   }
 
   private getEffectivePlaytestWorkspace(): string {
-    return (isWorkspaceBound() ? getWorkspacePath() : this.previewWorkspacePath).trim();
+    return isWorkspaceBound() ? getWorkspacePath().trim() : '';
+  }
+
+  private buildFolderState(workspacePath: string, gitMeta: GitWorkspaceMeta | null): FolderState {
+    const repoName =
+      gitMeta?.repoName || workspacePath.split('/').filter(Boolean).pop() || workspacePath;
+    return {
+      path: workspacePath,
+      homeDir: this.homeDir || undefined,
+      label: gitMeta?.isWorktree ? undefined : repoName,
+      worktree: gitMeta?.inGitRepo
+        ? {
+            kind: gitMeta.isWorktree ? 'linked' : 'primary',
+            repoName: gitMeta.repoName || repoName,
+            branch: gitMeta.branch,
+          }
+        : undefined,
+    };
   }
 
   /**
@@ -1251,75 +1245,35 @@ export class PlaytestStudioUI {
     });
   }
 
-  private readonly callBindWaitTool = async (
-    params: { bind_token: string; timeout_ms: number },
-    signal: AbortSignal
-  ): Promise<BindWaitBurstResult<PlaytestAwaitBindPayload>> => {
-    if (!this.hostCaps.canCallServerTools) {
-      return { status: 'error', message: 'MCP server tool calls are unavailable in this host.' };
-    }
-    const res = await awaitWorkspaceBind(params.bind_token, params.timeout_ms, signal);
-    if (res?.rejected) {
-      return {
-        status: 'rejected',
-        reason: (res.reason || '').trim() || DEFAULT_BIND_REJECT_REASON,
-      };
-    }
-    if (
-      res?.bound &&
-      typeof res.workspace === 'string' &&
-      res.workspace.trim() &&
-      !isScratchWorkspacePath(res.workspace)
-    ) {
-      return { status: 'bound', payload: res };
-    }
-    return { status: 'pending' };
-  };
-
-  private mountWorkspaceBindControl(): void {
+  private mountFolderSwitcher(): void {
     this.headerEl.classList.add('kit-zone-header');
 
-    const bindSlot = this.headerEl.querySelector('#zone1-bind-slot') as HTMLElement | null;
-    this.bindControl = createWorkspaceBindControl<PlaytestAwaitBindPayload>({
-      appName: 'Game Studio',
-      entrypointTool: 'open_playtest',
-      unboundMode: 'readonly-preview',
-      canSendMessage: this.hostCaps.canMessage,
-      lockTarget: this.appRootEl,
-      overlayParent: document.body,
-      autoMountNoticeSlot: true,
-      sendMessage: async (text) => {
-        await sendPlaytestMessage(text);
-        StudioNotifier.info('Waiting for Host AI to bind workspace...', 2600);
+    const folderSlot = this.headerEl.querySelector('#zone1-folder-slot') as HTMLElement | null;
+    this.folderSwitcher = createFolderSwitcher({
+      homeDir: this.homeDir || undefined,
+      placeholder: 'Select folder',
+      ariaLabel: 'Switch project folder',
+      browseLabel: 'Browse…',
+      pathPlaceholder: '~/projects/my-game',
+      storageKey: 'game-studio:recent-folders',
+      onSelectFolder: async (folderPath) => {
+        return await this.openProjectFolder(folderPath);
       },
-      callWaitTool: this.callBindWaitTool,
-      burstMs: 15_000,
-      maxWaitMs: 45_000,
-      onBound: (payload) => {
-        const incomingWS = typeof payload?.workspace === 'string' ? payload.workspace.trim() : '';
-        if (!incomingWS || isScratchWorkspacePath(incomingWS)) {
-          return;
-        }
-        if (isWorkspaceBound() && incomingWS === getWorkspacePath().trim()) {
-          return;
-        }
-        this.applyOpenPlaytestPayload(payload);
-        StudioNotifier.success(
-          `Bound workspace ${this.formatProjectBadgeLabel(incomingWS, payload.pkg || '.')}.`,
-          2400
-        );
+      onBrowse: async () => {
+        await this.openFolderPicker();
+        return null;
       },
     });
-    if (bindSlot) {
-      bindSlot.innerHTML = '';
-      bindSlot.appendChild(this.bindControl.element);
+    if (folderSlot) {
+      folderSlot.innerHTML = '';
+      folderSlot.appendChild(this.folderSwitcher.element);
     }
   }
 
-  private mountPreviewFolderPicker(): void {
-    this.previewFolderPicker = createFilePickerDialog({
+  private mountFolderPicker(): void {
+    this.folderPicker = createFilePickerDialog({
       mode: 'open',
-      title: 'Preview Local Game Folder',
+      title: 'Open Project Folder',
       workspaceBound: false,
       modalStack: getDefaultModalStack(),
       mountParent: document.body,
@@ -1348,11 +1302,7 @@ export class PlaytestStudioUI {
         return listing;
       },
       onConfirm: async (targetPath) => {
-        const inputEl = this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder');
-        if (inputEl) {
-          inputEl.value = targetPath;
-        }
-        void this.handlePreviewLocalGame();
+        await this.openProjectFolder(targetPath);
       },
     });
   }
@@ -1397,19 +1347,16 @@ export class PlaytestStudioUI {
     });
   }
 
-  private async openPreviewFolderPicker(): Promise<void> {
+  private async openFolderPicker(): Promise<void> {
     dismissKitTooltips(document);
-    const inputEl = this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder');
-    const initialDir = (inputEl?.value || '').trim() || null;
-    await this.previewFolderPicker.open({
+    const currentWS = this.getEffectivePlaytestWorkspace();
+    const initialDir =
+      currentWS && (!this.homeDir || currentWS.startsWith(this.homeDir)) ? currentWS : null;
+    await this.folderPicker.open({
       mode: 'open',
-      title: 'Preview Local Game Folder',
+      title: 'Open Project Folder',
       initialDir,
     });
-  }
-
-  private cancelPendingBind(): void {
-    this.bindControl?.cancelBind();
   }
 
   public applyAppSettings(settings: AppSettingsOutput): void {
@@ -1444,7 +1391,7 @@ export class PlaytestStudioUI {
           const fresh = await appGetSettings();
           this.applyAppSettings(fresh);
         } catch {
-          // Keep cached status and open Configure AI support cleanly
+          // Keep cached status and open Configure App AI cleanly
         }
       }
       const snap = toAuthStatusSnapshot(this.appSettings);
@@ -1544,7 +1491,7 @@ export class PlaytestStudioUI {
           ${renderBrandLogoSvg(20, 'hdr')}
         </button>
 
-        <div id="zone1-bind-slot" class="zone1-bind-slot"></div>
+        <div id="zone1-folder-slot" class="zone1-folder-slot"></div>
 
         <button
           type="button"
@@ -1676,9 +1623,11 @@ export class PlaytestStudioUI {
           >
             ${ICONS.stepFwd}
           </button>
+        </div>
 
-          <span id="playtest-frame-readout" class="playtest-frame-readout mono" aria-live="off">F 0</span>
+        <span class="strip-divider" aria-hidden="true"></span>
 
+        <div class="palette-group" role="group" aria-label="Simulation pacing">
           <select
             id="playtest-pace-select"
             class="playtest-pace-select"
@@ -1693,10 +1642,16 @@ export class PlaytestStudioUI {
             <option value="headless:1">Fast</option>
           </select>
 
+          <span id="playtest-frame-readout" class="playtest-frame-readout mono" aria-live="off">F 0</span>
+        </div>
+
+        <span class="strip-divider" aria-hidden="true"></span>
+
+        <div class="palette-group" role="group" aria-label="Capture and audio">
           <button
             type="button"
             id="btn-dvr-record-toggle"
-            class="icon-btn"
+            class="icon-btn icon-btn-record"
             disabled
             aria-pressed="true"
             data-kit-tooltip="DVR Recording"
@@ -1910,48 +1865,35 @@ export class PlaytestStudioUI {
       <!-- 0. Inline Single-Checkout Drawer (Zone 3, strictly scoped to active project) -->
       <div id="workspace-checkout-drawer" class="checkout-drawer studio-drawer hidden" role="region" aria-label="Checkout packages and sprite projects"></div>
 
-      <!-- 1. Ready / Preview State -->
+      <!-- 1. Ready State -->
       <div id="viewport-ready-state" class="viewport-state-panel">
         <div class="ready-card">
           <div class="ready-header">
             <div class="ready-logo-chip">${renderBrandLogoSvg(24, 'ready')}</div>
             <div>
               <h2 class="ready-title">Playtest</h2>
-              <span id="ready-mode-badge" class="ready-preview-badge${bound ? ' hidden' : ''}">Preview</span>
             </div>
           </div>
 
           <div id="ready-unbound-panel" class="ready-unbound-panel${bound ? ' hidden' : ''}">
             <p class="ready-subtitle">
-              Preview any local Go / Ebitengine game folder under your home directory, or try the built-in Playtest Demo. Use <strong>Bind to Workspace</strong> in the top bar to connect this conversation for saving and editing.
+              Open any local Go / Ebitengine project folder under your home directory to playtest, annotate, and edit sprites, or try the built-in Playtest Demo.
             </p>
-            <div class="ready-preview-row">
-              <input
-                type="text"
-                id="input-preview-folder"
-                class="settings-text-input mono"
-                placeholder="~/projects/my-game"
-                aria-label="Local Go game folder path"
-                spellcheck="false"
-              />
+            <div class="ready-actions">
               <button
                 type="button"
-                id="btn-browse-preview-folder"
-                class="btn btn-outline btn-sm"
-                data-kit-tooltip="Browse folders under $HOME"
+                id="btn-browse-project-folder"
+                class="btn btn-primary btn-sm"
+                data-kit-tooltip="Browse project folders under your home directory"
                 data-kit-tooltip-placement="bottom"
               >
                 ${ICONS.folder}<span>Browse…</span>
               </button>
-              <button type="button" id="btn-preview-local-game" class="btn btn-primary btn-sm">
-                ${ICONS.play}<span>Preview Game</span>
-              </button>
-            </div>
-            <div class="ready-actions">
               <button type="button" id="btn-try-demo" class="btn btn-outline btn-sm">
                 ${ICONS.gamepad}<span>Try Demo</span>
               </button>
             </div>
+            <div id="ready-recent-folders" class="ready-recent-folders hidden"></div>
           </div>
 
           <div id="ready-bound-panel" class="ready-bound-panel${bound ? '' : ' hidden'}">
@@ -2411,18 +2353,9 @@ export class PlaytestStudioUI {
       void this.handleSendBuildErrorToChat();
     });
 
-    // Preview local folder + Browse + Try Demo buttons (Zone 3 Ready Card)
-    this.viewportEl.querySelector('#btn-browse-preview-folder')?.addEventListener('click', () => {
-      void this.openPreviewFolderPicker();
-    });
-    this.viewportEl.querySelector('#btn-preview-local-game')?.addEventListener('click', () => {
-      void this.handlePreviewLocalGame();
-    });
-    this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder')?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        void this.handlePreviewLocalGame();
-      }
+    // Open project folder + Try Demo buttons (Zone 3 Ready Card)
+    this.viewportEl.querySelector('#btn-browse-project-folder')?.addEventListener('click', () => {
+      void this.openFolderPicker();
     });
     this.viewportEl.querySelector('#btn-try-demo')?.addEventListener('click', () => {
       void this.handleLaunchDemo();
@@ -2483,6 +2416,11 @@ export class PlaytestStudioUI {
     // Snapshots drawer toggle (Zone 2)
     this.annotationBarEl.querySelector('#btn-snapshots-toggle')?.addEventListener('click', () => {
       this.snapshotsDrawerVisible = !this.snapshotsDrawerVisible;
+      if (this.snapshotsDrawerVisible && this.logsDrawerVisible) {
+        this.logsDrawerVisible = false;
+        this.logsDrawerEl.classList.add('hidden');
+        this.annotationBarEl.querySelector('#btn-logs-toggle')?.setAttribute('aria-pressed', 'false');
+      }
       this.snapshotsDrawerEl.classList.toggle('hidden', !this.snapshotsDrawerVisible);
       this.annotationBarEl
         .querySelector('#btn-snapshots-toggle')
@@ -2570,6 +2508,13 @@ export class PlaytestStudioUI {
     // Logs drawer toggle (Zone 2)
     this.annotationBarEl.querySelector('#btn-logs-toggle')?.addEventListener('click', () => {
       this.logsDrawerVisible = !this.logsDrawerVisible;
+      if (this.logsDrawerVisible && this.snapshotsDrawerVisible) {
+        this.snapshotsDrawerVisible = false;
+        this.snapshotsDrawerEl.classList.add('hidden');
+        this.annotationBarEl
+          .querySelector('#btn-snapshots-toggle')
+          ?.setAttribute('aria-pressed', 'false');
+      }
       this.logsDrawerEl.classList.toggle('hidden', !this.logsDrawerVisible);
       this.annotationBarEl
         .querySelector('#btn-logs-toggle')
@@ -2984,36 +2929,33 @@ export class PlaytestStudioUI {
     }
   }
 
-  private async handlePreviewLocalGame(): Promise<void> {
-    if (this.isBuilding) return;
-    const inputEl = this.viewportEl.querySelector<HTMLInputElement>('#input-preview-folder');
-    const folderPath = (inputEl?.value || '').trim();
-    if (!folderPath) {
-      StudioNotifier.info('Enter a local Go / Ebitengine game folder path under your home directory.', 2400);
-      inputEl?.focus();
-      return;
+  private async openProjectFolder(folderPath: string): Promise<FolderState> {
+    const trimmed = folderPath.trim();
+    if (!trimmed) {
+      throw new Error('Select a local Go / Ebitengine project folder under your home directory.');
     }
 
-    try {
-      const inspected = await inspectWorkspace(folderPath);
-      const resolvedWS = (inspected.workspace || '').trim();
-      if (!resolvedWS) {
-        throw new Error(`Could not inspect "${folderPath}".`);
-      }
-      this.previewWorkspacePath = resolvedWS;
-      this.isDemoRunning = false;
-      this.discoveredPackages =
-        Array.isArray(inspected.packages) && inspected.packages.length > 0
-          ? [...inspected.packages]
-          : [(inspected.pkg || '.').trim() || '.'];
-      this.activePkg = (inspected.pkg || '.').trim() || '.';
-      this.activeGitMeta = inspected.git ?? null;
-      this.updateHeaderInputsUI();
-      this.syncContextualStripUI();
-      await this.handleBuildAndRun();
-    } catch (err: any) {
-      StudioNotifier.error('Could not preview local game', err?.message || String(err));
+    const inspected = await inspectWorkspace(trimmed);
+    const resolvedWS = (inspected.workspace || '').trim();
+    if (!resolvedWS) {
+      throw new Error(`Could not open "${trimmed}".`);
     }
+    if (typeof inspected.homeDir === 'string' && inspected.homeDir.trim()) {
+      this.homeDir = inspected.homeDir.trim();
+    }
+    if (inspected.twoTierSettings) {
+      this.applyTwoTierSettingsSnapshot(
+        normalizeTwoTierSettingsResponse(inspected.twoTierSettings, true)
+      );
+    }
+
+    this.applyWorkspaceBinding(inspected, inspected.workspaceSpriteProjects, false);
+    const folderState = this.buildFolderState(resolvedWS, inspected.git ?? null);
+    StudioNotifier.success(
+      `Opened ${formatFolderDisplayName(folderState, this.homeDir)}.`,
+      2200
+    );
+    return folderState;
   }
 
   private async handleLaunchDemo(): Promise<void> {
@@ -3074,7 +3016,7 @@ export class PlaytestStudioUI {
         return;
       }
       StudioNotifier.info(
-        'Enter a local Go game folder to preview, try the Demo, or click Bind to Workspace in the top bar.',
+        'Select a project folder in the top bar or try the Playtest Demo.',
         2800
       );
       return;
@@ -3092,7 +3034,6 @@ export class PlaytestStudioUI {
       const result = await buildWasm({
         workspace,
         pkg: this.activePkg,
-        preview: !isWorkspaceBound(),
         onProgress: ({ progress, total }) => {
           if (typeof total === 'number' && total > 0 && progress > 0 && progress < total) {
             const pct = Math.min(99, Math.round((progress / total) * 100));
@@ -3125,6 +3066,17 @@ export class PlaytestStudioUI {
       }
       this.h264Scrubber.cancel();
       this.annotator.resetHistory();
+      try {
+        const parsedRunner = new URL(result.runnerUrl);
+        if (
+          (parsedRunner.protocol === 'http:' || parsedRunner.protocol === 'https:') &&
+          (parsedRunner.hostname === '127.0.0.1' || parsedRunner.hostname === 'localhost')
+        ) {
+          this.runner.setTrustedRunnerOrigin(parsedRunner.origin);
+        }
+      } catch {
+        // Let WasmRunner validate runnerUrl and fail fast if malformed.
+      }
       await this.runner.launchBuild(result.buildId, result.runnerUrl);
 
       const pauseBtn = this.annotationBarEl.querySelector('#btn-pause-toggle') as HTMLButtonElement | null;
@@ -4294,6 +4246,39 @@ export class PlaytestStudioUI {
     }
   }
 
+  private renderEmptyStateRecentFolders(): void {
+    const container = this.viewportEl.querySelector('#ready-recent-folders') as HTMLElement | null;
+    if (!container || !this.folderSwitcher) return;
+    const recent = this.folderSwitcher.getRecentFolders();
+    if (recent.length === 0) {
+      container.classList.add('hidden');
+      container.innerHTML = '';
+      return;
+    }
+    container.classList.remove('hidden');
+    container.innerHTML = `
+      <div class="ready-recent-label">Recent projects</div>
+      <div class="ready-recent-list">
+        ${recent
+          .slice(0, 5)
+          .map((folderPath) => {
+            const label = formatFolderDisplayName(folderPath, this.homeDir || undefined);
+            return `<button type="button" class="ready-recent-item" data-recent-folder="${this.escapeAttr(folderPath)}" data-kit-tooltip="${this.escapeAttr(folderPath)}" data-kit-tooltip-placement="bottom">${ICONS.folder}<span class="mono">${this.escapeHtml(label)}</span></button>`;
+          })
+          .join('')}
+      </div>
+    `;
+    container.querySelectorAll<HTMLButtonElement>('[data-recent-folder]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = (btn.dataset.recentFolder || '').trim();
+        if (!target) return;
+        void this.openProjectFolder(target).catch((err: any) => {
+          StudioNotifier.error('Could not open project folder', err?.message || String(err));
+        });
+      });
+    });
+  }
+
   private updateHeaderInputsUI(): void {
     const bound = isWorkspaceBound();
     const ws = this.getEffectivePlaytestWorkspace();
@@ -4308,8 +4293,7 @@ export class PlaytestStudioUI {
       Boolean(ws) &&
       (this.discoveredPackages.length > 1 ||
         this.activePkg !== '.' ||
-        this.workspaceSpriteProjects.length > 0 ||
-        (!bound && Boolean(this.previewWorkspacePath)));
+        this.workspaceSpriteProjects.length > 0);
 
     if (projectTextEl) {
       projectTextEl.textContent = this.activePkg !== '.'
@@ -4323,12 +4307,13 @@ export class PlaytestStudioUI {
       projectPillEl.setAttribute('aria-label', `Inspect project packages: ${tip}`);
     }
 
-    const modeBadge = this.viewportEl.querySelector('#ready-mode-badge') as HTMLElement | null;
     const unboundPanel = this.viewportEl.querySelector('#ready-unbound-panel') as HTMLElement | null;
     const boundPanel = this.viewportEl.querySelector('#ready-bound-panel') as HTMLElement | null;
-    if (modeBadge) modeBadge.classList.toggle('hidden', bound);
     if (unboundPanel) unboundPanel.classList.toggle('hidden', bound);
     if (boundPanel) boundPanel.classList.toggle('hidden', !bound);
+    if (!bound) {
+      this.renderEmptyStateRecentFolders();
+    }
 
     const switchPkgBtn = this.viewportEl.querySelector('#btn-ready-switch-pkg') as HTMLButtonElement | null;
     if (switchPkgBtn) {
@@ -4436,7 +4421,7 @@ export class PlaytestStudioUI {
             </div>
             <div class="snapshot-actions">
               <button type="button" class="btn btn-xs btn-tonal" data-snap-action="restore" data-snap-id="${this.escapeAttr(snap.id)}">Restore</button>
-              <button type="button" class="btn btn-xs btn-ghost" data-snap-action="delete" data-snap-id="${this.escapeAttr(snap.id)}" aria-label="Delete ${this.escapeAttr(snap.name)}">${ICONS.clear}</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-snap-action="delete" data-snap-id="${this.escapeAttr(snap.id)}" data-kit-tooltip="Delete snapshot" data-kit-tooltip-placement="top" aria-label="Delete ${this.escapeAttr(snap.name)}">${ICONS.clear}</button>
             </div>
           </div>
         `;
