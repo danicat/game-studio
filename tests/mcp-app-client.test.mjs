@@ -1431,3 +1431,231 @@ test('installReadOnlyWasmFS bridges stat, readdir, open, read, pread, sibling ..
   );
   assert.ok(seenHeaders.every((h) => h && h['X-Playtest-Token'] === 'tok-xyz'));
 });
+
+test('BuildProgressController tracks 1-second elapsed timer, renders streamed progress messages, and clears timers cleanly', async () => {
+  const { BuildProgressController, formatBuildingStatusLabel } = await import(
+    '../src/ui/PlaytestStudioUI.ts'
+  );
+
+  assert.equal(formatBuildingStatusLabel('Compiling...', 0), 'Compiling...');
+  assert.equal(formatBuildingStatusLabel('Compiling...', 1), 'Compiling... (1s)');
+  assert.equal(formatBuildingStatusLabel('Compiling...', 12), 'Compiling... (12s)');
+  assert.equal(formatBuildingStatusLabel('45%', 7), '45% (7s)');
+
+  let nowMs = 10_000;
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  let clearedCount = 0;
+
+  const controller = new BuildProgressController({
+    now: () => nowMs,
+    setInterval: (fn, ms) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval: (id) => {
+      if (activeTimers.delete(id)) {
+        clearedCount++;
+      }
+    },
+  });
+
+  const classes = new Set();
+  const elements = {
+    titleEl: { textContent: '' },
+    subtitleEl: { textContent: '' },
+    pkgEl: { textContent: '' },
+    pctEl: { textContent: '' },
+    fillEl: {
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+      },
+      style: { width: '' },
+    },
+  };
+
+  controller.start(elements, {
+    pkg: './cmd/game',
+    title: 'Building',
+    subtitle: 'Compiling game package.',
+  });
+
+  assert.equal(controller.isRunning(), true);
+  assert.equal(activeTimers.size, 1);
+  const [firstEntry] = [...activeTimers.values()];
+  assert.equal(firstEntry.ms, 1000, 'Elapsed timer must tick every 1 second');
+  assert.equal(elements.titleEl.textContent, 'Building');
+  assert.equal(elements.subtitleEl.textContent, 'Compiling game package.');
+  assert.equal(elements.pkgEl.textContent, './cmd/game');
+  assert.equal(elements.pctEl.textContent, 'Compiling...');
+  assert.equal(classes.has('is-indeterminate'), true);
+
+  // Even when the host drops all progress notifications, the elapsed timer keeps ticking.
+  nowMs += 1_000;
+  firstEntry.fn();
+  assert.equal(elements.pctEl.textContent, 'Compiling... (1s)');
+
+  nowMs += 11_000;
+  firstEntry.fn();
+  assert.equal(elements.pctEl.textContent, 'Compiling... (12s)');
+
+  // Streamed message at progress=0 still updates Building card status immediately.
+  const pctZero = controller.applyProgress({
+    progress: 0,
+    total: 100,
+    message: 'Compiling Go WASM (GOOS=js GOARCH=wasm)...',
+  });
+  assert.equal(pctZero, null);
+  assert.equal(elements.subtitleEl.textContent, 'Compiling Go WASM (GOOS=js GOARCH=wasm)...');
+  assert.equal(elements.pctEl.textContent, 'Compiling... (12s)');
+
+  // Live compiler stderr line updates subtitle and determinate progress while preserving elapsed timer.
+  const pctErr = controller.applyProgress({
+    progress: 20,
+    total: 100,
+    message: './main.go:12:4: undefined: playerSpeed',
+  });
+  assert.equal(pctErr, 20);
+  assert.equal(elements.subtitleEl.textContent, './main.go:12:4: undefined: playerSpeed');
+  assert.equal(classes.has('is-indeterminate'), false);
+  assert.equal(elements.fillEl.style.width, '20%');
+  assert.equal(elements.pctEl.textContent, '20% (12s)');
+
+  // Next 1s tick increments elapsed seconds without overwriting streamed compiler message.
+  nowMs += 3_000;
+  firstEntry.fn();
+  assert.equal(elements.pctEl.textContent, '20% (15s)');
+  assert.equal(elements.subtitleEl.textContent, './main.go:12:4: undefined: playerSpeed');
+
+  // Re-starting clears the previous timer so intervals never leak.
+  controller.start(elements, {
+    pkg: '.',
+    title: 'Building',
+    subtitle: 'Compiling game package.',
+  });
+  assert.equal(activeTimers.size, 1);
+  assert.equal(clearedCount, 1);
+
+  // Stopping on completion, error, view switch, or teardown clears active interval cleanly.
+  controller.stop();
+  assert.equal(controller.isRunning(), false);
+  assert.equal(activeTimers.size, 0);
+  assert.equal(clearedCount, 2);
+
+  // Updating label after stop (e.g., "Starting game...") does not append stale elapsed time.
+  controller.update('./cmd/game', 100, 'Starting game...');
+  assert.equal(elements.pctEl.textContent, 'Starting game...');
+  assert.equal(elements.fillEl.style.width, '100%');
+
+  // Idempotent stop.
+  controller.stop();
+  assert.equal(clearedCount, 2);
+
+  // Verify PlaytestStudioUI wires stopBuildProgressTimer across completion, error, view switch, and teardown.
+  const uiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
+  assert.match(uiSrc, /setStudioMode\(mode[\s\S]*?if \(mode === 'sprites'\) \{\s*this\.stopBuildProgressTimer\(\);/);
+  assert.match(uiSrc, /public showReadyStateView\(\): void \{\s*this\.stopBuildProgressTimer\(\);/);
+  assert.match(uiSrc, /private showActiveGameStage\(\): void \{\s*this\.stopBuildProgressTimer\(\);/);
+  assert.match(uiSrc, /private showBuildErrorView\(failure: BuildWasmFailure\): void \{\s*this\.stopBuildProgressTimer\(\);/);
+  assert.match(uiSrc, /public teardown\(\): void \{\s*this\.stopBuildProgressTimer\(\);/);
+});
+
+test('Build-error toast summarizes concisely without mid-word truncation and forwards full [Game Studio · Build Error] payload', async () => {
+  const { summarizeBuildErrorForToast, notifyBuildFailure } = await import(
+    '../src/ui/PlaytestStudioUI.ts'
+  );
+  const { formatBuildErrorMessage } = await import('../src/utils/api.ts');
+
+  // Craft a realistic Go compiler output (>400 chars) where byte 240 lands inside "undefined".
+  const longCompilerOutput = [
+    '# example.com/platformer/internal/game',
+    './internal/game/player.go:42:10: cannot use velocityX (variable of type float64) as int value in struct literal',
+    './internal/game/physics.go:108:14: cannot use gravityScale (constant 9.81 of type float64) as int value in assignment',
+    './internal/game/input.go:214:9: undefined: playerDashCooldownTimer',
+    './internal/game/render.go:309:18: undefined: finalDiagnosticMarkerAtEndOfOutput',
+  ].join('\n');
+  assert.ok(longCompilerOutput.length > 350);
+  // Confirm naive .slice(0, 240) would have cut mid-word on this output.
+  assert.ok(!longCompilerOutput.slice(0, 240).includes('finalDiagnosticMarkerAtEndOfOutput'));
+
+  const toastSummary = summarizeBuildErrorForToast(longCompilerOutput);
+  assert.equal(
+    toastSummary,
+    './internal/game/player.go:42:10: cannot use velocityX (variable of type float64) as int value in struct literal'
+  );
+  assert.ok(!toastSummary.startsWith('# '), 'Toast summary should skip # package headers to show the first compiler error');
+
+  // Single very long line (>160 chars) truncates at a word boundary, never mid-word.
+  const singleLongLine =
+    './internal/game/player.go:12:4: cannot use superLongStructFieldName (variable of type map[string]interface{}) as expectedTypeName in argument to updatePlayerPhysicsStateAndCollisions';
+  const wrappedSummary = summarizeBuildErrorForToast(singleLongLine, 160);
+  assert.ok(wrappedSummary.endsWith('...'));
+  assert.ok(wrappedSummary.length <= 163);
+  const withoutEllipsis = wrappedSummary.slice(0, -3);
+  assert.ok(
+    singleLongLine.startsWith(`${withoutEllipsis} `) || singleLongLine === withoutEllipsis,
+    `Toast summary must break on a word boundary, got ${JSON.stringify(wrappedSummary)}`
+  );
+
+  // Header-only and empty outputs produce sensible fallbacks.
+  assert.equal(summarizeBuildErrorForToast('# example.com/onlyheader\n'), '# example.com/onlyheader');
+  assert.equal(summarizeBuildErrorForToast('   \n  '), 'Go WebAssembly compilation failed.');
+
+  // Verify notifyBuildFailure passes concise toast summary, full logDetail, and forwards full Build Error payload.
+  let capturedToast = null;
+  let sentPayload = null;
+  let clearedNote = false;
+
+  notifyBuildFailure({
+    failure: {
+      ok: false,
+      status: 422,
+      error: 'Go WASM compilation failed',
+      compilerOutput: longCompilerOutput,
+      workspace: '/Users/dev/projects/platformer',
+      pkg: './cmd/game',
+      exitCode: 1,
+    },
+    getNote: () => 'Happened right after updating physics',
+    clearNote: () => {
+      clearedNote = true;
+    },
+    notifyError: (message, detail, options) => {
+      capturedToast = { message, detail, options };
+    },
+    sendBuildError: async (params) => {
+      sentPayload = params;
+      return { success: true, mode: 'build-error' };
+    },
+  });
+
+  assert.ok(capturedToast);
+  assert.equal(capturedToast.message, 'Go WebAssembly build failed');
+  assert.equal(capturedToast.detail, toastSummary);
+  assert.equal(capturedToast.options?.logDetail, longCompilerOutput);
+  assert.equal(typeof capturedToast.options?.onSendToAgent, 'function');
+
+  await capturedToast.options.onSendToAgent();
+  assert.ok(sentPayload, 'Toast Send action must invoke sendBuildError');
+  assert.equal(sentPayload.buildError, longCompilerOutput, 'Forwarded buildError must be complete and untruncated');
+  assert.equal(sentPayload.workspace, '/Users/dev/projects/platformer');
+  assert.equal(sentPayload.pkg, './cmd/game');
+  assert.equal(sentPayload.note, 'Happened right after updating physics');
+  assert.equal(clearedNote, true);
+
+  const wireMessage = formatBuildErrorMessage(sentPayload, 'send');
+  assert.ok(wireMessage.startsWith('[Game Studio · Build Error]\nHappened right after updating physics\n\n'));
+  assert.ok(wireMessage.includes('Target: Go WASM · pkg ./cmd/game'));
+  assert.ok(wireMessage.includes('Workspace: /Users/dev/projects/platformer'));
+  assert.ok(wireMessage.includes('finalDiagnosticMarkerAtEndOfOutput'));
+
+  // Regression guard: ensure compilerOutput.slice(0, 240) never returns in PlaytestStudioUI.ts.
+  const uiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
+  assert.doesNotMatch(
+    uiSrc,
+    /compilerOutput\.slice\(\s*0\s*,\s*240\s*\)/,
+    'PlaytestStudioUI.ts must not slice compilerOutput at 240 characters'
+  );
+});

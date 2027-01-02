@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danicat/game-studio/mcp/media"
@@ -952,41 +953,104 @@ func makePlaytestGetStateHandler(svc *playtest.Service) mcp.ToolHandlerFor[Playt
 	}
 }
 
-func makePlaytestBuildHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestBuildInput, playtest.BuildResult] {
-	return func(ctx context.Context, req *mcp.CallToolRequest, in PlaytestBuildInput) (*mcp.CallToolResult, playtest.BuildResult, error) {
-		reportToolProgress(ctx, req, 0, 100, "Compiling Go WASM (GOOS=js GOARCH=wasm)...")
+func compileGoWasmWithMCPProgress(
+	ctx context.Context,
+	req *mcp.CallToolRequest,
+	svc *playtest.Service,
+	workspace, pkg, startMsg string,
+) (playtest.BuildResult, error) {
+	hasProgress := req != nil && req.Session != nil && req.Params != nil && req.Params.GetProgressToken() != nil
+	if hasProgress {
+		reportToolProgress(ctx, req, 0, 100, startMsg)
+	}
 
-		done := make(chan struct{})
-		defer close(done)
-		if req != nil && req.Session != nil && req.Params != nil && req.Params.GetProgressToken() != nil {
-			go func() {
-				ticker := time.NewTicker(2 * time.Second)
-				defer ticker.Stop()
-				step := 10.0
-				for {
-					select {
-					case <-done:
-						return
-					case <-ctx.Done():
-						return
-					case <-ticker.C:
-						if step < 90 {
-							step += 10
-						}
-						reportToolProgress(ctx, req, step, 100, "Compiling Go WASM...")
-					}
+	var (
+		progressMu   sync.Mutex
+		step         float64
+		lastMsg      = "Compiling Go WASM..."
+		streamedCnt  int
+		lastStreamAt time.Time
+	)
+
+	var onStderrLine func(string)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+
+	if hasProgress {
+		onStderrLine = func(line string) {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				return
+			}
+			now := time.Now()
+			progressMu.Lock()
+			lastMsg = trimmed
+			streamedCnt++
+			shouldEmit := streamedCnt <= 25 || now.Sub(lastStreamAt) >= 150*time.Millisecond
+			if shouldEmit {
+				lastStreamAt = now
+				if step < 10 {
+					step = 10
+				} else if step < 95 {
+					step++
 				}
-			}()
+				reportToolProgress(ctx, req, step, 100, trimmed)
+			}
+			progressMu.Unlock()
 		}
 
-		res, err := svc.CompileGoWasm(ctx, in.Workspace, in.Pkg)
-		if err != nil {
-			return nil, playtest.BuildResult{}, err
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					progressMu.Lock()
+					if step < 90 {
+						step = min(90, step+10)
+					}
+					reportToolProgress(ctx, req, step, 100, lastMsg)
+					progressMu.Unlock()
+				}
+			}
+		}()
+	}
+
+	res, err := svc.CompileGoWasmWithProgress(ctx, workspace, pkg, onStderrLine)
+	close(done)
+	wg.Wait()
+
+	if err != nil {
+		return playtest.BuildResult{}, err
+	}
+	if hasProgress {
 		if res.OK {
 			reportToolProgress(ctx, req, 100, 100, "WASM build ready")
 		} else {
 			reportToolProgress(ctx, req, 100, 100, "WASM compilation failed")
+		}
+	}
+	return res, nil
+}
+
+func makePlaytestBuildHandler(svc *playtest.Service) mcp.ToolHandlerFor[PlaytestBuildInput, playtest.BuildResult] {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in PlaytestBuildInput) (*mcp.CallToolResult, playtest.BuildResult, error) {
+		res, err := compileGoWasmWithMCPProgress(
+			ctx,
+			req,
+			svc,
+			in.Workspace,
+			in.Pkg,
+			"Compiling Go WASM (GOOS=js GOARCH=wasm)...",
+		)
+		if err != nil {
+			return nil, playtest.BuildResult{}, err
 		}
 		return nil, res, nil
 	}
@@ -1176,8 +1240,14 @@ func makePlaytestWorkspaceHandler(svc *playtest.Service) mcp.ToolHandlerFor[Play
 			if strings.TrimSpace(in.Workspace) == "" {
 				return nil, PlaytestWorkspaceOutput{}, fmt.Errorf("workspace path is required for playtest_workspace action \"build\"")
 			}
-			reportToolProgress(ctx, req, 0, 100, "Compiling Go WebAssembly...")
-			res, err := svc.CompileGoWasm(ctx, in.Workspace, in.Pkg)
+			res, err := compileGoWasmWithMCPProgress(
+				ctx,
+				req,
+				svc,
+				in.Workspace,
+				in.Pkg,
+				"Compiling Go WebAssembly...",
+			)
 			if err != nil {
 				return nil, PlaytestWorkspaceOutput{}, err
 			}
@@ -1201,10 +1271,8 @@ func makePlaytestWorkspaceHandler(svc *playtest.Service) mcp.ToolHandlerFor[Play
 			}
 			var summary string
 			if res.OK {
-				reportToolProgress(ctx, req, 100, 100, "WASM build ready")
 				summary = fmt.Sprintf("Built Go WebAssembly for %s (%s): %d bytes in %dms.", res.Workspace, res.Pkg, res.WasmBytes, res.DurationMs)
 			} else {
-				reportToolProgress(ctx, req, 100, 100, "WASM compilation failed")
 				summary = fmt.Sprintf("Go WebAssembly build failed for %s (%s) with exit code %d: %s", res.Workspace, res.Pkg, res.ExitCode, res.Error)
 			}
 			return mcpui.StructuredResult(summary, out)

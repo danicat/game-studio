@@ -172,6 +172,197 @@ function escapeHtmlStatic(str: string): string {
     .replace(/"/g, '&quot;');
 }
 
+export interface StudioErrorToastOptions {
+  onSendToAgent?: () => Promise<void>;
+  sendLabel?: string;
+  logDetail?: string;
+}
+
+export function formatBuildingStatusLabel(baseLabel: string, elapsedSec: number): string {
+  const cleanBase = baseLabel.trim() || 'Compiling...';
+  const secs = Math.max(0, Math.floor(elapsedSec));
+  return secs > 0 ? `${cleanBase} (${secs}s)` : cleanBase;
+}
+
+export interface BuildProgressViewElements {
+  titleEl?: { textContent: string | null } | null;
+  subtitleEl?: { textContent: string | null } | null;
+  pkgEl?: { textContent: string | null } | null;
+  pctEl?: { textContent: string | null } | null;
+  fillEl?: {
+    classList: { add(c: string): void; remove(c: string): void };
+    style: { width: string };
+  } | null;
+}
+
+export interface BuildProgressTimerHost {
+  setInterval: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
+  clearInterval: (id: ReturnType<typeof setInterval>) => void;
+  now: () => number;
+}
+
+export class BuildProgressController {
+  private timerId: ReturnType<typeof setInterval> | null = null;
+  private startedAtMs = 0;
+  private pkg = '.';
+  private pct: number | null = null;
+  private baseStatusLabel = 'Compiling...';
+  private elements: BuildProgressViewElements = {};
+  private readonly host: BuildProgressTimerHost;
+
+  constructor(host?: Partial<BuildProgressTimerHost>) {
+    this.host = {
+      setInterval: host?.setInterval ?? ((fn, ms) => globalThis.setInterval(fn, ms)),
+      clearInterval: host?.clearInterval ?? ((id) => globalThis.clearInterval(id)),
+      now: host?.now ?? (() => Date.now()),
+    };
+  }
+
+  public isRunning(): boolean {
+    return this.timerId !== null;
+  }
+
+  public start(
+    elements: BuildProgressViewElements,
+    opts: { pkg: string; title: string; subtitle: string; baseStatusLabel?: string }
+  ): void {
+    this.stop();
+    this.elements = elements;
+    this.pkg = opts.pkg || '.';
+    this.pct = null;
+    this.baseStatusLabel = opts.baseStatusLabel?.trim() || 'Compiling...';
+    this.startedAtMs = this.host.now();
+
+    if (this.elements.titleEl) {
+      this.elements.titleEl.textContent = opts.title;
+    }
+    if (this.elements.subtitleEl) {
+      this.elements.subtitleEl.textContent = opts.subtitle;
+    }
+    this.render();
+
+    this.timerId = this.host.setInterval(() => {
+      this.render();
+    }, 1000);
+  }
+
+  public applyProgress(progress: {
+    progress?: number;
+    total?: number;
+    message?: string;
+  }): number | null {
+    const msg = typeof progress.message === 'string' ? progress.message.trim() : '';
+    if (msg && this.elements.subtitleEl) {
+      this.elements.subtitleEl.textContent = msg;
+    }
+    let nextPct: number | null = null;
+    if (
+      typeof progress.total === 'number' &&
+      progress.total > 0 &&
+      typeof progress.progress === 'number' &&
+      progress.progress > 0 &&
+      progress.progress < progress.total
+    ) {
+      nextPct = Math.min(99, Math.round((progress.progress / progress.total) * 100));
+      this.pct = nextPct;
+      this.baseStatusLabel = `${nextPct}%`;
+    }
+    this.render();
+    return nextPct;
+  }
+
+  public update(pkg: string, pct: number | null, statusLabel: string): void {
+    this.pkg = pkg || '.';
+    this.pct = pct;
+    this.baseStatusLabel = statusLabel;
+    this.render();
+  }
+
+  public stop(): void {
+    if (this.timerId !== null) {
+      this.host.clearInterval(this.timerId);
+      this.timerId = null;
+    }
+    this.startedAtMs = 0;
+  }
+
+  private render(): void {
+    const elapsedSec =
+      this.startedAtMs > 0
+        ? Math.max(0, Math.floor((this.host.now() - this.startedAtMs) / 1000))
+        : 0;
+    if (this.elements.pkgEl) {
+      this.elements.pkgEl.textContent = this.pkg || '.';
+    }
+    if (this.elements.pctEl) {
+      this.elements.pctEl.textContent = formatBuildingStatusLabel(this.baseStatusLabel, elapsedSec);
+    }
+    if (this.elements.fillEl) {
+      if (this.pct === null) {
+        this.elements.fillEl.classList.add('is-indeterminate');
+        this.elements.fillEl.style.width = '';
+      } else {
+        this.elements.fillEl.classList.remove('is-indeterminate');
+        this.elements.fillEl.style.width = `${Math.max(4, Math.min(100, this.pct))}%`;
+      }
+    }
+  }
+}
+
+export function summarizeBuildErrorForToast(compilerOutput: string, maxLength = 160): string {
+  const lines = String(compilerOutput || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return 'Go WebAssembly compilation failed.';
+  }
+  const summaryLine = lines.find((line) => !line.startsWith('#')) ?? lines[0];
+  if (summaryLine.length <= maxLength) {
+    return summaryLine;
+  }
+  const boundary = summaryLine.lastIndexOf(' ', maxLength);
+  if (boundary > 0) {
+    return `${summaryLine.slice(0, boundary).trimEnd()}...`;
+  }
+  return summaryLine;
+}
+
+export interface BuildErrorNotificationOptions {
+  failure: BuildWasmFailure;
+  getNote?: () => string;
+  clearNote?: () => void;
+  sendBuildError?: typeof sendBuildErrorToChat;
+  notifyError?: (
+    message: string,
+    detail?: string,
+    options?: StudioErrorToastOptions
+  ) => void;
+}
+
+export function notifyBuildFailure(opts: BuildErrorNotificationOptions): void {
+  const notify =
+    opts.notifyError ??
+    ((msg, detail, toastOpts) => StudioNotifier.error(msg, detail, toastOpts));
+  const send = opts.sendBuildError ?? sendBuildErrorToChat;
+  notify(
+    'Go WebAssembly build failed',
+    summarizeBuildErrorForToast(opts.failure.compilerOutput),
+    {
+      logDetail: opts.failure.compilerOutput,
+      onSendToAgent: async () => {
+        await send({
+          buildError: opts.failure.compilerOutput,
+          note: opts.getNote?.().trim() || '',
+          workspace: opts.failure.workspace,
+          pkg: opts.failure.pkg,
+        });
+        opts.clearNote?.();
+      },
+    }
+  );
+}
+
 export class StudioNotifier {
   private static toastRegion: ToastRegionHandle | null = null;
   private static errorLogSink: ((line: string) => void) | null = null;
@@ -217,7 +408,8 @@ export class StudioNotifier {
     message: string,
     type: 'info' | 'success' | 'error' = 'info',
     duration = 4000,
-    detail?: string
+    detail?: string,
+    options?: StudioErrorToastOptions
   ): () => void {
     const region = this.getToastRegion();
     const tone: ToastTone =
@@ -227,14 +419,18 @@ export class StudioNotifier {
 
     if (type === 'error' && this.canSendErrorToChat()) {
       actions.push({
-        label: 'Send to Agent',
+        label: options?.sendLabel || 'Send to Agent',
         primary: true,
         onClick: async (dismiss) => {
           try {
-            await sendStudioErrorToChat({
-              errorTitle: message,
-              errorDetail: cleanDetail || message,
-            });
+            if (options?.onSendToAgent) {
+              await options.onSendToAgent();
+            } else {
+              await sendStudioErrorToChat({
+                errorTitle: message,
+                errorDetail: cleanDetail || message,
+              });
+            }
             dismiss();
             this.success('Sent error to Agent.', 2400);
           } catch (err: any) {
@@ -279,14 +475,19 @@ export class StudioNotifier {
     this.show(message, 'success', duration);
   }
 
-  public static error(message: string, detail?: string): void {
+  public static error(
+    message: string,
+    detail?: string,
+    options?: StudioErrorToastOptions
+  ): void {
+    const logDetail = options?.logDetail ?? detail;
     console.error('[Game Studio Error]', {
       timestamp: new Date().toISOString(),
       message,
-      detail: detail || '',
+      detail: logDetail || '',
     });
-    this.emitErrorLog(message, detail);
-    this.show(message, 'error', 0, detail);
+    this.emitErrorLog(message, logDetail);
+    this.show(message, 'error', 0, detail, options);
   }
 
   public static fatal(title: string, error: unknown, context?: string): void {
@@ -431,6 +632,7 @@ export class PlaytestStudioUI {
   private sessionBridgeClient: PlaytestSessionBridgeClient | null = null;
   private isSimulationStepping = false;
   private isBuilding = false;
+  private readonly buildProgress = new BuildProgressController();
   private isDockBusy = false;
   private lastBuildFailure: BuildWasmFailure | null = null;
   private hostCaps: PlaytestHostCapabilities = getHostCapabilities();
@@ -837,6 +1039,7 @@ export class PlaytestStudioUI {
     if (workspaceChanged || forceReset) {
       // Switching checkouts always resets both Playtest and Sprite Studio cleanly
       // so stale state, running WASM, build errors, or sprite sheets never leak across checkouts.
+      this.stopBuildProgressTimer();
       this.runner.destroy();
       this.runner.clearConsoleLogs();
       this.updateLogsUI([]);
@@ -1077,6 +1280,7 @@ export class PlaytestStudioUI {
   }
 
   public resetStudioState(): void {
+    this.stopBuildProgressTimer();
     this.isBuilding = false;
     this.isDockBusy = false;
     this.pauseSyncPromise = null;
@@ -1096,6 +1300,7 @@ export class PlaytestStudioUI {
   }
 
   public teardown(): void {
+    this.stopBuildProgressTimer();
     this.sessionBridgeClient?.stop();
     this.sessionBridgeClient = null;
     this.folderSwitcher?.destroy();
@@ -2999,6 +3204,7 @@ export class PlaytestStudioUI {
       }
       StudioNotifier.error('Failed to launch Playtest Demo', err?.message || String(err));
     } finally {
+      this.stopBuildProgressTimer();
       this.isBuilding = false;
       this.setBuildButtonsLoading(false);
       this.syncContextualStripUI();
@@ -3036,25 +3242,30 @@ export class PlaytestStudioUI {
       const result = await buildWasm({
         workspace,
         pkg: this.activePkg,
-        onProgress: ({ progress, total }) => {
-          if (typeof total === 'number' && total > 0 && progress > 0 && progress < total) {
-            const pct = Math.min(99, Math.round((progress / total) * 100));
+        onProgress: (progress) => {
+          if (!this.isBuilding || this.lastPlaytestPanel !== 'building') {
+            return;
+          }
+          const pct = this.buildProgress.applyProgress(progress);
+          if (pct !== null) {
             headerBtn?.setAttribute('data-kit-tooltip', `Building (${pct}%)`);
-            this.updateBuildingProgress(this.activePkg || '.', pct, `${pct}%`);
           }
         },
       });
 
       if (!result.ok) {
+        this.stopBuildProgressTimer();
         this.lastBuildFailure = result;
         this.showBuildErrorView(result);
-        StudioNotifier.error(
-          'Go WebAssembly build failed',
-          result.compilerOutput.slice(0, 240)
-        );
+        notifyBuildFailure({
+          failure: result,
+          getNote: () => this.getComposerElement()?.value || '',
+          clearNote: () => this.clearComposer(),
+        });
         return;
       }
 
+      this.stopBuildProgressTimer();
       this.activePkg = result.pkg || '.';
       if (!this.discoveredPackages.includes(this.activePkg)) {
         this.discoveredPackages = [this.activePkg, ...this.discoveredPackages];
@@ -3096,6 +3307,7 @@ export class PlaytestStudioUI {
       }
       StudioNotifier.error('Build or launch failed', err?.message || String(err));
     } finally {
+      this.stopBuildProgressTimer();
       this.isBuilding = false;
       this.setBuildButtonsLoading(false);
       this.syncDockUI();
@@ -3535,6 +3747,7 @@ export class PlaytestStudioUI {
     });
 
     if (mode === 'sprites') {
+      this.stopBuildProgressTimer();
       if (this.runner.isRunning() && !this.runner.isPaused()) {
         this.runner.togglePause();
       }
@@ -3567,6 +3780,10 @@ export class PlaytestStudioUI {
     this.syncDockUI();
   }
 
+  private stopBuildProgressTimer(): void {
+    this.buildProgress.stop();
+  }
+
   private showBuildingStateView(pkg: string, title: string, subtitle: string): void {
     this.lastPlaytestPanel = 'building';
     if (this.studioMode !== 'playtest') {
@@ -3578,32 +3795,30 @@ export class PlaytestStudioUI {
     this.spriteEditorStageEl.classList.add('hidden');
     this.buildingStateEl.classList.remove('hidden');
 
-    const titleEl = this.buildingStateEl.querySelector('#building-state-title');
-    const subEl = this.buildingStateEl.querySelector('#building-state-subtitle');
-    if (titleEl) titleEl.textContent = title;
-    if (subEl) subEl.textContent = subtitle;
-    this.updateBuildingProgress(pkg, null, 'Compiling...');
+    this.buildProgress.start(
+      {
+        titleEl: this.buildingStateEl.querySelector('#building-state-title'),
+        subtitleEl: this.buildingStateEl.querySelector('#building-state-subtitle'),
+        pkgEl: this.buildingStateEl.querySelector('#building-pkg-label'),
+        pctEl: this.buildingStateEl.querySelector('#building-pct-label'),
+        fillEl: this.buildingStateEl.querySelector('#building-progress-fill') as HTMLElement | null,
+      },
+      {
+        pkg: pkg || '.',
+        title,
+        subtitle,
+        baseStatusLabel: 'Compiling...',
+      }
+    );
     this.syncContextualStripUI();
   }
 
   private updateBuildingProgress(pkg: string, pct: number | null, statusLabel: string): void {
-    const pkgEl = this.buildingStateEl.querySelector('#building-pkg-label');
-    const pctEl = this.buildingStateEl.querySelector('#building-pct-label');
-    const fillEl = this.buildingStateEl.querySelector('#building-progress-fill') as HTMLElement | null;
-    if (pkgEl) pkgEl.textContent = pkg || '.';
-    if (pctEl) pctEl.textContent = statusLabel;
-    if (fillEl) {
-      if (pct === null) {
-        fillEl.classList.add('is-indeterminate');
-        fillEl.style.width = '';
-      } else {
-        fillEl.classList.remove('is-indeterminate');
-        fillEl.style.width = `${Math.max(4, Math.min(100, pct))}%`;
-      }
-    }
+    this.buildProgress.update(pkg, pct, statusLabel);
   }
 
   public showReadyStateView(): void {
+    this.stopBuildProgressTimer();
     this.lastPlaytestPanel = 'ready';
     if (this.studioMode !== 'playtest') {
       this.setStudioMode('playtest');
@@ -3652,6 +3867,7 @@ export class PlaytestStudioUI {
   }
 
   private showActiveGameStage(): void {
+    this.stopBuildProgressTimer();
     this.lastPlaytestPanel = 'game';
     if (this.studioMode !== 'playtest') {
       this.setStudioMode('playtest');
@@ -3666,6 +3882,7 @@ export class PlaytestStudioUI {
   }
 
   private showBuildErrorView(failure: BuildWasmFailure): void {
+    this.stopBuildProgressTimer();
     this.lastPlaytestPanel = 'error';
     if (this.studioMode !== 'playtest') {
       this.setStudioMode('playtest');

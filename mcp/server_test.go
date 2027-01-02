@@ -29,6 +29,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/danicat/game-studio/mcp/pixel"
@@ -831,6 +832,142 @@ func TestPlaytestBuildEmitsProgressNotifications(t *testing.T) {
 	}
 	if progressEvents[0].ProgressToken != "build-tok-1" || progressEvents[len(progressEvents)-1].Progress != 100 {
 		t.Fatalf("unexpected progress events: %+v", progressEvents)
+	}
+}
+
+func TestPlaytestBuildStreamsCompilerErrorsInProgressNotifications(t *testing.T) {
+	isolateTestEnv(t)
+	ctx := context.Background()
+	svc, err := playtest.NewService(playtest.Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("playtest.NewService failed: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	var (
+		progressMu     sync.Mutex
+		progressEvents []*mcp.ProgressNotificationParams
+	)
+	server := NewServer(svc)
+	progressCaps := &mcp.ClientCapabilities{}
+	progressCaps.AddExtension("io.modelcontextprotocol/ui", map[string]any{})
+	client := mcp.NewClient(&mcp.Implementation{Name: "progress-err-client", Version: "0.1.0"}, &mcp.ClientOptions{
+		Capabilities: progressCaps,
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			if req != nil && req.Params != nil {
+				progressMu.Lock()
+				progressEvents = append(progressEvents, req.Params)
+				progressMu.Unlock()
+			}
+		},
+	})
+
+	srvT, cliT := mcp.NewInMemoryTransports()
+	if _, err := server.Connect(ctx, srvT, nil); err != nil {
+		t.Fatalf("server.Connect failed: %v", err)
+	}
+	session, err := client.Connect(ctx, cliT, nil)
+	if err != nil {
+		t.Fatalf("client.Connect failed: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	gameDir := filepath.Join(t.TempDir(), "broken_progress_game")
+	if err := os.MkdirAll(gameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gameDir, "go.mod"), []byte("module example.com/broken_progress_game\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brokenMain := "package main\nfunc main() {\n\t_ = missingHeroVelocity\n\t_ = missingBossPhase\n}\n"
+	if err := os.WriteFile(filepath.Join(gameDir, "main.go"), []byte(brokenMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	params := &mcp.CallToolParams{
+		Name: "playtest_build",
+		Arguments: map[string]any{
+			"workspace": gameDir,
+			"pkg":       ".",
+		},
+	}
+	params.SetProgressToken("build-err-tok-1")
+
+	res, err := session.CallTool(ctx, params)
+	if err != nil {
+		t.Fatalf("playtest_build failed with transport error: %v", err)
+	}
+	out := decodeStructured[playtest.BuildResult](t, res)
+	if out.OK || out.Status != 422 {
+		t.Fatalf("expected playtest_build 422 compile failure, got %+v", out)
+	}
+	if !strings.Contains(out.CompilerOutput, "missingHeroVelocity") || !strings.Contains(out.CompilerOutput, "missingBossPhase") {
+		t.Fatalf("expected complete CompilerOutput, got %q", out.CompilerOutput)
+	}
+
+	progressMu.Lock()
+	events := append([]*mcp.ProgressNotificationParams(nil), progressEvents...)
+	progressMu.Unlock()
+
+	if len(events) < 3 {
+		t.Fatalf("expected start, streamed compiler error, and finish notifications; got %d (%+v)", len(events), events)
+	}
+	sawCompilerError := false
+	prevProgress := -1.0
+	for _, ev := range events {
+		if ev.ProgressToken != "build-err-tok-1" {
+			t.Fatalf("unexpected progress token %v", ev.ProgressToken)
+		}
+		if ev.Progress < prevProgress {
+			t.Fatalf("progress moved backwards: %v -> %v", prevProgress, ev.Progress)
+		}
+		prevProgress = ev.Progress
+		if strings.Contains(ev.Message, "missingHeroVelocity") {
+			sawCompilerError = true
+		}
+	}
+	if !sawCompilerError {
+		t.Fatalf("expected progress notifications to surface live compiler stderr line, got %+v", events)
+	}
+	last := events[len(events)-1]
+	if last.Progress != 100 || last.Message != "WASM compilation failed" {
+		t.Fatalf("expected final notification 100/WASM compilation failed, got %+v", last)
+	}
+
+	// Verify 1:1 UI-to-AI parity on model-visible playtest_workspace action "build".
+	progressMu.Lock()
+	progressEvents = nil
+	progressMu.Unlock()
+
+	wsParams := &mcp.CallToolParams{
+		Name: "playtest_workspace",
+		Arguments: map[string]any{
+			"action":    "build",
+			"workspace": gameDir,
+			"pkg":       ".",
+		},
+	}
+	wsParams.SetProgressToken("ws-build-err-tok-1")
+	wsRes, err := session.CallTool(ctx, wsParams)
+	if err != nil {
+		t.Fatalf("playtest_workspace build failed with transport error: %v", err)
+	}
+	wsOut := decodeStructured[PlaytestWorkspaceOutput](t, wsRes)
+	if wsOut.Build == nil || wsOut.Build.OK || !strings.Contains(wsOut.Build.CompilerOutput, "missingHeroVelocity") {
+		t.Fatalf("expected structured build failure from playtest_workspace, got %+v", wsOut)
+	}
+	progressMu.Lock()
+	wsEvents := append([]*mcp.ProgressNotificationParams(nil), progressEvents...)
+	progressMu.Unlock()
+	sawWsError := false
+	for _, ev := range wsEvents {
+		if strings.Contains(ev.Message, "missingHeroVelocity") {
+			sawWsError = true
+			break
+		}
+	}
+	if !sawWsError {
+		t.Fatalf("expected playtest_workspace build progress notifications to surface live compiler stderr line, got %+v", wsEvents)
 	}
 }
 

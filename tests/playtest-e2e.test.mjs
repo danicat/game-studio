@@ -67,7 +67,7 @@ function findChromiumExecutable() {
   return undefined;
 }
 
-function startMockPlaytestServer() {
+function startMockPlaytestServer(opts = {}) {
   const appHtml = fs.readFileSync(
     path.resolve('mcp/playtest/assets/app.html'),
     'utf8'
@@ -76,6 +76,7 @@ function startMockPlaytestServer() {
     path.resolve('mcp/playtest/assets/runner.html'),
     'utf8'
   );
+  const mockBuild = opts.mockBuildFailure || null;
 
   const captures = [];
   const pendingCommands = [];
@@ -102,6 +103,8 @@ function startMockPlaytestServer() {
   <script>
     const frame = document.getElementById('studio-frame');
     let currentTheme = ${JSON.stringify(theme)};
+    const mockBuild = ${JSON.stringify(mockBuild)};
+    window.__sentMessages = [];
     window.addEventListener('message', (ev) => {
       const msg = ev.data;
       if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
@@ -114,8 +117,8 @@ function startMockPlaytestServer() {
             hostInfo: { name: 'playwright-mcp-host', version: '1.0.0' },
             hostCapabilities: {
               serverTools: {},
-              message: {},
-              updateModelContext: {},
+              message: { text: {} },
+              updateModelContext: { text: {} },
             },
             hostContext: {
               theme: currentTheme,
@@ -123,6 +126,15 @@ function startMockPlaytestServer() {
               availableDisplayModes: ['inline'],
             },
           },
+        }, '*');
+        return;
+      }
+      if (msg.method === 'ui/message') {
+        window.__sentMessages.push(msg.params);
+        ev.source.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {},
         }, '*');
         return;
       }
@@ -139,9 +151,45 @@ function startMockPlaytestServer() {
                 runnerOrigin: window.location.origin,
                 theme: currentTheme,
                 muted: true,
+                ...(mockBuild ? { workspace: mockBuild.workspace, pkg: mockBuild.pkg, packages: [mockBuild.pkg], hasGoMod: true } : {}),
               },
             },
           }, '*');
+          return;
+        }
+        if (name === 'playtest_build' && mockBuild) {
+          const progressToken = msg.params?._meta?.progressToken;
+          if (progressToken !== undefined && mockBuild.progressLine) {
+            setTimeout(() => {
+              ev.source.postMessage({
+                jsonrpc: '2.0',
+                method: 'notifications/progress',
+                params: {
+                  progressToken,
+                  progress: 15,
+                  total: 100,
+                  message: mockBuild.progressLine,
+                },
+              }, '*');
+            }, 150);
+          }
+          setTimeout(() => {
+            ev.source.postMessage({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                structuredContent: {
+                  ok: false,
+                  status: 422,
+                  error: 'Go WASM compilation failed',
+                  compilerOutput: mockBuild.compilerOutput,
+                  workspace: mockBuild.workspace,
+                  pkg: mockBuild.pkg,
+                  exitCode: 1,
+                },
+              },
+            }, '*');
+          }, mockBuild.delayMs || 1350);
           return;
         }
         if (name === 'playtest_get_settings') {
@@ -630,6 +678,105 @@ test('Playwright E2E: copilot UI parity via real MCP App host, dark mode backdro
       .locator('#btn-step-frame')
       .evaluate((el) => el.disabled === true);
     assert.equal(stepDisabled, true, 'showReadyStateView should disable simulation controls');
+  } finally {
+    await browser.close();
+    await srv.close();
+  }
+});
+
+test('Playwright E2E: Building card streams compiler stderr with live elapsed timer and build-error toast forwards full Build Error payload', async (t) => {
+  const executablePath = findChromiumExecutable();
+  if (!executablePath) {
+    t.skip('No local Chromium binary found for Playwright E2E test');
+    return;
+  }
+
+  const compilerOutput = [
+    '# example.com/mygame/cmd/game',
+    './internal/game/player.go:42:10: cannot use velocityX (variable of type float64) as int value in struct literal',
+    './internal/game/physics.go:108:14: cannot use gravityScale (constant 9.81 of type float64) as int value in assignment',
+    './internal/game/input.go:214:9: undefined: playerDashCooldownTimer',
+    './internal/game/render.go:309:18: undefined: finalDiagnosticMarkerAtEndOfOutput',
+  ].join('\n');
+
+  const srv = await startMockPlaytestServer({
+    mockBuildFailure: {
+      workspace: '/Users/dev/projects/mygame',
+      pkg: './cmd/game',
+      progressLine: './internal/game/player.go:42:10: cannot use velocityX (variable of type float64) as int value in struct literal',
+      compilerOutput,
+      delayMs: 1350,
+    },
+  });
+  const browser = await chromium.launch({ executablePath, headless: true });
+
+  try {
+    const page = await browser.newPage({ viewport: { width: 460, height: 820 } });
+    await page.goto(`${srv.origin}/test-mcp-host?theme=dark`, { waitUntil: 'domcontentloaded' });
+
+    const studioFrame = page.frameLocator('#studio-frame');
+    await studioFrame.locator('#btn-ready-build').waitFor({ state: 'visible' });
+    await studioFrame.locator('#btn-ready-build').click();
+
+    await studioFrame.locator('#viewport-building-state').waitFor({ state: 'visible' });
+
+    const studioFrameHandle = await page.locator('#studio-frame').elementHandle();
+    const frameObj = await studioFrameHandle.contentFrame();
+
+    // Verify streamed compiler stderr line renders on the Building card while build is in flight.
+    await frameObj.waitForFunction(() =>
+      (document.querySelector('#building-state-subtitle')?.textContent || '').includes('cannot use velocityX')
+    );
+
+    // Verify live 1-second elapsed timer ticks on the Building card while build is still in flight.
+    await frameObj.waitForFunction(() =>
+      /\(\d+s\)/.test(document.querySelector('#building-pct-label')?.textContent || '')
+    );
+
+    // Once build fails, Error card appears with complete traceback.
+    await studioFrame.locator('#viewport-error-state').waitFor({ state: 'visible' });
+    const tracebackText = await studioFrame.locator('#error-state-traceback').textContent();
+    assert.equal(tracebackText, compilerOutput);
+
+    // Inspect the Shadow-DOM build-error toast and click its "Send to Agent" button.
+    const toastInfo = await frameObj.evaluate(() => {
+      const host = document.querySelector('.kit-toast-host');
+      const root = host?.shadowRoot;
+      if (!root) return null;
+      const bodyText = root.textContent || '';
+      const sendBtn = [...root.querySelectorAll('button')].find((b) =>
+        (b.textContent || '').includes('Send to Agent')
+      );
+      if (sendBtn) sendBtn.click();
+      return { bodyText, clicked: Boolean(sendBtn) };
+    });
+
+    assert.ok(toastInfo && toastInfo.clicked, 'Expected error toast with Send to Agent button');
+    assert.ok(
+      toastInfo.bodyText.includes('cannot use velocityX'),
+      `Expected concise first-line build error in toast, got: ${toastInfo.bodyText}`
+    );
+    assert.ok(
+      !toastInfo.bodyText.includes('finalDiagnosticMarkerAtEndOfOutput'),
+      'Toast body should remain a concise summary rather than dumping the entire traceback'
+    );
+
+    // Verify host received full untruncated [Game Studio · Build Error] message (not Studio Error).
+    await page.waitForFunction(() => Array.isArray(window.__sentMessages) && window.__sentMessages.length > 0);
+    const sent = await page.evaluate(() => window.__sentMessages);
+    const text = sent[0]?.content?.[0]?.text || '';
+    assert.ok(
+      text.startsWith('[Game Studio · Build Error]'),
+      `Expected [Game Studio · Build Error] envelope, got: ${text.slice(0, 80)}`
+    );
+    assert.ok(
+      text.includes('Target: Go WASM · pkg ./cmd/game'),
+      `Expected Go WASM target line in forwarded build error, got: ${text}`
+    );
+    assert.ok(
+      text.includes('finalDiagnosticMarkerAtEndOfOutput'),
+      `Expected complete untruncated compiler output in forwarded build error, got: ${text}`
+    );
   } finally {
     await browser.close();
     await srv.close();
