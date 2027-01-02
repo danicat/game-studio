@@ -1553,17 +1553,17 @@ test('BuildProgressController tracks 1-second elapsed timer, renders streamed pr
   controller.stop();
   assert.equal(clearedCount, 2);
 
-  // Verify PlaytestStudioUI wires stopBuildProgressTimer across completion, error, view switch, and teardown.
+  // Verify PlaytestStudioUI wires buildProgress.stop() across completion, error, view switch, and teardown.
   const uiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
-  assert.match(uiSrc, /setStudioMode\(mode[\s\S]*?if \(mode === 'sprites'\) \{\s*this\.stopBuildProgressTimer\(\);/);
-  assert.match(uiSrc, /public showReadyStateView\(\): void \{\s*this\.stopBuildProgressTimer\(\);/);
-  assert.match(uiSrc, /private showActiveGameStage\(\): void \{\s*this\.stopBuildProgressTimer\(\);/);
-  assert.match(uiSrc, /private showBuildErrorView\(failure: BuildWasmFailure\): void \{\s*this\.stopBuildProgressTimer\(\);/);
-  assert.match(uiSrc, /public teardown\(\): void \{\s*this\.stopBuildProgressTimer\(\);/);
+  assert.match(uiSrc, /setStudioMode\(mode[\s\S]*?if \(mode === 'sprites'\) \{\s*this\.buildProgress\.stop\(\);/);
+  assert.match(uiSrc, /public showReadyStateView\(\): void \{\s*this\.buildProgress\.stop\(\);/);
+  assert.match(uiSrc, /private showActiveGameStage\(\): void \{\s*this\.buildProgress\.stop\(\);/);
+  assert.match(uiSrc, /private showBuildErrorView\(failure: BuildWasmFailure\): void \{\s*this\.buildProgress\.stop\(\);/);
+  assert.match(uiSrc, /public teardown\(\): void \{\s*this\.buildProgress\.stop\(\);/);
 });
 
 test('Build-error toast summarizes concisely without mid-word truncation and forwards full [Game Studio · Build Error] payload', async () => {
-  const { summarizeBuildErrorForToast, notifyBuildFailure } = await import(
+  const { summarizeBuildErrorForToast, StudioNotifier } = await import(
     '../src/ui/PlaytestStudioUI.ts'
   );
   const { formatBuildErrorMessage } = await import('../src/utils/api.ts');
@@ -1603,59 +1603,62 @@ test('Build-error toast summarizes concisely without mid-word truncation and for
   assert.equal(summarizeBuildErrorForToast('# example.com/onlyheader\n'), '# example.com/onlyheader');
   assert.equal(summarizeBuildErrorForToast('   \n  '), 'Go WebAssembly compilation failed.');
 
-  // Verify notifyBuildFailure passes concise toast summary, full logDetail, and forwards full Build Error payload.
-  let capturedToast = null;
-  let sentPayload = null;
-  let clearedNote = false;
+  // Verify StudioNotifier.error preserves concise toast summary while logging full logDetail and passing onSendToAgent.
+  const loggedLines = [];
+  let capturedShow = null;
+  const origShow = StudioNotifier.show;
+  const origConsoleError = console.error;
+  StudioNotifier.setErrorLogSink((line) => loggedLines.push(line));
+  StudioNotifier.show = (message, type, duration, detail, options) => {
+    capturedShow = { message, type, duration, detail, options };
+    return () => {};
+  };
+  console.error = () => {};
+  try {
+    let sentPayload = null;
+    StudioNotifier.error('Go WebAssembly build failed', toastSummary, {
+      logDetail: longCompilerOutput,
+      onSendToAgent: async () => {
+        sentPayload = {
+          buildError: longCompilerOutput,
+          note: 'Happened right after updating physics',
+          workspace: '/Users/dev/projects/platformer',
+          pkg: './cmd/game',
+        };
+      },
+    });
 
-  notifyBuildFailure({
-    failure: {
-      ok: false,
-      status: 422,
-      error: 'Go WASM compilation failed',
-      compilerOutput: longCompilerOutput,
-      workspace: '/Users/dev/projects/platformer',
-      pkg: './cmd/game',
-      exitCode: 1,
-    },
-    getNote: () => 'Happened right after updating physics',
-    clearNote: () => {
-      clearedNote = true;
-    },
-    notifyError: (message, detail, options) => {
-      capturedToast = { message, detail, options };
-    },
-    sendBuildError: async (params) => {
-      sentPayload = params;
-      return { success: true, mode: 'build-error' };
-    },
-  });
+    assert.ok(capturedShow);
+    assert.equal(capturedShow.message, 'Go WebAssembly build failed');
+    assert.equal(capturedShow.type, 'error');
+    assert.equal(capturedShow.detail, toastSummary);
+    assert.equal(capturedShow.options?.logDetail, longCompilerOutput);
+    assert.equal(typeof capturedShow.options?.onSendToAgent, 'function');
+    assert.equal(loggedLines.length, 1);
+    assert.ok(loggedLines[0].includes('finalDiagnosticMarkerAtEndOfOutput'));
 
-  assert.ok(capturedToast);
-  assert.equal(capturedToast.message, 'Go WebAssembly build failed');
-  assert.equal(capturedToast.detail, toastSummary);
-  assert.equal(capturedToast.options?.logDetail, longCompilerOutput);
-  assert.equal(typeof capturedToast.options?.onSendToAgent, 'function');
+    await capturedShow.options.onSendToAgent();
+    assert.ok(sentPayload);
+    const wireMessage = formatBuildErrorMessage(sentPayload, 'send');
+    assert.ok(wireMessage.startsWith('[Game Studio · Build Error]\nHappened right after updating physics\n\n'));
+    assert.ok(wireMessage.includes('Target: Go WASM · pkg ./cmd/game'));
+    assert.ok(wireMessage.includes('Workspace: /Users/dev/projects/platformer'));
+    assert.ok(wireMessage.includes('finalDiagnosticMarkerAtEndOfOutput'));
+  } finally {
+    StudioNotifier.show = origShow;
+    StudioNotifier.setErrorLogSink(null);
+    console.error = origConsoleError;
+  }
 
-  await capturedToast.options.onSendToAgent();
-  assert.ok(sentPayload, 'Toast Send action must invoke sendBuildError');
-  assert.equal(sentPayload.buildError, longCompilerOutput, 'Forwarded buildError must be complete and untruncated');
-  assert.equal(sentPayload.workspace, '/Users/dev/projects/platformer');
-  assert.equal(sentPayload.pkg, './cmd/game');
-  assert.equal(sentPayload.note, 'Happened right after updating physics');
-  assert.equal(clearedNote, true);
-
-  const wireMessage = formatBuildErrorMessage(sentPayload, 'send');
-  assert.ok(wireMessage.startsWith('[Game Studio · Build Error]\nHappened right after updating physics\n\n'));
-  assert.ok(wireMessage.includes('Target: Go WASM · pkg ./cmd/game'));
-  assert.ok(wireMessage.includes('Workspace: /Users/dev/projects/platformer'));
-  assert.ok(wireMessage.includes('finalDiagnosticMarkerAtEndOfOutput'));
-
-  // Regression guard: ensure compilerOutput.slice(0, 240) never returns in PlaytestStudioUI.ts.
+  // Verify handleBuildAndRun wires StudioNotifier.error with summarizeBuildErrorForToast and full sendBuildErrorToChat.
   const uiSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'PlaytestStudioUI.ts'), 'utf-8');
   assert.doesNotMatch(
     uiSrc,
     /compilerOutput\.slice\(\s*0\s*,\s*240\s*\)/,
     'PlaytestStudioUI.ts must not slice compilerOutput at 240 characters'
+  );
+  assert.match(
+    uiSrc,
+    /StudioNotifier\.error\(\s*'Go WebAssembly build failed',\s*summarizeBuildErrorForToast\(result\.compilerOutput\),\s*\{\s*logDetail:\s*result\.compilerOutput,\s*onSendToAgent:\s*async\s*\(\)\s*=>\s*\{\s*await sendBuildErrorToChat\(\{\s*buildError:\s*result\.compilerOutput,/
   );
 });

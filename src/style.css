@@ -1101,7 +1101,7 @@ body {
   gap: 11px;
 }
 
-.building-header > div {
+.building-header > div:not(.building-spinner-chip) {
   min-width: 0;
   flex: 1;
 }

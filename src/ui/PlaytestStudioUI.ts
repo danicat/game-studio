@@ -174,7 +174,6 @@ function escapeHtmlStatic(str: string): string {
 
 export interface StudioErrorToastOptions {
   onSendToAgent?: () => Promise<void>;
-  sendLabel?: string;
   logDetail?: string;
 }
 
@@ -328,41 +327,6 @@ export function summarizeBuildErrorForToast(compilerOutput: string, maxLength = 
   return summaryLine;
 }
 
-export interface BuildErrorNotificationOptions {
-  failure: BuildWasmFailure;
-  getNote?: () => string;
-  clearNote?: () => void;
-  sendBuildError?: typeof sendBuildErrorToChat;
-  notifyError?: (
-    message: string,
-    detail?: string,
-    options?: StudioErrorToastOptions
-  ) => void;
-}
-
-export function notifyBuildFailure(opts: BuildErrorNotificationOptions): void {
-  const notify =
-    opts.notifyError ??
-    ((msg, detail, toastOpts) => StudioNotifier.error(msg, detail, toastOpts));
-  const send = opts.sendBuildError ?? sendBuildErrorToChat;
-  notify(
-    'Go WebAssembly build failed',
-    summarizeBuildErrorForToast(opts.failure.compilerOutput),
-    {
-      logDetail: opts.failure.compilerOutput,
-      onSendToAgent: async () => {
-        await send({
-          buildError: opts.failure.compilerOutput,
-          note: opts.getNote?.().trim() || '',
-          workspace: opts.failure.workspace,
-          pkg: opts.failure.pkg,
-        });
-        opts.clearNote?.();
-      },
-    }
-  );
-}
-
 export class StudioNotifier {
   private static toastRegion: ToastRegionHandle | null = null;
   private static errorLogSink: ((line: string) => void) | null = null;
@@ -419,7 +383,7 @@ export class StudioNotifier {
 
     if (type === 'error' && this.canSendErrorToChat()) {
       actions.push({
-        label: options?.sendLabel || 'Send to Agent',
+        label: 'Send to Agent',
         primary: true,
         onClick: async (dismiss) => {
           try {
@@ -1039,7 +1003,7 @@ export class PlaytestStudioUI {
     if (workspaceChanged || forceReset) {
       // Switching checkouts always resets both Playtest and Sprite Studio cleanly
       // so stale state, running WASM, build errors, or sprite sheets never leak across checkouts.
-      this.stopBuildProgressTimer();
+      this.buildProgress.stop();
       this.runner.destroy();
       this.runner.clearConsoleLogs();
       this.updateLogsUI([]);
@@ -1280,7 +1244,7 @@ export class PlaytestStudioUI {
   }
 
   public resetStudioState(): void {
-    this.stopBuildProgressTimer();
+    this.buildProgress.stop();
     this.isBuilding = false;
     this.isDockBusy = false;
     this.pauseSyncPromise = null;
@@ -1300,7 +1264,7 @@ export class PlaytestStudioUI {
   }
 
   public teardown(): void {
-    this.stopBuildProgressTimer();
+    this.buildProgress.stop();
     this.sessionBridgeClient?.stop();
     this.sessionBridgeClient = null;
     this.folderSwitcher?.destroy();
@@ -3204,7 +3168,7 @@ export class PlaytestStudioUI {
       }
       StudioNotifier.error('Failed to launch Playtest Demo', err?.message || String(err));
     } finally {
-      this.stopBuildProgressTimer();
+      this.buildProgress.stop();
       this.isBuilding = false;
       this.setBuildButtonsLoading(false);
       this.syncContextualStripUI();
@@ -3254,24 +3218,35 @@ export class PlaytestStudioUI {
       });
 
       if (!result.ok) {
-        this.stopBuildProgressTimer();
+        this.buildProgress.stop();
         this.lastBuildFailure = result;
         this.showBuildErrorView(result);
-        notifyBuildFailure({
-          failure: result,
-          getNote: () => this.getComposerElement()?.value || '',
-          clearNote: () => this.clearComposer(),
-        });
+        StudioNotifier.error(
+          'Go WebAssembly build failed',
+          summarizeBuildErrorForToast(result.compilerOutput),
+          {
+            logDetail: result.compilerOutput,
+            onSendToAgent: async () => {
+              await sendBuildErrorToChat({
+                buildError: result.compilerOutput,
+                note: this.getComposerElement()?.value.trim() || '',
+                workspace: result.workspace,
+                pkg: result.pkg,
+              });
+              this.clearComposer();
+            },
+          }
+        );
         return;
       }
 
-      this.stopBuildProgressTimer();
+      this.buildProgress.stop();
       this.activePkg = result.pkg || '.';
       if (!this.discoveredPackages.includes(this.activePkg)) {
         this.discoveredPackages = [this.activePkg, ...this.discoveredPackages];
       }
       this.updateHeaderInputsUI();
-      this.updateBuildingProgress(this.activePkg, 100, 'Starting game...');
+      this.buildProgress.update(this.activePkg, 100, 'Starting game...');
       this.showActiveGameStage();
       if (this.focusPillEl) {
         this.focusPillEl.className = 'focus-status-pill paused';
@@ -3307,7 +3282,7 @@ export class PlaytestStudioUI {
       }
       StudioNotifier.error('Build or launch failed', err?.message || String(err));
     } finally {
-      this.stopBuildProgressTimer();
+      this.buildProgress.stop();
       this.isBuilding = false;
       this.setBuildButtonsLoading(false);
       this.syncDockUI();
@@ -3747,7 +3722,7 @@ export class PlaytestStudioUI {
     });
 
     if (mode === 'sprites') {
-      this.stopBuildProgressTimer();
+      this.buildProgress.stop();
       if (this.runner.isRunning() && !this.runner.isPaused()) {
         this.runner.togglePause();
       }
@@ -3780,10 +3755,6 @@ export class PlaytestStudioUI {
     this.syncDockUI();
   }
 
-  private stopBuildProgressTimer(): void {
-    this.buildProgress.stop();
-  }
-
   private showBuildingStateView(pkg: string, title: string, subtitle: string): void {
     this.lastPlaytestPanel = 'building';
     if (this.studioMode !== 'playtest') {
@@ -3813,12 +3784,8 @@ export class PlaytestStudioUI {
     this.syncContextualStripUI();
   }
 
-  private updateBuildingProgress(pkg: string, pct: number | null, statusLabel: string): void {
-    this.buildProgress.update(pkg, pct, statusLabel);
-  }
-
   public showReadyStateView(): void {
-    this.stopBuildProgressTimer();
+    this.buildProgress.stop();
     this.lastPlaytestPanel = 'ready';
     if (this.studioMode !== 'playtest') {
       this.setStudioMode('playtest');
@@ -3867,7 +3834,7 @@ export class PlaytestStudioUI {
   }
 
   private showActiveGameStage(): void {
-    this.stopBuildProgressTimer();
+    this.buildProgress.stop();
     this.lastPlaytestPanel = 'game';
     if (this.studioMode !== 'playtest') {
       this.setStudioMode('playtest');
@@ -3882,7 +3849,7 @@ export class PlaytestStudioUI {
   }
 
   private showBuildErrorView(failure: BuildWasmFailure): void {
-    this.stopBuildProgressTimer();
+    this.buildProgress.stop();
     this.lastPlaytestPanel = 'error';
     if (this.studioMode !== 'playtest') {
       this.setStudioMode('playtest');
